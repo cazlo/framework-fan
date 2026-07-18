@@ -41,6 +41,8 @@ Checkpoint: `chore: establish test and coverage gates`
 
 ## Slice 1.1: checked units and domain values
 
+Status: Complete
+
 Red tests:
 
 - [x] Test valid and invalid `SensorIndex` construction, including the supported
@@ -51,14 +53,14 @@ Red tests:
   addition/subtraction overflow path.
 - [x] Test millidegree Celsius conversion without implicit truncation; make the
   rounding/rejection rule explicit for non-integral EC degrees.
-- [ ] Test `Rpm`, `CpuUtilization`, `MonotonicTime`, and `SampleAge` bounds and
+- [x] Test `Rpm`, `CpuUtilization`, `MonotonicTime`, and `SampleAge` bounds and
   formatting independently of calculation values.
 - [x] Add table-driven boundary tests for implemented conversions, errors,
   checked arithmetic, and comparisons.
 
 Green/refactor:
 
-- [ ] Implement small checked newtypes in the narrowest appropriate modules.
+- [x] Implement small checked newtypes in the narrowest appropriate modules.
 - [x] Keep raw integer conversion at input/output boundaries for the implemented
   sensor and temperature types.
 - [x] Ensure temperature display formatting cannot be parsed back implicitly
@@ -79,6 +81,18 @@ Progress evidence (2026-07-18):
 - No hardware path or command was accessed.
 
 Intermediate checkpoint: `feat: add checked thermal domain types`
+
+Completion evidence (2026-07-18):
+
+- The remaining focused test run failed because the RPM, CPU utilization,
+  monotonic time, and sample-age types did not exist, establishing a second red
+  step.
+- CPU utilization rejects non-finite/out-of-range values and canonicalizes
+  negative zero; telemetry values use checked integer/`Duration` boundaries.
+- `make check` passes with 27 hardware-independent unit tests.
+- Coverage for implemented library code is 100% of 391 lines, 69 functions, 627
+  regions, and 24 measured branches.
+- Runtime Cargo dependencies remain empty and no hardware path was accessed.
 
 Checkpoint: `feat: add checked thermal and telemetry units`
 
