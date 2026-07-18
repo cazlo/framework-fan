@@ -8,6 +8,7 @@ pub mod ec;
 pub mod host;
 pub mod hwmon;
 pub mod platform;
+pub mod profile;
 pub mod status;
 pub mod telemetry;
 pub mod thermal;

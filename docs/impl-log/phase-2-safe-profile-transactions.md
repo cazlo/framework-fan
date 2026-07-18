@@ -1,6 +1,6 @@
 # Phase 2: safe profile transactions
 
-Status: Not started
+Status: In progress
 
 Hardware authority: implement and unit-test writes against fakes; real hardware
 writes require immediate explicit permission
@@ -19,27 +19,116 @@ immediately before running it or any other mutating command.
 
 Red tests:
 
-- [ ] Construct a profile from only fan-off/fan-max endpoints; prove callers
+- [x] Construct a profile from only fan-off/fan-max endpoints; prove callers
   cannot supply or alter host/release safety fields through the profile API.
-- [ ] Test `fan_off < fan_max < temp_host_warn` at equality and one-degree
+- [x] Test `fan_off < fan_max < temp_host_warn` at equality and one-degree
   boundaries.
-- [ ] Test platform policy lower/upper bounds for both endpoints.
-- [ ] Test the initial direct-APU-only restriction and reject profiles targeting
+- [x] Test platform policy lower/upper bounds for both endpoints.
+- [x] Test the initial direct-APU-only restriction and reject profiles targeting
   other sensors.
-- [ ] Define and table-test aggressiveness ordering: lower/equal endpoints,
+- [x] Define and table-test aggressiveness ordering: lower/equal endpoints,
   incomparable mixed endpoints, equality, and boundary values.
-- [ ] Test dynamic profiles cannot be less aggressive than the configured
+- [x] Test dynamic profiles cannot be less aggressive than the configured
   baseline.
-- [ ] Test deterministic human/raw representations and diffs.
+- [x] Test deterministic human/raw representations and diffs.
 
 Green/refactor:
 
-- [ ] Implement immutable profile/endpoints and explicit comparison results.
-- [ ] Keep platform-independent ordering separate from platform-bound semantic
+- [x] Implement immutable profile/endpoints and explicit comparison results.
+- [x] Keep platform-independent ordering separate from platform-bound semantic
   validation.
-- [ ] Reach full line/branch coverage including all rejection reasons.
+- [x] Reach full line/branch coverage including all rejection reasons.
 
 Checkpoint: `feat: model and validate thermal profiles`
+
+Completion evidence (2026-07-18):
+
+- `platform.rs` gained `EndpointBounds`, `PolicyBoundsError`, `ProfilePolicy`,
+  and `direct_apu_profile_policy()` first. The focused red run,
+  `cargo test --lib platform::tests::`, failed to compile with `E0422`/`E0433`
+  for the absent `PolicyBoundsError`, `EndpointBounds`, and
+  `direct_apu_profile_policy` symbols, before any implementation existed.
+- The new `src/profile.rs` module was registered in `lib.rs` and populated
+  with its complete test module before any production type existed. The
+  focused red run, `cargo test --lib profile::`, failed to compile with
+  `E0425`/`E0422` for the absent `Profile`, `ProfileRejection`, and related
+  types, establishing the red step for the whole module at once.
+- `Profile::new(sensor, fan_off, fan_max)` is the only constructor and takes
+  exactly the sensor identity and the two desired fan endpoints; its fields
+  are private, and there is no field or setter through which a caller could
+  reach any of the six host/release safety fields. The compile-fail doctest
+  on `Profile` attempts `profile.temp_host_warning = Celsius::new(70)...` and
+  fails to compile (`cargo test --doc profile` passes as a compile-fail
+  case), proving this structurally rather than only by convention.
+- `Profile::new` enforces only the platform-independent ordering invariant
+  `fan_off < fan_max` (tested at equality, one-degree separation, and full
+  inversion). `Profile::validate_against_policy(policy, host_warning)` is a
+  separate pure function that accepts the platform's `ProfilePolicy` and a
+  live host-warning threshold as explicit parameters; it checks the
+  direct-APU-only sensor restriction, both endpoints' platform policy bounds,
+  and `fan_max < host_warning` independently, collecting every violated
+  reason into one `ProfileRejection` rather than short-circuiting on the
+  first failure (tested with a four-reason combined rejection and each
+  reason's exact message and boundary values).
+- Platform policy bounds for the initial direct-APU sensor
+  (`fan_off` 40–75 °C, `fan_max` 60–95 °C on sensor 3) are a conservative
+  judgment call, since design.md documents only the responsive/boost example
+  values (`fan_off` 50–55 °C, `fan_max` 80–85 °C) and the stock narrow
+  103–105 °C firmware curve, not exact policy-bound numbers. This is recorded
+  here rather than silently assumed; revisiting these bounds after
+  observe-mode traces remains open per design §25.
+- `AggressivenessOrder` is an explicit four-variant comparison result
+  (`Equal`, `MoreAggressive`, `LessAggressive`, `Incomparable`) computed from
+  a pure component-wise comparison of both endpoints. A table test exercises
+  every combination against a fixed baseline: identical, both endpoints more
+  aggressive, one endpoint more aggressive at a time, a one-degree-only
+  change, the symmetric less-aggressive cases, and both directions of mixed
+  (incomparable) change; a separate test confirms every case profile is
+  `Equal` to itself. `Profile::is_at_least_as_aggressive_as` reduces the
+  four-way result to the pure form of design §5 invariant 9 and §19.4's
+  property (`Equal` or `MoreAggressive` only; incomparable/mixed profiles are
+  rejected), tested against the same nine-case table.
+- `Profile` implements `Display` for a deterministic human Celsius
+  representation and a separate `serialization_fields()` method returning a
+  stably ordered raw representation with both Celsius and Kelvin values,
+  mirroring `PlatformFingerprint::serialization_fields()`'s existing pattern.
+  `Profile::diff` produces an immutable `ProfileDiff` of per-endpoint
+  `EndpointDiff` values (original/candidate Celsius and Kelvin, and a
+  `changed()` flag) plus sensor identity, with deterministic `Display`
+  covering changed, unchanged, and sensor-changed cases, and a self-diff
+  identity case.
+- Test count: 101 hardware-independent library tests before this slice, 130
+  after (9 in `platform` including 5 new, 24 new in `profile`); one new
+  compile-fail doctest brings the doctest total to 3. `cargo test
+  --all-targets --all-features` passes with 130 lib tests plus the existing 1
+  ignored hardware-readonly integration test untouched.
+- `make check` passes: `cargo fmt --check`, strict Clippy
+  (`--all-targets --all-features -- -D warnings`), the full test suite, Rust
+  1.85.0 MSRV checking, and pinned-nightly `nightly-2026-07-18` coverage at
+  the repository's existing 99.4%-line floor (`COVERAGE_MIN_LINES` in the
+  `Makefile`, unchanged from Phase 1's documented `status.rs` exception).
+  `profile.rs` itself reports 100.00% of 503 lines, 100.00% of 55 functions,
+  and 100.00% (20/20) of measured branches; `platform.rs`'s new bounds/policy
+  code likewise reports 100.00% lines/functions/branches. The only remaining
+  uncovered line in the whole workspace is the pre-existing, already
+  documented `status.rs:1070` test-only generic gap; no new coverage
+  exception was added.
+- A new `make mutation-profile` target (eight workers, matching
+  `mutation-ec`/`mutation-discovery`/`mutation-status`) targets
+  `src/profile.rs` alone; `docs/impl-log/README.md`'s tooling table now
+  mentions it. The first and only run tested 48 mutants in 9 seconds: 32 were
+  caught and 16 were compile-time-unviable `Default::default()`
+  substitutions for deliberately non-`Default` types (`Celsius`, `Kelvin`,
+  `SensorIndex`, `AggressivenessOrder`, `RejectionReason`, `EndpointDiff`,
+  `ProfileDiff`), matching Phase 1's accepted unviable-mutant pattern. There
+  were no missed or timed-out mutants, so no survivor required a new test or
+  an explained gap.
+- No hardware access of any kind was performed: no `/dev/cros_ec`, real
+  `/sys`/`/proc`/DMI path, ignored test, or `hardware_readonly`/
+  `hardware_write` target was touched. No Cargo dependency (runtime or
+  development) was added; the runtime dependency set remains empty. No
+  `unsafe` code was added. No git write command (`add`/`commit`/`reset`/etc.)
+  was run; the working tree is left dirty for review.
 
 ## Slice 2.2: configuration parsing and validation needed for apply
 

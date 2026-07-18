@@ -6,6 +6,8 @@
 use std::error::Error;
 use std::fmt;
 
+use crate::thermal::{Celsius, SensorIndex};
+
 /// A DMI or EC identity field used in diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IdentityField {
@@ -374,6 +376,141 @@ impl fmt::Display for PlatformMismatch {
 
 impl Error for PlatformMismatch {}
 
+/// An inclusive Celsius range accepted for one profile fan endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndpointBounds {
+    minimum: Celsius,
+    maximum: Celsius,
+}
+
+impl EndpointBounds {
+    /// Creates a checked inclusive bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyBoundsError`] when `minimum` exceeds `maximum`.
+    pub const fn new(minimum: Celsius, maximum: Celsius) -> Result<Self, PolicyBoundsError> {
+        if minimum.get() > maximum.get() {
+            return Err(PolicyBoundsError { minimum, maximum });
+        }
+
+        Ok(Self { minimum, maximum })
+    }
+
+    /// Returns the inclusive lower bound.
+    #[must_use]
+    pub const fn minimum(&self) -> Celsius {
+        self.minimum
+    }
+
+    /// Returns the inclusive upper bound.
+    #[must_use]
+    pub const fn maximum(&self) -> Celsius {
+        self.maximum
+    }
+
+    /// Returns whether `value` lies within the inclusive bound.
+    #[must_use]
+    pub const fn contains(&self, value: Celsius) -> bool {
+        value.get() >= self.minimum.get() && value.get() <= self.maximum.get()
+    }
+}
+
+/// An inverted endpoint-bounds range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PolicyBoundsError {
+    /// Rejected lower bound.
+    pub minimum: Celsius,
+    /// Rejected upper bound.
+    pub maximum: Celsius,
+}
+
+impl fmt::Display for PolicyBoundsError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "policy bounds minimum {} must not exceed maximum {}",
+            self.minimum, self.maximum
+        )
+    }
+}
+
+impl Error for PolicyBoundsError {}
+
+/// The single currently supported sensor and policy bounds for dynamic
+/// profiles.
+///
+/// This is exact-sensor and exact-bound platform data; it carries no live
+/// telemetry or host/release safety threshold and performs no I/O.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProfilePolicy {
+    sensor: SensorIndex,
+    fan_off_bounds: EndpointBounds,
+    fan_max_bounds: EndpointBounds,
+}
+
+impl ProfilePolicy {
+    /// Creates a policy for one supported sensor and its endpoint bounds.
+    #[must_use]
+    pub const fn new(
+        sensor: SensorIndex,
+        fan_off_bounds: EndpointBounds,
+        fan_max_bounds: EndpointBounds,
+    ) -> Self {
+        Self {
+            sensor,
+            fan_off_bounds,
+            fan_max_bounds,
+        }
+    }
+
+    /// Returns the only sensor a profile may target under this policy.
+    #[must_use]
+    pub const fn sensor(&self) -> SensorIndex {
+        self.sensor
+    }
+
+    /// Returns the allowed range for `fan_off`.
+    #[must_use]
+    pub const fn fan_off_bounds(&self) -> EndpointBounds {
+        self.fan_off_bounds
+    }
+
+    /// Returns the allowed range for `fan_max`.
+    #[must_use]
+    pub const fn fan_max_bounds(&self) -> EndpointBounds {
+        self.fan_max_bounds
+    }
+}
+
+/// The initial direct-APU-only policy (design §15's documented examples use
+/// `fan_off` in 50–55 °C and `fan_max` in 80–85 °C on sensor 3, `cpu@4c`).
+///
+/// These bounds are a conservative starting judgment call recorded in
+/// `docs/impl-log/phase-2-safe-profile-transactions.md`; design.md does not
+/// otherwise specify exact numeric profile policy bounds, and revisiting them
+/// is expected once observe-mode traces are available (design §25).
+///
+/// # Panics
+///
+/// Never panics: sensor 3 and the fixed bound literals are always valid.
+#[must_use]
+pub fn direct_apu_profile_policy() -> ProfilePolicy {
+    ProfilePolicy::new(
+        SensorIndex::new(3).expect("sensor 3 is within the supported wire range"),
+        EndpointBounds::new(
+            Celsius::new(40).expect("40 is valid"),
+            Celsius::new(75).expect("75 is valid"),
+        )
+        .expect("fixed direct-APU fan_off bounds are internally consistent"),
+        EndpointBounds::new(
+            Celsius::new(60).expect("60 is valid"),
+            Celsius::new(95).expect("95 is valid"),
+        )
+        .expect("fixed direct-APU fan_max bounds are internally consistent"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,6 +604,61 @@ mod tests {
             left,
             EcVersion::new("e0a4f2".into(), 11, "different board".into())
         );
+    }
+
+    #[test]
+    fn endpoint_bounds_accept_the_inclusive_range_and_reject_outside_values() {
+        let bounds =
+            EndpointBounds::new(Celsius::new(40).unwrap(), Celsius::new(75).unwrap()).unwrap();
+
+        assert_eq!(bounds.minimum(), Celsius::new(40).unwrap());
+        assert_eq!(bounds.maximum(), Celsius::new(75).unwrap());
+        assert!(bounds.contains(Celsius::new(40).unwrap()));
+        assert!(bounds.contains(Celsius::new(75).unwrap()));
+        assert!(bounds.contains(Celsius::new(55).unwrap()));
+        assert!(!bounds.contains(Celsius::new(39).unwrap()));
+        assert!(!bounds.contains(Celsius::new(76).unwrap()));
+    }
+
+    #[test]
+    fn endpoint_bounds_reject_an_inverted_range() {
+        assert_eq!(
+            EndpointBounds::new(Celsius::new(76).unwrap(), Celsius::new(75).unwrap()),
+            Err(PolicyBoundsError {
+                minimum: Celsius::new(76).unwrap(),
+                maximum: Celsius::new(75).unwrap(),
+            })
+        );
+    }
+
+    #[test]
+    fn endpoint_bounds_accept_a_single_degree_range() {
+        let bounds =
+            EndpointBounds::new(Celsius::new(50).unwrap(), Celsius::new(50).unwrap()).unwrap();
+        assert!(bounds.contains(Celsius::new(50).unwrap()));
+    }
+
+    #[test]
+    fn policy_bounds_error_has_a_stable_message() {
+        let error = PolicyBoundsError {
+            minimum: Celsius::new(76).unwrap(),
+            maximum: Celsius::new(75).unwrap(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "policy bounds minimum 76 °C must not exceed maximum 75 °C"
+        );
+    }
+
+    #[test]
+    fn direct_apu_profile_policy_matches_the_documented_examples() {
+        let policy = direct_apu_profile_policy();
+
+        assert_eq!(policy.sensor(), SensorIndex::new(3).unwrap());
+        assert!(policy.fan_off_bounds().contains(Celsius::new(50).unwrap()));
+        assert!(policy.fan_off_bounds().contains(Celsius::new(55).unwrap()));
+        assert!(policy.fan_max_bounds().contains(Celsius::new(80).unwrap()));
+        assert!(policy.fan_max_bounds().contains(Celsius::new(85).unwrap()));
     }
 
     #[test]
