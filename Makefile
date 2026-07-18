@@ -8,7 +8,7 @@ ARGS ?=
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build fmt fmt-check lint test msrv coverage-lines coverage coverage-html mutation-ec mutation-discovery mutation-status check run-fanctl run-fand-observe
+.PHONY: help build fmt fmt-check lint test msrv coverage-lines coverage coverage-html mutation-ec mutation-discovery mutation-status hardware-readonly check run-fanctl run-fand-observe
 
 help:
 	@echo "framework-fan development targets"
@@ -24,6 +24,7 @@ help:
 	@echo "  make mutation-ec        Mutation-test the stable EC modules"
 	@echo "  make mutation-discovery Mutation-test platform and host discovery"
 	@echo "  make mutation-status    Mutation-test status and its read-only EC path"
+	@echo "  make hardware-readonly  Run only the ignored read-only hardware test"
 	@echo "  make check              Run all green-checkpoint checks"
 	@echo "  make run-fanctl ARGS=…  Run framework-fanctl"
 	@echo "  make run-fand-observe   Run the daemon in write-free observe mode"
@@ -99,6 +100,9 @@ mutation-status:
 		--file src/status.rs \
 		--file src/ec/transport.rs \
 		--exclude-re 'LinuxStatusHost|open_default_thermal_reader'
+
+hardware-readonly:
+	$(CARGO) test --test hardware_readonly -- --ignored
 
 check: fmt-check lint test msrv coverage
 

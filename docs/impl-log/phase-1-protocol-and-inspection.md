@@ -1,6 +1,6 @@
 # Phase 1: protocol and inspection
 
-Status: In progress
+Status: Complete
 
 Hardware authority: hardware-independent by default; narrowly invoked read-only
 tests only
@@ -23,7 +23,7 @@ run explicitly on the supported laptop.
 - [x] Confirm the crate's `rust-version = "1.85"` remains the intended MSRV and
   add an MSRV check that does not silently follow the newest installed compiler.
 - [x] Keep the initial runtime dependency set empty.
-- [ ] For every proposed dependency, first add a decision row to
+- [x] For every proposed dependency, first add a decision row to
   `docs/impl-log/README.md` and test whether a focused local/std implementation
   is smaller and auditable.
 - [x] Add test-only compile guards or path injection so default tests cannot
@@ -34,7 +34,7 @@ run explicitly on the supported laptop.
 - [x] Add a reproducible local `Makefile` for format, clippy, all-target unit
   tests, line/branch coverage, builds, and safe run modes. Keep the complete
   coverage report visible rather than publishing only a percentage.
-- [ ] Establish naming for test targets so `hardware_readonly` cannot select or
+- [x] Establish naming for test targets so `hardware_readonly` cannot select or
   be confused with future `hardware_write` tests.
 
 Entry-scaffolding evidence (2026-07-18):
@@ -516,30 +516,52 @@ Checkpoint: `feat: add read-only status command`
 
 ## Slice 1.7: ignored read-only hardware verification
 
-- [ ] Create only `tests/hardware_readonly.rs`; do not create a write test in
+- [x] Create only `tests/hardware_readonly.rs`; do not create a write test in
   this phase.
-- [ ] Mark every real-hardware test ignored with a reason.
-- [ ] Verify exact platform identity and hwmon mapping.
-- [ ] Verify supported GET command/version and parse every live sensor response.
-- [ ] Assert the command journal/adapter path contains no SET or AUTO_FAN_CTRL.
-- [ ] Document the narrow invocation:
+- [x] Mark every real-hardware test ignored with a reason.
+- [x] Verify exact platform identity and hwmon mapping.
+- [x] Verify supported GET command/version and parse every live sensor response.
+- [x] Assert the command journal/adapter path contains no SET or AUTO_FAN_CTRL.
+- [x] Document the narrow invocation:
   `cargo test --test hardware_readonly -- --ignored`.
-- [ ] Do not run a broad `cargo test -- --ignored` command.
-- [ ] Capture sanitized validation results in this log without committing
+- [x] Do not run a broad `cargo test -- --ignored` command.
+- [x] Capture sanitized validation results in this log without committing
   unnecessary machine identifiers.
+
+Completion evidence (2026-07-18):
+
+- Before the target existed,
+  `cargo test --test hardware_readonly -- --ignored` failed with “no test target
+  named `hardware_readonly`,” establishing the red without touching hardware.
+- The only Phase 1 hardware integration file is `tests/hardware_readonly.rs`.
+  Its single test is ignored with an explicit supported-hardware/read-only
+  reason. Ordinary selection reports one ignored test and performs no host or
+  device access.
+- `make hardware-readonly` expands only to
+  `cargo test --test hardware_readonly -- --ignored`; no broad ignored-test
+  command was run. The first sandboxed invocation validated identity and hwmon,
+  then failed closed at `/dev/cros_ec` open with ENOENT before any ioctl.
+- The identical reviewed target was then invoked with host-device access. It
+  passed in 0.01 seconds: the exact supported fingerprint and hwmon layout
+  matched, the complete sample parsed, and all four live thermal configurations
+  decoded through version-1 command `0x0051` GETs.
+- The integration audit recorded one GET for each supported sensor and asserted
+  that every command ID was neither `0x0050` SET nor `0x0052` AUTO_FAN_CTRL.
+  The production factory exposed only `ThermalReadEc`; no write-capable API or
+  hardware-write command was used.
 
 Checkpoint after an explicitly invoked, successful read-only check:
 `test: verify read-only EC inspection on supported hardware`
 
 ## Phase exit gate
 
-- [ ] Default tests pass with network disconnected and hardware inaccessible.
-- [ ] Protocol, units, fake transport, platform, hwmon, and status library code
+- [x] Default tests pass with network disconnected and hardware inaccessible.
+- [x] Protocol, units, fake transport, platform, hwmon, and status library code
   meet the line/branch target.
-- [ ] Any Linux syscall exception is exact, justified, and paired with an
+- [x] Any Linux syscall exception is exact, justified, and paired with an
   ignored real-hardware read test.
-- [ ] `status` cannot reach a write-capable API by construction.
-- [ ] No external runtime dependency was added without a recorded decision.
-- [ ] Format, clippy, all-target default tests, and coverage are green.
-- [ ] Every checkpoint commit is signed and reviewable.
-- [ ] Update this status and the phase index to `Complete`.
+- [x] `status` cannot reach a write-capable API by construction.
+- [x] No external runtime dependency was added without a recorded decision.
+- [x] Format, clippy, all-target default tests, and coverage are green.
+- [x] Every checkpoint commit is signed and reviewable.
+- [x] Update this status and the phase index to `Complete`.
