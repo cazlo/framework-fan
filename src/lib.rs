@@ -4,5 +4,6 @@
 //! the intended architecture and safety invariants.
 
 pub mod cpu;
+pub mod ec;
 pub mod telemetry;
 pub mod thermal;

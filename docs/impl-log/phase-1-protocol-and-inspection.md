@@ -18,7 +18,7 @@ run explicitly on the supported laptop.
 ## Entry decisions and scaffolding
 
 - [x] Select the MIT license and add `LICENSE` for Drew Paettie.
-- [ ] Add an attribution/third-party notice before copying or adapting any
+- [x] Add an attribution/third-party notice before copying or adapting any
   Framework source; identify the exact source tag/commit and files used.
 - [ ] Confirm the crate's `rust-version = "1.85"` remains the intended MSRV and
   add an MSRV check that does not silently follow the newest installed compiler.
@@ -100,34 +100,68 @@ Checkpoint: `feat: add checked thermal and telemetry units`
 
 Red tests:
 
-- [ ] Golden-test command IDs and versions for thermal GET (`0x0051`, v1), SET
+- [x] Golden-test command IDs and versions for thermal GET (`0x0051`, v1), SET
   (`0x0050`, v1), and automatic fan control (`0x0052`, supported version).
-- [ ] Golden-test GET sensor 3 as exactly four little-endian bytes.
-- [ ] Golden-test a GET response as exactly eight little-endian `u32` values.
-- [ ] Golden-test SET sensor 3 as exactly nine little-endian `u32` values.
-- [ ] Assert 55 °C encodes as 328 K (`48 01 00 00`) and 85 °C as 358 K
+- [x] Golden-test GET sensor 3 as exactly four little-endian bytes.
+- [x] Golden-test a GET response as exactly eight little-endian `u32` values.
+- [x] Golden-test SET sensor 3 as exactly nine little-endian `u32` values.
+- [x] Assert 55 °C encodes as 328 K (`48 01 00 00`) and 85 °C as 358 K
   (`66 01 00 00`).
-- [ ] Reject every response length smaller or larger than the exact ABI size.
-- [ ] Reject truncated fields, impossible conversions, invalid sensor indexes,
+- [x] Reject every response length smaller or larger than the exact ABI size.
+- [x] Reject truncated fields, impossible conversions, invalid sensor indexes,
   and caller-provided size overflow.
-- [ ] Table-test every documented EC result value and preservation of unknown
+- [x] Table-test every documented EC result value and preservation of unknown
   result codes as structured errors.
-- [ ] Property-test serialize/parse round trips over generated valid thermal
+- [x] Property-test serialize/parse round trips over generated valid thermal
   configurations without adding a runtime dependency.
-- [ ] Prove codecs do not depend on Rust struct layout, host padding, or
+- [x] Prove codecs do not depend on Rust struct layout, host padding, or
   transmute.
 
 Green/refactor:
 
-- [ ] Implement explicit little-endian readers/writers in `ec::protocol`.
-- [ ] Separate command-envelope construction, result decoding, and thermal
+- [x] Implement explicit little-endian readers/writers in `ec::protocol`.
+- [x] Separate command-envelope construction, result decoding, and thermal
   payload parsing so each is independently testable.
-- [ ] Expose no public generic raw-command API.
-- [ ] Retain the six host/release thresholds as a clearly named safety group.
-- [ ] Add exact source attribution for any constants or ABI logic adapted from
+- [x] Expose no public generic raw-command API.
+- [x] Retain the six host/release thresholds as a clearly named safety group.
+- [x] Add exact source attribution for any constants or ABI logic adapted from
   Framework sources.
-- [ ] Run mutation testing on length checks, command versions, endianness, and
+- [x] Run mutation testing on length checks, command versions, endianness, and
   EC-result comparisons once the codec stabilizes.
+
+Progress evidence (2026-07-18):
+
+- The focused red run, `cargo test --lib ec::protocol::tests`, failed at
+  `src/ec/protocol.rs:15:46` with `error[E0425]: cannot find type
+  ThermalConfig in this scope`; the other intentionally absent codec types and
+  functions failed in the same compile, before implementation was added.
+- The implementation uses explicit `u32::{to,from}_le_bytes` operations and
+  fixed byte arrays. It contains no `unsafe`, `transmute`, native-layout cast,
+  runtime dependency, filesystem/device access, or generic raw-command API.
+- Typed envelopes use thermal GET `0x0051` v1, SET `0x0050` v1, and the empty
+  all-fan automatic-control request `0x0052` v0. Version 1's indexed fan
+  parameter is not exposed by this platform-scoped API.
+- `ThermalSafetyThresholds` groups the three host and three release values
+  behind read-only accessors; fan endpoints remain separate fields.
+- The deterministic dependency-free generator round-tripped 2,048 checked
+  configurations through GET response and SET request codecs.
+- Every result from `EC_RES_SUCCESS` (0) through `EC_RES_DUP_UNAVAILABLE` (20)
+  is table-tested; values outside that set retain their complete `u32` value in
+  `EcResult::Unknown`.
+- `THIRD_PARTY_NOTICES.md` records the exact Framework source revisions, files,
+  and BSD-3-Clause notices. No third-party code was copied.
+- Focused codec tests pass (12 tests), and the all-target suite passes (39
+  hardware-independent tests).
+- Pinned-nightly coverage passes with 100% of 808 lines, 124 functions, and 28
+  measured branches. `ec::protocol` specifically covers 100% of 417 lines, 55
+  functions, and 4 measured branches; six compiler regions remain unhit but
+  contain no missed line, function, or measured branch.
+- `cargo-mutants` 27.1.0 tested 73 protocol mutants: 52 were caught and 18
+  were unviable. The only three reported misses are equivalent replacements of
+  the version accessors with the literal they already return (GET v1 → `1`, SET
+  v1 → `1`, and automatic fan control v0 → `0`); the golden command/version
+  assertions cover the meaningful value changes.
+- No real hardware path or command was accessed.
 
 Checkpoint: `feat: implement typed EC protocol codecs`
 
