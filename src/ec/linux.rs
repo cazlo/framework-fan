@@ -15,6 +15,8 @@ use super::transport::{
     EcCommand, EcError, EcTransport, SyscallFailure, SyscallOperation, TransportError,
     TransportResponseError,
 };
+#[cfg(not(test))]
+use super::transport::{ThermalReadEc, TransportThermalReadEc};
 
 const HEADER_FIELD_COUNT: usize = 5;
 const COMMAND_HEADER_SIZE: usize = HEADER_FIELD_COUNT * size_of::<u32>();
@@ -258,6 +260,11 @@ impl LinuxEcTransport<LinuxSyscalls> {
     pub(crate) fn open_default_device() -> Result<Self, EcError> {
         Self::open_with(c"/dev/cros_ec", LinuxSyscalls)
     }
+}
+
+#[cfg(not(test))]
+pub(super) fn open_default_thermal_reader() -> Result<impl ThermalReadEc, EcError> {
+    LinuxEcTransport::open_default_device().map(TransportThermalReadEc::new)
 }
 
 impl<S: Syscalls> EcTransport for LinuxEcTransport<S> {

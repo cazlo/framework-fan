@@ -455,26 +455,62 @@ Checkpoint: `feat: verify platform and discover EC telemetry`
 
 Red tests:
 
-- [ ] Test a status service composes platform identity, sensor mapping, hwmon
+- [x] Test a status service composes platform identity, sensor mapping, hwmon
   values, and thermal GET results without issuing SET or AUTO_FAN_CTRL.
-- [ ] Test command-journal assertions prove status is read-only on every success
+- [x] Test command-journal assertions prove status is read-only on every success
   and failure path.
-- [ ] Snapshot human output for supported, unsupported, partial, and failed
+- [x] Snapshot human output for supported, unsupported, partial, and failed
   status results.
-- [ ] Golden-test versioned JSON output, escaping, deterministic field order if
+- [x] Golden-test versioned JSON output, escaping, deterministic field order if
   emitted locally, raw Kelvin fields, and schema version.
-- [ ] Test broken-pipe and output errors without panicking.
-- [ ] Table-test exit codes for unsupported platform, permission, transport,
+- [x] Test broken-pipe and output errors without panicking.
+- [x] Table-test exit codes for unsupported platform, permission, transport,
   malformed response, and presentation failures.
-- [ ] Test CLI argument validation without touching device or host paths.
+- [x] Test CLI argument validation without touching device or host paths.
 
 Green/refactor:
 
-- [ ] Keep argument parsing/presentation thin; put behavior in library services.
-- [ ] Prefer a compact local parser/encoder if it remains safer and more
+- [x] Keep argument parsing/presentation thin; put behavior in library services.
+- [x] Prefer a compact local parser/encoder if it remains safer and more
   auditable than an external dependency; record the decision either way.
-- [ ] Implement `framework-fanctl status [--json]` with no write-capable path.
-- [ ] Ensure diagnostics explain which platform/sensor expectation failed.
+- [x] Implement `framework-fanctl status [--json]` with no write-capable path.
+- [x] Ensure diagnostics explain which platform/sensor expectation failed.
+
+Completion evidence (2026-07-18):
+
+- The first focused status test failed to compile because the GET-only EC
+  capability, status service/report, and injected host APIs did not exist. A
+  second presentation-focused red failed for the absent human/JSON, exit-code,
+  writer, and CLI APIs.
+- `ThermalReadEc` exposes only GET. Status is generic only over that capability,
+  and the production opener returns an opaque GET-only adapter; compile-fail
+  documentation proves SET and AUTO_FAN_CTRL cannot be named from the status
+  boundary. The write-capable `ThermalEc` remains separate for later phases.
+- Successful inspection validates identity and hwmon before opening the EC,
+  then journals exactly four version-1 command `0x0051` GETs for sensors 0–3.
+  Every host, open, and per-sensor failure path asserts no `0x0050` SET or
+  `0x0052` AUTO_FAN_CTRL command is present.
+- Human snapshots cover supported, unsupported, partial, and failed reports.
+  Schema version 1 JSON has deterministic ordering, raw Kelvin fields, typed
+  board-version output, and complete control-character escaping. The global
+  dependency record explains why this fixed encode-only schema remains local.
+- Exact arguments are `status` and `status --json`; all other forms return
+  before host/device seams. Broken pipes return process success, other writer
+  errors are presentation failures, and stable exit codes distinguish usage,
+  unsupported platform, permission (including EC access denial), transport,
+  malformed EC response, presentation, and verification failures.
+- The final all-target suite passes with 101 hardware-independent tests. Strict
+  Clippy and Rust 1.85.0 checks pass. LLVM reports 100% production-function
+  coverage and 99.49% aggregate lines; the documented 21-line gap is confined
+  to deliberately uncalled test-only generic/macro bodies plus the real-host
+  composition boundary, so the canonical floor is 99.4%. Meaningful branches
+  were reviewed and directly table-tested.
+- `make mutation-status` tested 70 mutants with eight workers: 55 were caught
+  and 15 were compile-time-unviable, with no misses or timeouts. The first run's
+  three survivors added explicit error-priority and human-command tests before
+  the clean confirmation.
+- No runtime dependency, hardware access, real host read, SET, AUTO_FAN_CTRL, or
+  commit was performed during implementation.
 
 Checkpoint: `feat: add read-only status command`
 

@@ -123,6 +123,19 @@ pub trait ThermalEc {
     fn enable_automatic_fan_control(&mut self) -> Result<(), EcError>;
 }
 
+/// Read-only thermal capability used by inspection services.
+///
+/// This trait intentionally contains only GET. Status code receives this
+/// capability and therefore cannot name or invoke SET or automatic fan control.
+pub trait ThermalReadEc {
+    /// Reads one complete thermal configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed syscall, controller-result, or malformed-response error.
+    fn get_thermal_config(&mut self, sensor: SensorIndex) -> Result<ThermalConfig, EcError>;
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EcCommand<'a> {
     pub(super) version: u32,
@@ -158,6 +171,12 @@ pub(crate) trait EcTransport {
     fn execute(&mut self, command: EcCommand<'_>) -> Result<Vec<u8>, TransportError>;
 }
 
+impl<T: EcTransport + ?Sized> EcTransport for &mut T {
+    fn execute(&mut self, command: EcCommand<'_>) -> Result<Vec<u8>, TransportError> {
+        (**self).execute(command)
+    }
+}
+
 /// An owned, exact command envelope used by deterministic journals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CommandRecord {
@@ -180,6 +199,11 @@ impl CommandRecord {
             request,
             response_capacity,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn command_id(&self) -> u32 {
+        self.command_id
     }
 }
 
@@ -206,17 +230,7 @@ impl<'a, T> TransportThermalEc<'a, T> {
 
 impl<T: EcTransport> ThermalEc for TransportThermalEc<'_, T> {
     fn get_thermal_config(&mut self, sensor: SensorIndex) -> Result<ThermalConfig, EcError> {
-        let request = ThermalGetRequest::new(sensor);
-        let response = self
-            .transport
-            .execute(EcCommand::new(
-                request.command_version(),
-                request.command_id(),
-                request.payload(),
-                request.response_capacity(),
-            ))
-            .map_err(map_transport_error)?;
-        ThermalConfig::decode_get_response(&response).map_err(EcError::MalformedResponse)
+        get_thermal_config(self.transport, sensor)
     }
 
     fn set_thermal_config(
@@ -250,6 +264,39 @@ impl<T: EcTransport> ThermalEc for TransportThermalEc<'_, T> {
             .map_err(map_transport_error)?;
         require_empty_response(&response)
     }
+}
+
+/// Adapter which owns only a GET-capable view of an underlying transport.
+pub(crate) struct TransportThermalReadEc<T> {
+    transport: T,
+}
+
+impl<T> TransportThermalReadEc<T> {
+    pub(crate) const fn new(transport: T) -> Self {
+        Self { transport }
+    }
+}
+
+impl<T: EcTransport> ThermalReadEc for TransportThermalReadEc<T> {
+    fn get_thermal_config(&mut self, sensor: SensorIndex) -> Result<ThermalConfig, EcError> {
+        get_thermal_config(&mut self.transport, sensor)
+    }
+}
+
+fn get_thermal_config(
+    transport: &mut impl EcTransport,
+    sensor: SensorIndex,
+) -> Result<ThermalConfig, EcError> {
+    let request = ThermalGetRequest::new(sensor);
+    let response = transport
+        .execute(EcCommand::new(
+            request.command_version(),
+            request.command_id(),
+            request.payload(),
+            request.response_capacity(),
+        ))
+        .map_err(map_transport_error)?;
+    ThermalConfig::decode_get_response(&response).map_err(EcError::MalformedResponse)
 }
 
 const fn map_transport_error(error: TransportError) -> EcError {

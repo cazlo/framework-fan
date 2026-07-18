@@ -19,6 +19,23 @@ pub mod protocol;
 mod transport;
 
 pub use transport::{
-    EcError, SyscallFailure, SyscallFailureCategory, SyscallOperation, ThermalEc,
+    EcError, SyscallFailure, SyscallFailureCategory, SyscallOperation, ThermalEc, ThermalReadEc,
     TransportResponseError,
 };
+
+#[cfg(test)]
+pub(crate) use transport::{CommandRecord, TransportThermalReadEc};
+
+/// Opens the production EC device behind a capability that can only issue
+/// thermal GET requests.
+///
+/// The opaque return type deliberately prevents status composition from
+/// recovering the write-capable transport or the broader future control API.
+///
+/// # Errors
+///
+/// Returns a typed device-open failure.
+#[cfg(all(not(test), target_os = "linux", target_arch = "x86_64"))]
+pub fn open_default_thermal_reader() -> Result<impl ThermalReadEc, EcError> {
+    linux::open_default_thermal_reader()
+}

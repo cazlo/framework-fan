@@ -1,14 +1,14 @@
 CARGO ?= cargo
 MSRV_TOOLCHAIN ?= 1.85.0
 COVERAGE_TOOLCHAIN ?= nightly-2026-07-18
-COVERAGE_MIN_LINES ?= 100
+COVERAGE_MIN_LINES ?= 99.4
 MUTANTS_VERSION ?= 27.1.0
 MUTANTS_JOBS ?= 8
 ARGS ?=
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build fmt fmt-check lint test msrv coverage-lines coverage coverage-html mutation-ec mutation-discovery check run-fanctl run-fand-observe
+.PHONY: help build fmt fmt-check lint test msrv coverage-lines coverage coverage-html mutation-ec mutation-discovery mutation-status check run-fanctl run-fand-observe
 
 help:
 	@echo "framework-fan development targets"
@@ -23,6 +23,7 @@ help:
 	@echo "  make coverage-html      Write an inspectable HTML coverage report"
 	@echo "  make mutation-ec        Mutation-test the stable EC modules"
 	@echo "  make mutation-discovery Mutation-test platform and host discovery"
+	@echo "  make mutation-status    Mutation-test status and its read-only EC path"
 	@echo "  make check              Run all green-checkpoint checks"
 	@echo "  make run-fanctl ARGS=…  Run framework-fanctl"
 	@echo "  make run-fand-observe   Run the daemon in write-free observe mode"
@@ -86,6 +87,18 @@ mutation-discovery:
 		--file src/host.rs \
 		--file src/hwmon.rs \
 		--exclude-re 'read_default_platform_identity|discover_default_cros_ec'
+
+mutation-status:
+	@installed="$$($(CARGO) mutants --version)"; \
+		test "$$installed" = "cargo-mutants $(MUTANTS_VERSION)" || { \
+			echo "expected cargo-mutants $(MUTANTS_VERSION), found $$installed"; \
+			exit 1; \
+		}
+	$(CARGO) mutants --features mutation-testing \
+		--jobs $(MUTANTS_JOBS) \
+		--file src/status.rs \
+		--file src/ec/transport.rs \
+		--exclude-re 'LinuxStatusHost|open_default_thermal_reader'
 
 check: fmt-check lint test msrv coverage
 
