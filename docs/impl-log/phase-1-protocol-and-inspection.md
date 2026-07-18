@@ -26,7 +26,7 @@ run explicitly on the supported laptop.
 - [ ] For every proposed dependency, first add a decision row to
   `docs/impl-log/README.md` and test whether a focused local/std implementation
   is smaller and auditable.
-- [ ] Add test-only compile guards or path injection so default tests cannot
+- [x] Add test-only compile guards or path injection so default tests cannot
   resolve `/dev/cros_ec` or real `/sys`/`/proc` paths accidentally.
 - [x] Install/configure `cargo-llvm-cov` 0.8.7 as development tooling, document
   its version, and verify nightly branch reporting on the first branched domain
@@ -52,20 +52,25 @@ Entry-scaffolding evidence (2026-07-18):
   hardware-independent tests, the pinned MSRV check, and pinned-nightly
   coverage with 100% of 1,331 lines, 170 functions, and 42 measured branches.
 - `make mutation-ec` requires cargo-mutants 27.1.0 and reproducibly targets the
-  stable protocol, restricted transport, and deterministic fake modules. An
+  stable protocol, restricted transport, deterministic fake, and safe local
+  Linux boundary logic. An
   empty development-only feature includes the crate-private fake for mutation
   analysis without compiling it in default production builds. The target
   excludes only the three documented literal-equivalent version-accessor
   replacements from Slice 1.2; changes to the actual command versions remain
-  mutation-tested. The combined target passed with 108 mutants: 82 caught and
-  26 compile-time-unviable `Default` substitutions, with no missed or timed-out
-  mutant.
+  mutation-tested. Before Slice 1.4 expanded this target to the Linux adapter,
+  the combined target passed with 108 mutants: 82 caught and 26
+  compile-time-unviable `Default` substitutions, with no missed or timed-out
+  mutant. Slice 1.4 records its focused Linux mutation result below.
 - The MSRV and mutation tools remain external development tooling; the runtime
   Cargo dependency set is still empty. Generated `mutants.out*` output is
   ignored.
-- Test path-injection/compile guards and `hardware_readonly` versus
-  `hardware_write` target enforcement remain deferred to Slices 1.4/1.7; this
-  scaffolding checkpoint does not claim either is complete.
+- Slice 1.4 supplies the first substantive path guard: the production
+  `/dev/cros_ec` constructor and libc implementation are absent under
+  `cfg(test)`, while ordinary adapter tests require both an explicit injected
+  path and injected syscall seam. Current `/sys` and `/proc`-related modules
+  remain pure and have no host-path resolver. Separate `hardware_readonly`
+  versus `hardware_write` target enforcement remains deferred to Slice 1.7.
 
 Checkpoint: `chore: establish test and coverage gates`
 
@@ -259,32 +264,85 @@ Checkpoint: `feat: add restricted EC transport and fake`
 
 Red tests around the safe boundary:
 
-- [ ] Test exact header fields: version, command, outsize, insize, and initial
+- [x] Test exact header fields: version, command, outsize, insize, and initial
   result.
-- [ ] Test contiguous header/shared-buffer sizing and reject arithmetic overflow
+- [x] Test contiguous header/shared-buffer sizing and reject arithmetic overflow
   before allocation or FFI.
-- [ ] Test short/negative syscall results, OS errors, non-success EC results,
+- [x] Test short/negative syscall results, OS errors, non-success EC results,
   response-length contradictions, and successful response extraction.
-- [ ] Test read/write plus close-on-exec open options through an injected opener
+- [x] Test read/write plus close-on-exec open options through an injected opener
   or boundary seam without opening the real device.
-- [ ] Assert the local ioctl request constant/layout against the official
+- [x] Assert the local ioctl request constant/layout against the official
   x86-64 Linux ABI value and add compile-time size/alignment checks.
-- [ ] Test no uninitialized response bytes can escape the adapter.
+- [x] Test no uninitialized response bytes can escape the adapter.
 
 Green/refactor:
 
-- [ ] Implement a small local adapter using std/core FFI and local ABI
+- [x] Implement a small local adapter using std/core FFI and local ABI
   definitions where practical; do not add a Cargo dependency merely to call one
   ioctl.
-- [ ] Confine unsafe code to `ec::linux`; add a specific `SAFETY` explanation to
+- [x] Confine unsafe code to `ec::linux`; add a specific `SAFETY` explanation to
   every unsafe block.
-- [ ] Ensure the FFI boundary knows nothing about sensors, profiles, fan policy,
+- [x] Ensure the FFI boundary knows nothing about sensors, profiles, fan policy,
   or thermal field meaning.
-- [ ] Map permission, missing-device, syscall, and EC-result failures into stable
+- [x] Map permission, missing-device, syscall, and EC-result failures into stable
   structured categories.
-- [ ] Record any truly untestable syscall line/branch as a narrow coverage
+- [x] Record any truly untestable syscall line/branch as a narrow coverage
   exception; test everything immediately before and after it.
-- [ ] Confirm ordinary tests never open `/dev/cros_ec`.
+- [x] Confirm ordinary tests never open `/dev/cros_ec`.
+
+Completion evidence (2026-07-18):
+
+- The initial focused run,
+  `cargo test --lib ec::linux::tests::official_x86_64_ioctl_abi_is_exact`,
+  failed before implementation with `E0425` for the absent header size/type,
+  ioctl request, initial result, and Linux transport symbols, plus `E0433` for
+  the absent command buffer and contradiction type. This established the red
+  step before any adapter implementation.
+- The pinned Framework `framework-system` v0.6.5 source defines a `repr(C)`
+  flexible header containing exactly five `u32` fields, uses ioctl magic
+  `0xEC`, number 0, read/write direction, initializes result to `0xFF`, and
+  interprets the syscall return as response byte count. The independently
+  implemented x86-64 request is `0xC014EC00`; compile-time assertions require a
+  20-byte, four-byte-aligned header. The pinned EmbeddedController header
+  confirms `EC_RES_SUCCESS == 0` and the structured non-success results.
+- `CommandBuffer` uses checked header-plus-maximum-shared-buffer sizing and an
+  aligned, zero-initialized `Vec<u32>`. Request and response bytes are packed
+  and extracted explicitly without transmute, padding assumptions, or
+  uninitialized storage. Negative seam returns and returned lengths above
+  `insize` are typed contradictions; short positive results return exactly the
+  reported initialized bytes and then reach the existing exact typed-response
+  validation.
+- The injected seam verifies explicit test paths, `O_RDWR | O_CLOEXEC`, exact
+  header/request bytes, ioctl value, generic open/ioctl failures, `ENOENT`, both
+  `EPERM` and `EACCES`, EC failures, short/exact/contradictory results, close
+  behavior, and zero-only response storage. The production default-device
+  constructor and all real libc declarations/implementations are under
+  `cfg(not(test))`; ordinary tests cannot resolve or open `/dev/cros_ec`.
+- Unsafe review found only three libc call blocks in `ec::linux`, one each for
+  open, ioctl, and close. Each has a local argument/lifetime/ownership `SAFETY`
+  explanation. No other changed module contains unsafe code, and the boundary
+  has no sensor, thermal, profile, or fan-policy knowledge.
+- Focused Linux tests pass (12 tests). `make check` passes with 64
+  hardware-independent tests, Rust 1.85.0 all-target/all-feature checking, and
+  pinned-nightly coverage of all 1,697 measured library lines and all 46
+  measured branches. `ec::linux` covers all 347 measured lines and all four
+  measured branches.
+- Targeted `cargo-mutants` 27.1.0 analysis of `src/ec/linux.rs`, excluding only
+  the real `LinuxSyscalls` libc implementation and compile-guarded default-path
+  constructor, tested 30 safe-boundary mutants: 27 were caught and three were
+  compile-time-unviable `Default` substitutions for deliberately non-`Default`
+  types. There were no missed or timed-out mutants.
+- The expanded reproducible `make mutation-ec` gate was then rerun across the
+  protocol, transport, fake, and Linux safe-boundary modules: 140 mutants were
+  tested, 110 caught, and 30 compile-time-unviable, with no missed or timed-out
+  mutant.
+- The coverage-exception table names only the three real libc calls and the
+  deliberately test-disabled default-path constructor. The injected seam
+  covers all safe logic immediately before and after them; a real kernel/device
+  call remains deferred to Slice 1.7's ignored read-only hardware target.
+- No dependency, real device access, hardware test, actual ioctl, or commit was
+  performed.
 
 Checkpoint: `feat: add minimal Linux EC ioctl transport`
 

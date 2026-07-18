@@ -65,6 +65,8 @@ mutation-ec:
 		--file src/ec/protocol.rs \
 		--file src/ec/transport.rs \
 		--file src/ec/fake.rs \
+		--file src/ec/linux.rs \
+		--exclude-re 'LinuxSyscalls|open_default_device' \
 		--exclude-re 'ThermalGetRequest::command_version -> u32 with 1$$' \
 		--exclude-re 'ThermalSetRequest::command_version -> u32 with 1$$' \
 		--exclude-re 'AutomaticFanControlRequest::command_version -> u32 with 0$$'

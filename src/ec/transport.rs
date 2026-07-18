@@ -14,6 +14,19 @@ pub enum SyscallOperation {
     Open,
     /// Submitting a command to the EC driver failed.
     Command,
+    /// Closing the EC device failed.
+    Close,
+}
+
+/// Stable category for operating-system failures at the device boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyscallFailureCategory {
+    /// The configured EC device does not exist.
+    MissingDevice,
+    /// The process lacks permission to use the EC device.
+    PermissionDenied,
+    /// Any other operating-system failure.
+    Other,
 }
 
 /// A transport syscall failure which preserves an OS error code when present.
@@ -25,6 +38,42 @@ pub struct SyscallFailure {
     pub raw_os_error: Option<i32>,
 }
 
+impl SyscallFailure {
+    /// Classifies Linux's stable `ENOENT`, `EPERM`, and `EACCES` values without
+    /// hiding the original OS error number.
+    #[must_use]
+    pub const fn category(self) -> SyscallFailureCategory {
+        match self.raw_os_error {
+            Some(2) => SyscallFailureCategory::MissingDevice,
+            Some(1 | 13) => SyscallFailureCategory::PermissionDenied,
+            Some(_) | None => SyscallFailureCategory::Other,
+        }
+    }
+}
+
+/// A contradiction detected immediately around the ioctl boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportResponseError {
+    /// The request cannot be represented by the ABI's `u32` outsize field.
+    RequestLengthTooLarge { length: usize },
+    /// The response capacity cannot be represented by the ABI's `u32` insize.
+    ResponseCapacityTooLarge { capacity: usize },
+    /// Header and shared-buffer sizing overflowed before allocation.
+    StorageSizeOverflow,
+    /// A syscall seam returned a negative count without an OS error.
+    NegativeSyscallReturn { returned: isize },
+    /// The driver claimed more response bytes than the advertised capacity.
+    ResponseLengthExceedsCapacity { returned: usize, capacity: usize },
+}
+
+impl fmt::Display for TransportResponseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+impl Error for TransportResponseError {}
+
 /// A failure visible through the restricted thermal EC interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EcError {
@@ -32,6 +81,8 @@ pub enum EcError {
     Syscall(SyscallFailure),
     /// The EC completed the command with a non-success result.
     Controller(EcFailure),
+    /// The kernel boundary returned a contradictory response description.
+    TransportResponse(TransportResponseError),
     /// The response bytes do not form the exact typed thermal response.
     MalformedResponse(ProtocolError),
 }
@@ -100,6 +151,7 @@ impl<'a> EcCommand<'a> {
 pub(crate) enum TransportError {
     Syscall(SyscallFailure),
     Controller(EcFailure),
+    TransportResponse(TransportResponseError),
 }
 
 pub(crate) trait EcTransport {
@@ -204,6 +256,7 @@ const fn map_transport_error(error: TransportError) -> EcError {
     match error {
         TransportError::Syscall(error) => EcError::Syscall(error),
         TransportError::Controller(error) => EcError::Controller(error),
+        TransportError::TransportResponse(error) => EcError::TransportResponse(error),
     }
 }
 
@@ -359,6 +412,18 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "Syscall(SyscallFailure { operation: Open, raw_os_error: None })"
+        );
+        let contradiction = TransportResponseError::ResponseLengthExceedsCapacity {
+            returned: 5,
+            capacity: 4,
+        };
+        assert_eq!(
+            contradiction.to_string(),
+            "ResponseLengthExceedsCapacity { returned: 5, capacity: 4 }"
+        );
+        assert_eq!(
+            map_transport_error(TransportError::TransportResponse(contradiction)),
+            EcError::TransportResponse(contradiction)
         );
     }
 }

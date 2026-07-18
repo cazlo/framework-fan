@@ -9,6 +9,8 @@
     )
 )]
 pub(crate) mod fake;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod linux;
 pub mod protocol;
 #[cfg_attr(
     not(test),
@@ -16,4 +18,7 @@ pub mod protocol;
 )]
 mod transport;
 
-pub use transport::{EcError, SyscallFailure, SyscallOperation, ThermalEc};
+pub use transport::{
+    EcError, SyscallFailure, SyscallFailureCategory, SyscallOperation, ThermalEc,
+    TransportResponseError,
+};

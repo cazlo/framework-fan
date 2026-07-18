@@ -78,7 +78,8 @@ not an entire file.
 
 | Code location | Uncovered behavior | Why a fake is insufficient | Validation substitute | Tracking issue |
 |---|---|---|---|---|
-| _None_ | | | | |
+| `ec::linux::LinuxSyscalls::{open, ioctl, close}` | The three real libc calls and their kernel-return branches | The injected seam proves all safe inputs and outcomes but cannot prove that the running kernel accepts the request or that a real device returns the expected ABI | Compile and lint the non-test implementation; exercise every safe pre/post-boundary path through `TestSyscalls`; defer the real read-only command to Slice 1.7's ignored `hardware_readonly` target | Phase 1 Slice 1.7 |
+| `ec::linux::LinuxEcTransport<LinuxSyscalls>::open_default_device` | Resolution and opening of the production `/dev/cros_ec` path | The constructor is deliberately absent under `cfg(test)` so an ordinary test cannot resolve or open the real device | Non-test all-target/MSRV compile checks plus explicit injected-path open tests; defer real-path use to Slice 1.7 | Phase 1 Slice 1.7 |
 
 ## Dependency and development-tooling decisions
 
@@ -89,7 +90,7 @@ The default is no external Cargo dependency. Add a row before changing
 |---|---|---|---|---|
 | Minimum supported Rust validation | Rust 1.85.0 toolchain | Checking only with the default installed compiler would not detect accidental MSRV drift | Approved pinned development toolchain outside the crate; `make msrv` runs `cargo +1.85.0 check --all-targets --all-features`, and the canonical `make check` includes it | Apache-2.0 OR MIT |
 | Development coverage reporting | `cargo-llvm-cov` 0.8.7 with pinned nightly LLVM tools | Direct `llvm-cov` scripting would duplicate target discovery/report wiring | Approved development-only tool installed outside the crate; adds no runtime or `Cargo.toml` dependency | Apache-2.0 OR MIT |
-| Development mutation testing | `cargo-mutants` 27.1.0 | Hand-editing mutations would be incomplete and difficult to reproduce | Approved development-only tool installed outside the crate; `make mutation-ec` verifies the installed version, enables the empty `mutation-testing` feature so the crate-private fake is analyzed without entering default production builds, and targets the stable protocol, restricted transport, and fake modules; review equivalent/unviable mutants rather than weakening tests | MIT OR Apache-2.0 |
+| Development mutation testing | `cargo-mutants` 27.1.0 | Hand-editing mutations would be incomplete and difficult to reproduce | Approved development-only tool installed outside the crate; `make mutation-ec` verifies the installed version, enables the empty `mutation-testing` feature so the crate-private fake is analyzed without entering default production builds, and targets the stable protocol, restricted transport, fake, and safe Linux boundary logic while excluding the real libc calls and compile-guarded default device constructor; review equivalent/unviable mutants rather than weakening tests | MIT OR Apache-2.0 |
 
 ## Hardware-write approval record
 

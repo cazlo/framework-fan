@@ -54,8 +54,9 @@ Revision: tag `v0.6.5`
 File consulted:
 
 - `framework_lib/src/chromium_ec/cros_ec.rs` — Linux `/dev/cros_ec` command
-  header and ioctl transport design facts. This transport is not implemented in
-  the current pure-codec slice.
+  header, ioctl request construction, initial result value, and shared-buffer
+  transport design facts. The local adapter independently implements those ABI
+  facts without copying Framework source code.
 
 Upstream: <https://github.com/FrameworkComputer/framework-system/tree/v0.6.5>
 
