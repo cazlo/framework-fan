@@ -5,5 +5,8 @@
 
 pub mod cpu;
 pub mod ec;
+pub mod host;
+pub mod hwmon;
+pub mod platform;
 pub mod telemetry;
 pub mod thermal;

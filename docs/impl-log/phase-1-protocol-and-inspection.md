@@ -350,28 +350,104 @@ Checkpoint: `feat: add minimal Linux EC ioctl transport`
 
 Red tests using temporary fixture trees:
 
-- [ ] Match the exact manufacturer, product, board, BIOS, and EC identity fields
+- [x] Match the exact manufacturer, product, board, BIOS, and EC identity fields
   required by the supported platform definition.
-- [ ] Reject missing, empty, malformed, permission-denied, conflicting, and
+- [x] Reject missing, empty, malformed, permission-denied, conflicting, and
   unsupported identity fields with field-specific errors.
-- [ ] Discover `cros_ec` by hwmon `name`, independent of `hwmonN` ordering.
-- [ ] Map all expected sensors by label and reject missing, duplicate,
+- [x] Discover `cros_ec` by hwmon `name`, independent of `hwmonN` ordering.
+- [x] Map all expected sensors by label and reject missing, duplicate,
   unexpected, swapped, or malformed labels.
-- [ ] Parse temperature, actual RPM, and target RPM values with checked units.
-- [ ] Reject missing, nonnumeric, negative, overflowed, contradictory, or stale
+- [x] Parse temperature, actual RPM, and target RPM values with checked units.
+- [x] Reject missing, nonnumeric, negative, overflowed, contradictory, or stale
   readings as designed.
-- [ ] Test fixture roots are explicit parameters and symlink/path behavior cannot
+- [x] Test fixture roots are explicit parameters and symlink/path behavior cannot
   escape the intended test root unexpectedly.
-- [ ] Test platform fingerprint equality, stable serialization fields, and
+- [x] Test platform fingerprint equality, stable serialization fields, and
   useful mismatch diagnostics.
 
 Green/refactor:
 
-- [ ] Implement `platform` definitions separately from filesystem readers.
-- [ ] Implement `hwmon` discovery against an injected root.
-- [ ] Preserve raw identity/telemetry values needed for diagnostics without
+- [x] Implement `platform` definitions separately from filesystem readers.
+- [x] Implement `hwmon` discovery against an injected root.
+- [x] Preserve raw identity/telemetry values needed for diagnostics without
   permitting best-effort hardware guesses.
-- [ ] Reach full coverage for fixture-backed discovery and matching.
+- [x] Reach full coverage for fixture-backed discovery and matching.
+
+Completion evidence (2026-07-18):
+
+- The first focused platform run,
+  `cargo test --lib platform::tests::exact_supported_identity_matches_and_serializes_stably`,
+  failed with E0425/E0433 for the absent supported definition, secure reader,
+  identity function, and fingerprint. After the platform layer was green, the
+  focused hwmon run failed with E0425/E0433 for absent discovery, sampling, and
+  epoch APIs. A later regression test observed permission failure during layout
+  revalidation incorrectly collapse to `ContradictoryLayout`; it failed with
+  the exact observed and expected structured errors before the propagation fix.
+- `platform` is pure and contains the exact A7/BIOS 03.20/EC `e0a4f2` plus EC
+  board-version 10 definition and exact four-slot label layout. `host` owns the
+  root-confined readers and robust EC report parser. Fingerprints compare
+  normalized fields, retain the raw EC report for diagnostics, serialize fields
+  in a stable order, and report all support mismatches in that order.
+- `hwmon` finds `cros_ec` by `name` regardless of `hwmonN`, requires the exact
+  `temp1`–`temp4` label mapping, and reads `tempN_input`, `fan1_input`, and
+  `fan1_target` into checked `MilliCelsius`/`Rpm` values. Caller-supplied epochs
+  make freshness explicit without inventing filesystem timestamps; the device
+  name and label layout are revalidated before each sample.
+- Fixture roots reject traversal and symlink escapes. Permission, missing, and
+  other read outcomes use an injected deterministic seam. Unit-test builds have
+  no production-root constructor; production hwmon class symlinks are confined
+  to canonical targets below `/sys/devices`.
+- Focused platform, host, and hwmon tests pass. The all-target suite passes with
+  87 hardware-independent tests. Pinned-nightly coverage reports 100% of all
+  measured library lines; the new platform, host, and hwmon modules each have
+  100% line and function coverage. The final report covers 3,139 lines and 341
+  functions, with 95.73% of 164 measured branches. Branch coverage was
+  inspected: all
+  meaningful hardware-independent decisions are exercised; remaining compiler
+  regions are short-circuit/generic instrumentation artifacts or the existing
+  documented OS boundaries.
+- Rust 1.85.0 all-target/all-feature checking and strict Clippy pass. No runtime
+  dependency, unsafe code, host sysfs read, hardware/device command, or commit
+  was added or performed.
+- The first targeted `make mutation-discovery` run tested 140 mutants in 47
+  seconds: 108 were caught, 21 were compile-time-unviable, and 11 survived. The
+  survivors exposed redundant EC missing-part flags and insufficient assertions
+  around malformed hwmon names/files, zero-valued checked readings, normalized
+  EC equality, and ordered mismatch formatting. The redundant branches were
+  removed and focused tests were added for every meaningful survivor. The
+  post-fix run used eight mutant workers under cargo-mutants' 16-task shared
+  jobserver and tested 134 mutants in 14.9 seconds: 113 were caught and 21 were
+  compile-time-unviable, with no misses or timeouts. `make mutation-discovery`
+  is the reproducible target.
+- Independent-review follow-up established three additional focused reds. The
+  fingerprint test failed to compile with E0599 before the read-only accessor
+  and private proof fields were added. The exact EC-field test expected
+  `MissingPart` when `RO version` was absent but the old generic parser returned
+  `Ok`. The canonical-label test expected `MalformedLabelFile` for
+  `temp01_label` but discovery returned `Ok`. The focused suites are green after
+  requiring exact RO/RW/build fields, preserving build case, ignoring unrelated
+  `-ec:` diagnostics, rejecting noncanonical label filenames and leading-plus
+  readings, and making `match_identity` the fingerprint's sole constructor.
+- The verified production EC identity root is
+  `/sys/class/chromeos/cros_ec`; the former debugfs path was removed. The two
+  compile-guarded production sysfs constructors now have narrow entries in the
+  global coverage-exception table, while all safe parsing, path confinement,
+  and canonical-target logic remains fixture-covered. The fingerprint privacy
+  compile-fail doctest passes.
+- A fresh eight-worker mutation run after the independent-review changes tested
+  145 mutants in 16 seconds: 118 were caught, 25 were compile-time-unviable,
+  and two survived. The survivors inverted the repeated-field equality in
+  `set_ec_build` and weakened the integer grammar's first disjunction. Focused
+  tests now prove an identical repeated recognized EC field is accepted while
+  a differing repeat conflicts, including a continuation that would otherwise
+  hide the inversion. Empty, leading-plus, and nondigit readings are asserted
+  independently, and the integer grammar was simplified so invalid syntax
+  cannot fall through as overflow. The final eight-worker confirmation tested
+  144 mutants in 16.1 seconds: 119 were caught and 25 were
+  compile-time-unviable, with no misses or timeouts.
+- The final canonical `make check` passes formatting, strict Clippy, all 87
+  hardware-independent tests, Rust 1.85.0 checking, and pinned-nightly
+  100%-line coverage.
 
 Checkpoint: `feat: verify platform and discover EC telemetry`
 

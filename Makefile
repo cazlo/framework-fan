@@ -7,7 +7,7 @@ ARGS ?=
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build fmt fmt-check lint test msrv coverage-lines coverage coverage-html mutation-ec check run-fanctl run-fand-observe
+.PHONY: help build fmt fmt-check lint test msrv coverage-lines coverage coverage-html mutation-ec mutation-discovery check run-fanctl run-fand-observe
 
 help:
 	@echo "framework-fan development targets"
@@ -21,6 +21,7 @@ help:
 	@echo "  make coverage           Run pinned-nightly line and branch coverage"
 	@echo "  make coverage-html      Write an inspectable HTML coverage report"
 	@echo "  make mutation-ec        Mutation-test the stable EC modules"
+	@echo "  make mutation-discovery Mutation-test platform and host discovery"
 	@echo "  make check              Run all green-checkpoint checks"
 	@echo "  make run-fanctl ARGS=…  Run framework-fanctl"
 	@echo "  make run-fand-observe   Run the daemon in write-free observe mode"
@@ -70,6 +71,18 @@ mutation-ec:
 		--exclude-re 'ThermalGetRequest::command_version -> u32 with 1$$' \
 		--exclude-re 'ThermalSetRequest::command_version -> u32 with 1$$' \
 		--exclude-re 'AutomaticFanControlRequest::command_version -> u32 with 0$$'
+
+mutation-discovery:
+	@installed="$$($(CARGO) mutants --version)"; \
+		test "$$installed" = "cargo-mutants $(MUTANTS_VERSION)" || { \
+			echo "expected cargo-mutants $(MUTANTS_VERSION), found $$installed"; \
+			exit 1; \
+		}
+	$(CARGO) mutants \
+		--file src/platform.rs \
+		--file src/host.rs \
+		--file src/hwmon.rs \
+		--exclude-re 'read_default_platform_identity|discover_default_cros_ec'
 
 check: fmt-check lint test msrv coverage
 

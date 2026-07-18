@@ -59,6 +59,32 @@ Observed on BIOS 03.20:
 These measurements motivate the initial `responsive` profile but are not
 treated as universal constants.
 
+The initial platform allowlist is deliberately exact. A host is supported only
+when every normalized field below matches; values are compared after removing
+only the line ending normally supplied by sysfs:
+
+| Fingerprint field | Required value |
+|---|---|
+| `sys_vendor` | `Framework` |
+| `product_name` | `Laptop 13 (AMD Ryzen 7040Series)` |
+| `product_version` | `A7` |
+| `board_vendor` | `Framework` |
+| `board_name` | `FRANMDCP07` |
+| `board_version` | `A7` |
+| `bios_vendor` | `INSYDE Corp.` |
+| `bios_version` | `03.20` |
+| EC build identifier | `e0a4f2` |
+| EC board version | `10` |
+
+The EC version report at `/sys/class/chromeos/cros_ec/version` used to establish
+this definition contains exact `RO version`, `RW version`, and `Build info`
+fields with value `azalea_v3.4.113405-ec:e0a4f2,os`, plus `Board version: 10`.
+All three build-bearing fields are required and must agree. Unrelated diagnostic
+lines are ignored even if they contain `-ec:`. Hexadecimal build text is parsed
+case-sensitively: uppercase is syntactically valid and preserved, but does not
+match the lowercase supported fingerprint. The full raw report is retained for
+diagnostics but does not affect normalized fingerprint equality.
+
 ## 3. Goals
 
 - Use official Framework/Chromium EC host-command interfaces.
@@ -372,6 +398,23 @@ The sampler discovers the EC hwmon directory by reading each `name` file and
 matching `cros_ec`. It maps sensors by their label files and rejects duplicate,
 missing, or unexpected mappings.
 
+The mapping is positional as well as label-based: Linux `temp1` through
+`temp4` must be sensor indexes 0 through 3 with the labels in the table in
+section 2. Only canonical filenames `temp1_label` through `temp4_label` are
+accepted; alternate numeric spellings such as `temp01_label` and
+`temp+1_label` are malformed. A known label in another slot is rejected as
+swapped. Actual fan RPM comes only from `fan1_input`; the EC target comes only
+from `fan1_target`. Temperatures are parsed as checked millidegrees Celsius and
+fan values as checked RPM. Input integers must use canonical sysfs syntax with
+no whitespace or leading plus sign.
+
+Filesystem readers receive explicit roots. Test roots are canonicalized and
+cannot be escaped through relative components or symlinks; deterministic read
+failures are injected through the reader seam. The production hwmon reader
+allows the kernel's `/sys/class/hwmon` links only when their canonical targets
+remain below `/sys/devices`. Production `/sys` roots are absent from unit-test
+builds.
+
 Each `TelemetrySample` contains:
 
 - Monotonic timestamp and elapsed interval.
@@ -381,6 +424,12 @@ Each `TelemetrySample` contains:
 - Aggregate and per-core CPU utilization deltas.
 - AC/battery state when available.
 - Telemetry validity and age.
+
+Hwmon sampling itself does not infer freshness from filesystem timestamps.
+Callers assign a sampling epoch, and consumers must explicitly require the
+expected epoch; a mismatched epoch is stale. The hwmon name and exact label
+layout are revalidated before values are accepted, so a changed device or
+layout is contradictory rather than silently reinterpreted.
 
 Sampling faster than once per second does not provide additional EC thermal
 updates on the target platform. The default loop interval is therefore one
