@@ -1,0 +1,28 @@
+[package]
+name = "framework-fan"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+description = "A testable userspace fan-policy controller for Framework laptops"
+
+[lib]
+name = "framework_fan"
+path = "src/lib.rs"
+
+[[bin]]
+name = "framework-fanctl"
+path = "src/bin/framework-fanctl.rs"
+
+[[bin]]
+name = "framework-fand"
+path = "src/bin/framework-fand.rs"
+
+[dependencies]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = "deny"
+pedantic = "warn"
