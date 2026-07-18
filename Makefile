@@ -3,6 +3,7 @@ MSRV_TOOLCHAIN ?= 1.85.0
 COVERAGE_TOOLCHAIN ?= nightly-2026-07-18
 COVERAGE_MIN_LINES ?= 100
 MUTANTS_VERSION ?= 27.1.0
+MUTANTS_JOBS ?= 8
 ARGS ?=
 
 .DEFAULT_GOAL := help
@@ -63,6 +64,7 @@ mutation-ec:
 			exit 1; \
 		}
 	$(CARGO) mutants --features mutation-testing \
+		--jobs $(MUTANTS_JOBS) \
 		--file src/ec/protocol.rs \
 		--file src/ec/transport.rs \
 		--file src/ec/fake.rs \
@@ -79,6 +81,7 @@ mutation-discovery:
 			exit 1; \
 		}
 	$(CARGO) mutants \
+		--jobs $(MUTANTS_JOBS) \
 		--file src/platform.rs \
 		--file src/host.rs \
 		--file src/hwmon.rs \
