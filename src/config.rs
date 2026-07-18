@@ -1,0 +1,2686 @@
+//! Configuration parsing and semantic validation (design §15).
+//!
+//! Parsing and semantic validation are two separate stages with two separate
+//! structured error types, mirroring the module boundary design.md §8
+//! describes for `config`:
+//!
+//! - [`parse`] turns configuration text into a [`Document`]: a generic,
+//!   typed tree of tables and scalar values. It reports only [`SyntaxError`]
+//!   -- lexical and structural problems with the text itself -- with the
+//!   1-based source line the problem was found on. It performs no schema
+//!   checks at all; `parse` succeeds on any document built entirely from
+//!   this module's supported TOML subset, whether or not its keys or shape
+//!   mean anything to this program.
+//! - [`validate`] walks an already-parsed [`Document`] against this
+//!   program's schema and a platform [`ProfilePolicy`], and reports every
+//!   violated [`SemanticViolation`] together as a [`SemanticViolations`]
+//!   rather than stopping at the first one, mirroring
+//!   [`crate::profile::ProfileRejection`]'s collect-everything shape.
+//!
+//! # Supported TOML subset
+//!
+//! This module implements a compact local parser for exactly the subset the
+//! current configuration schema needs, rather than adding an external TOML
+//! dependency. See `docs/impl-log/README.md`'s dependency decision table for
+//! the recorded rationale. Supported:
+//!
+//! - `#` line comments (to end of line, outside strings) and blank lines.
+//! - Bare `key = value` assignments, one per line. Bare keys are non-empty
+//!   ASCII letters, digits, `_`, and `-`.
+//! - `[table.sub.tables]` headers with dotted paths of bare keys (optional
+//!   whitespace around each `.`). Implicit intermediate tables are created
+//!   as needed; explicitly redeclaring the same table path, or using a path
+//!   already used as a plain key, is a syntax error.
+//! - Signed decimal integers (`i64` range) and simple decimal floats
+//!   (`-?digits.digits`, no exponents, no `inf`/`nan`).
+//! - Double-quoted strings with `\"`, `\\`, `\n`, `\t`, and `\r` escapes.
+//!
+//! Everything else -- booleans, arrays, inline tables, array-of-tables
+//! (`[[...]]`), multi-line/literal strings, quoted keys, numeric
+//! underscores/exponents -- is outside the subset and is rejected as a
+//! [`SyntaxError`] rather than silently accepted or skipped. None of the
+//! schema this slice implements needs them; if a later phase does, the
+//! dependency decision should be revisited rather than growing this parser
+//! ad hoc.
+//!
+//! # Recognized keys, unknown-key policy, and deferred fields
+//!
+//! Semantic validation recognizes exactly these top-level keys: `version`,
+//! `baseline_profile`, `stop_behavior`, `profiles`, and `policy`. Any other
+//! top-level key is an unknown-key [`SemanticViolation`]. Within
+//! `[profiles.NAME]`, only a nested `apu` table is recognized (the initial
+//! direct-APU-only restriction, design §15); any other key is reported as
+//! [`SemanticViolation::UnsupportedProfileSensor`]. Within
+//! `[profiles.NAME.apu]`, only `fan_off_c` and `fan_max_c` are recognized;
+//! any other key is an unknown-key violation.
+//!
+//! `stop_behavior` and the `[policy]` table are design §15 fields this
+//! slice does not yet act on. They are **recognized but deferred**: a
+//! present `stop_behavior` must be a string (but its value is not checked
+//! against any enum of allowed behaviors), and a present `policy` must be a
+//! table (but its contents are accepted structurally without any field-level
+//! validation). This keeps a clean extension path for Phase 4's policy
+//! daemon to add real validation for both without this slice inventing
+//! throwaway rules it cannot yet act on. Both are exercised by tests proving
+//! they are accepted, not silently dropped.
+//!
+//! # Reuse of the profile domain
+//!
+//! Semantic validation does not duplicate the ordering, bounds, or
+//! aggressiveness logic [`crate::profile`] and [`crate::platform`] already
+//! implement. Each `[profiles.NAME.apu]` table's `fan_off_c`/`fan_max_c`
+//! becomes a [`crate::profile::Profile`] through [`Profile::new`] itself
+//! (reusing its `fan_off < fan_max` ordering check verbatim), platform
+//! bounds are checked by calling
+//! [`Profile::validate_against_policy`] itself (reusing its sensor and
+//! bounds checks verbatim), and the baseline-aggressiveness invariant is
+//! checked with [`Profile::is_at_least_as_aggressive_as`] verbatim. Static
+//! configuration validation has no live EC reading, so it cannot supply the
+//! real live host-warning threshold `validate_against_policy` also checks;
+//! it supplies `Celsius::new(i32::MAX)` as a permissive sentinel so that
+//! component of the shared check is always satisfied at this layer by
+//! construction. The true `fan_max < live host_warning` invariant is
+//! Slice 2.3's live thermal safety validator's responsibility.
+//!
+//! # Profile-name uniqueness
+//!
+//! This TOML subset only allows a profile to be defined by declaring its
+//! `[profiles.NAME.apu]` table header; the parser's duplicate-table
+//! detection (a [`SyntaxError`]) therefore already makes two profiles
+//! sharing one name structurally unreachable before semantic validation
+//! ever runs. No separate semantic uniqueness check exists because none is
+//! needed; this is exercised directly by a test asserting the exact
+//! [`SyntaxErrorKind::DuplicateTable`] produced by two `[profiles.x.apu]`
+//! headers.
+
+use std::error::Error;
+use std::fmt::{self, Write as _};
+use std::io::{self, Write};
+
+use crate::platform::ProfilePolicy;
+use crate::profile::{AggressivenessOrder, Profile, ProfileError, ProfileRejection};
+use crate::status::ExitCode;
+use crate::thermal::{Celsius, TemperatureError};
+
+/// The only schema version this program currently understands.
+pub const SUPPORTED_SCHEMA_VERSION: i64 = 1;
+
+/// A 1-based source line within configuration text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Location {
+    /// 1-based line number.
+    pub line: usize,
+}
+
+impl fmt::Display for Location {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "line {}", self.line)
+    }
+}
+
+/// A parsed scalar value in the supported TOML subset.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    /// A signed decimal integer.
+    Integer(i64),
+    /// A simple decimal float (no exponents).
+    Float(f64),
+    /// A double-quoted string with escapes already resolved.
+    String(String),
+}
+
+/// The stable machine-readable kind of a [`Value`] or [`Node`], used in
+/// "expected X, found Y" diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueKind {
+    /// [`Value::Integer`].
+    Integer,
+    /// [`Value::Float`].
+    Float,
+    /// [`Value::String`].
+    String,
+    /// [`Node::Table`].
+    Table,
+}
+
+impl fmt::Display for ValueKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Integer => "integer",
+            Self::Float => "float",
+            Self::String => "string",
+            Self::Table => "table",
+        })
+    }
+}
+
+impl Value {
+    #[must_use]
+    const fn kind(&self) -> ValueKind {
+        match self {
+            Self::Integer(_) => ValueKind::Integer,
+            Self::Float(_) => ValueKind::Float,
+            Self::String(_) => ValueKind::String,
+        }
+    }
+}
+
+/// One entry in a [`Table`]: either a scalar [`Value`] or a nested [`Table`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Node {
+    /// A scalar value assigned with `key = value`.
+    Value(Value),
+    /// A table, declared by a `[header]` (or an implicit ancestor of one).
+    Table(Table),
+}
+
+impl Node {
+    #[must_use]
+    const fn kind(&self) -> ValueKind {
+        match self {
+            Self::Value(value) => value.kind(),
+            Self::Table(_) => ValueKind::Table,
+        }
+    }
+
+    /// Returns this node as a table, or `None` if it is a scalar value.
+    #[must_use]
+    pub const fn as_table(&self) -> Option<&Table> {
+        match self {
+            Self::Table(table) => Some(table),
+            Self::Value(_) => None,
+        }
+    }
+}
+
+/// A parsed table: an ordered, duplicate-free sequence of key/[`Node`]
+/// entries.
+///
+/// Entries preserve source (insertion) order so semantic diagnostics and
+/// presentation stay deterministic without a separate sort step.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Table {
+    entries: Vec<(String, Node)>,
+    explicit: bool,
+}
+
+impl Table {
+    /// Returns the node for `key`, if present.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&Node> {
+        self.entries
+            .iter()
+            .find(|(entry_key, _)| entry_key == key)
+            .map(|(_, node)| node)
+    }
+
+    /// Returns the sub-table for `key`, if present and if it is a table.
+    #[must_use]
+    pub fn get_table(&self, key: &str) -> Option<&Self> {
+        self.get(key).and_then(Node::as_table)
+    }
+
+    /// Returns every entry in source order.
+    #[must_use]
+    pub fn entries(&self) -> &[(String, Node)] {
+        &self.entries
+    }
+}
+
+/// A fully parsed configuration document: syntax-valid, schema-agnostic.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Document {
+    root: Table,
+}
+
+impl Document {
+    /// Returns the document's top-level table.
+    #[must_use]
+    pub const fn root(&self) -> &Table {
+        &self.root
+    }
+}
+
+/// A lexical or structural problem with configuration text.
+///
+/// Distinct from [`SemanticViolations`]: a document can be syntactically
+/// perfect TOML-subset text and still fail every semantic check, or contain
+/// a single stray character and never reach semantic validation at all.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SyntaxError {
+    /// The line the problem was found on.
+    pub location: Location,
+    /// The exact problem.
+    pub kind: SyntaxErrorKind,
+}
+
+impl fmt::Display for SyntaxError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}: {}", self.location, self.kind)
+    }
+}
+
+impl Error for SyntaxError {}
+
+/// The exact kind of lexical or structural problem found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SyntaxErrorKind {
+    /// A value began with a character outside the supported subset (for
+    /// example a bare word, which would be a TOML boolean/date/bare literal
+    /// this parser does not support).
+    UnexpectedCharacter(char),
+    /// A double-quoted string was never closed before the line ended.
+    UnterminatedString,
+    /// A backslash was followed by a character outside the supported escape
+    /// set.
+    InvalidEscape(char),
+    /// Text that looked like it should be a number did not fit this
+    /// parser's strict integer/float grammar (including `i64` overflow).
+    InvalidNumber(String),
+    /// A key/value line had no `=`.
+    ExpectedEquals,
+    /// A key or table-header segment was empty.
+    ExpectedKey,
+    /// A key or table-header segment contained characters outside the
+    /// supported bare-key set.
+    InvalidKey(String),
+    /// A key/value line had nothing after `=`.
+    ExpectedValue,
+    /// A `[` line never reached a closing `]`.
+    UnclosedTableHeader,
+    /// A `[[...]]` array-of-tables header was used; this subset does not
+    /// support arrays of tables.
+    ArrayOfTablesNotSupported,
+    /// The same key was assigned twice within one table.
+    DuplicateKey(String),
+    /// The same table path was declared with its own `[header]` twice.
+    DuplicateTable(String),
+    /// A table header path reused a name already assigned as a plain key.
+    TableConflictsWithKey(String),
+    /// A value was followed by more text on the same line.
+    TrailingContent(String),
+}
+
+impl fmt::Display for SyntaxErrorKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnexpectedCharacter(character) => {
+                write!(formatter, "unexpected character `{character}`")
+            }
+            Self::UnterminatedString => formatter.write_str("unterminated string"),
+            Self::InvalidEscape(character) => {
+                write!(formatter, "invalid escape `\\{character}`")
+            }
+            Self::InvalidNumber(text) => write!(formatter, "invalid number `{text}`"),
+            Self::ExpectedEquals => formatter.write_str("expected `=` after key"),
+            Self::ExpectedKey => formatter.write_str("expected a key"),
+            Self::InvalidKey(text) => write!(formatter, "invalid key `{text}`"),
+            Self::ExpectedValue => formatter.write_str("expected a value after `=`"),
+            Self::UnclosedTableHeader => {
+                formatter.write_str("table header must end with `]` on the same line")
+            }
+            Self::ArrayOfTablesNotSupported => {
+                formatter.write_str("array-of-tables headers (`[[...]]`) are not supported")
+            }
+            Self::DuplicateKey(key) => write!(formatter, "duplicate key `{key}`"),
+            Self::DuplicateTable(path) => write!(formatter, "duplicate table `[{path}]`"),
+            Self::TableConflictsWithKey(key) => {
+                write!(
+                    formatter,
+                    "table path `{key}` conflicts with an existing key"
+                )
+            }
+            Self::TrailingContent(text) => {
+                write!(
+                    formatter,
+                    "unexpected trailing content `{text}` after value"
+                )
+            }
+        }
+    }
+}
+
+/// Parses configuration text into a syntax-valid [`Document`].
+///
+/// This performs no schema validation; see [`validate`].
+///
+/// # Errors
+///
+/// Returns the first [`SyntaxError`] encountered, in line order.
+pub fn parse(source: &str) -> Result<Document, SyntaxError> {
+    let mut document = Document::default();
+    let mut current_path: Vec<String> = Vec::new();
+
+    for (index, raw_line) in source.lines().enumerate() {
+        parse_line(&mut document, &mut current_path, raw_line, index + 1)?;
+    }
+
+    Ok(document)
+}
+
+fn is_bare_key_char(character: char) -> bool {
+    character.is_ascii_alphanumeric() || character == '_' || character == '-'
+}
+
+fn parse_key(text: &str) -> Result<String, SyntaxErrorKind> {
+    if text.is_empty() {
+        return Err(SyntaxErrorKind::ExpectedKey);
+    }
+    if !text.chars().all(is_bare_key_char) {
+        return Err(SyntaxErrorKind::InvalidKey(text.to_owned()));
+    }
+    Ok(text.to_owned())
+}
+
+/// Finds the byte index of the first unescaped, unquoted occurrence of
+/// `target` in `text`.
+fn find_unquoted(text: &str, target: char) -> Option<usize> {
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, character) in text.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_string = false;
+            }
+        } else if character == '"' {
+            in_string = true;
+        } else if character == target {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn strip_comment(raw_line: &str) -> &str {
+    find_unquoted(raw_line, '#').map_or(raw_line, |index| &raw_line[..index])
+}
+
+fn parse_number(text: &str) -> Result<Value, SyntaxErrorKind> {
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if unsigned.is_empty() {
+        return Err(SyntaxErrorKind::InvalidNumber(text.to_owned()));
+    }
+
+    if let Some(dot_index) = unsigned.find('.') {
+        let (integer_part, fractional_with_dot) = unsigned.split_at(dot_index);
+        let fractional_part = &fractional_with_dot[1..];
+        let is_valid = !integer_part.is_empty()
+            && !fractional_part.is_empty()
+            && integer_part.bytes().all(|byte| byte.is_ascii_digit())
+            && fractional_part.bytes().all(|byte| byte.is_ascii_digit());
+        if !is_valid {
+            return Err(SyntaxErrorKind::InvalidNumber(text.to_owned()));
+        }
+        text.parse::<f64>()
+            .map(Value::Float)
+            .map_err(|_| SyntaxErrorKind::InvalidNumber(text.to_owned()))
+    } else {
+        if !unsigned.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(SyntaxErrorKind::InvalidNumber(text.to_owned()));
+        }
+        text.parse::<i64>()
+            .map(Value::Integer)
+            .map_err(|_| SyntaxErrorKind::InvalidNumber(text.to_owned()))
+    }
+}
+
+fn parse_string(text: &str) -> Result<Value, SyntaxErrorKind> {
+    debug_assert!(text.starts_with('"'));
+    let mut characters = text[1..].chars();
+    let mut result = String::new();
+
+    loop {
+        match characters.next() {
+            None => return Err(SyntaxErrorKind::UnterminatedString),
+            Some('"') => {
+                let remainder = characters.as_str().trim();
+                if remainder.is_empty() {
+                    return Ok(Value::String(result));
+                }
+                return Err(SyntaxErrorKind::TrailingContent(remainder.to_owned()));
+            }
+            Some('\\') => match characters.next() {
+                None => return Err(SyntaxErrorKind::UnterminatedString),
+                Some('"') => result.push('"'),
+                Some('\\') => result.push('\\'),
+                Some('n') => result.push('\n'),
+                Some('t') => result.push('\t'),
+                Some('r') => result.push('\r'),
+                Some(other) => return Err(SyntaxErrorKind::InvalidEscape(other)),
+            },
+            Some(character) => result.push(character),
+        }
+    }
+}
+
+fn parse_value(text: &str) -> Result<Value, SyntaxErrorKind> {
+    match text.chars().next() {
+        None => Err(SyntaxErrorKind::ExpectedValue),
+        Some('"') => parse_string(text),
+        Some(character) if character.is_ascii_digit() || character == '-' || character == '+' => {
+            parse_number(text)
+        }
+        Some(character) => Err(SyntaxErrorKind::UnexpectedCharacter(character)),
+    }
+}
+
+/// Walks `path` under `table`, creating missing intermediate tables as
+/// (implicit) [`Table`]s, and returns the table the full path resolves to.
+///
+/// This is the single shared tree-walker both [`declare_table`] (for a
+/// `[header]`'s parent segments) and [`insert_entry`] (for a `key = value`
+/// line's enclosing table) use, so a path segment that collides with an
+/// already-assigned plain key is reported identically -- and exercised by
+/// tests -- from either caller.
+///
+/// # Errors
+///
+/// Returns [`SyntaxErrorKind::TableConflictsWithKey`] if a path segment
+/// already names a [`Node::Value`] rather than a table.
+fn walk_or_create_table<'a>(
+    table: &'a mut Table,
+    path: &[String],
+    location: Location,
+) -> Result<&'a mut Table, SyntaxError> {
+    let Some((segment, rest)) = path.split_first() else {
+        return Ok(table);
+    };
+    let position = table
+        .entries
+        .iter()
+        .position(|(key, _)| key == segment)
+        .unwrap_or_else(|| {
+            table
+                .entries
+                .push((segment.clone(), Node::Table(Table::default())));
+            table.entries.len() - 1
+        });
+    match &mut table.entries[position].1 {
+        Node::Table(sub_table) => walk_or_create_table(sub_table, rest, location),
+        Node::Value(_) => Err(SyntaxError {
+            location,
+            kind: SyntaxErrorKind::TableConflictsWithKey(segment.clone()),
+        }),
+    }
+}
+
+fn declare_table(
+    root: &mut Table,
+    path: &[String],
+    full_path: &str,
+    location: Location,
+) -> Result<(), SyntaxError> {
+    let (last, parent_path) = path.split_last().expect("path is never empty");
+    let parent = walk_or_create_table(root, parent_path, location)?;
+
+    match parent.entries.iter_mut().find(|(key, _)| key == last) {
+        Some((_, Node::Table(sub_table))) => {
+            if sub_table.explicit {
+                return Err(SyntaxError {
+                    location,
+                    kind: SyntaxErrorKind::DuplicateTable(full_path.to_owned()),
+                });
+            }
+            sub_table.explicit = true;
+        }
+        Some((_, Node::Value(_))) => {
+            return Err(SyntaxError {
+                location,
+                kind: SyntaxErrorKind::TableConflictsWithKey(last.clone()),
+            });
+        }
+        None => parent.entries.push((
+            last.clone(),
+            Node::Table(Table {
+                entries: Vec::new(),
+                explicit: true,
+            }),
+        )),
+    }
+    Ok(())
+}
+
+fn insert_entry(
+    document: &mut Document,
+    path: &[String],
+    key: String,
+    value: Value,
+    location: Location,
+) -> Result<(), SyntaxError> {
+    let table = walk_or_create_table(&mut document.root, path, location)?;
+    if table.entries.iter().any(|(entry_key, _)| entry_key == &key) {
+        return Err(SyntaxError {
+            location,
+            kind: SyntaxErrorKind::DuplicateKey(key),
+        });
+    }
+    table.entries.push((key, Node::Value(value)));
+    Ok(())
+}
+
+fn parse_line(
+    document: &mut Document,
+    current_path: &mut Vec<String>,
+    raw_line: &str,
+    line_number: usize,
+) -> Result<(), SyntaxError> {
+    let line = strip_comment(raw_line);
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let location = Location { line: line_number };
+
+    if let Some(after_bracket) = trimmed.strip_prefix('[') {
+        if after_bracket.starts_with('[') {
+            return Err(SyntaxError {
+                location,
+                kind: SyntaxErrorKind::ArrayOfTablesNotSupported,
+            });
+        }
+        let Some(header) = after_bracket.strip_suffix(']') else {
+            return Err(SyntaxError {
+                location,
+                kind: SyntaxErrorKind::UnclosedTableHeader,
+            });
+        };
+        let mut path = Vec::new();
+        for segment in header.split('.') {
+            let key = parse_key(segment.trim()).map_err(|kind| SyntaxError { location, kind })?;
+            path.push(key);
+        }
+        let full_path = path.join(".");
+        declare_table(&mut document.root, &path, &full_path, location)?;
+        *current_path = path;
+        return Ok(());
+    }
+
+    let Some(equals_index) = find_unquoted(trimmed, '=') else {
+        return Err(SyntaxError {
+            location,
+            kind: SyntaxErrorKind::ExpectedEquals,
+        });
+    };
+    let key_text = trimmed[..equals_index].trim();
+    let value_text = trimmed[equals_index + 1..].trim();
+    let key = parse_key(key_text).map_err(|kind| SyntaxError { location, kind })?;
+    let value = parse_value(value_text).map_err(|kind| SyntaxError { location, kind })?;
+    insert_entry(document, current_path, key, value, location)
+}
+
+/// One violated schema, structural, or platform-policy rule found during
+/// semantic validation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SemanticViolation {
+    /// A required key was absent.
+    MissingKey {
+        /// Path of the table containing the missing key (empty for
+        /// top-level).
+        path: Vec<String>,
+        /// The missing key.
+        key: String,
+    },
+    /// A key outside the recognized schema was present.
+    UnknownKey {
+        /// Path of the table containing the unknown key (empty for
+        /// top-level).
+        path: Vec<String>,
+        /// The unrecognized key.
+        key: String,
+    },
+    /// A recognized key held a value of the wrong kind.
+    WrongType {
+        /// Path of the table containing the key (empty for top-level).
+        path: Vec<String>,
+        /// The key with the wrong value kind.
+        key: String,
+        /// The kind this schema requires.
+        expected: ValueKind,
+        /// The kind actually found.
+        found: ValueKind,
+    },
+    /// `version` was a supported type but not a supported value.
+    UnsupportedSchemaVersion {
+        /// The unsupported version found.
+        found: i64,
+        /// The only version this program currently supports.
+        supported: i64,
+    },
+    /// A profile declared a sub-table other than the supported `apu`
+    /// sensor (the initial direct-APU-only restriction).
+    UnsupportedProfileSensor {
+        /// The profile name.
+        profile: String,
+        /// The unsupported sensor key.
+        sensor: String,
+    },
+    /// An endpoint's integer literal does not fit the platform's integer
+    /// temperature representation.
+    IntegerOverflow {
+        /// The profile name.
+        profile: String,
+        /// The endpoint field name (`fan_off_c` or `fan_max_c`).
+        field: &'static str,
+        /// The out-of-range value as parsed.
+        value: i64,
+    },
+    /// An endpoint's value could not become a valid [`Celsius`] temperature.
+    InvalidCelsius {
+        /// The profile name.
+        profile: String,
+        /// The endpoint field name (`fan_off_c` or `fan_max_c`).
+        field: &'static str,
+        /// The exact conversion failure.
+        error: TemperatureError,
+    },
+    /// A profile's endpoints violated [`Profile::new`]'s ordering
+    /// invariant.
+    EndpointsNotOrdered {
+        /// The profile name.
+        profile: String,
+        /// The exact ordering failure.
+        error: ProfileError,
+    },
+    /// A profile violated platform policy bounds.
+    PolicyRejection {
+        /// The profile name.
+        profile: String,
+        /// The exact platform-policy rejection.
+        rejection: ProfileRejection,
+    },
+    /// `profiles` was present but declared no profiles at all.
+    NoProfilesDefined,
+    /// `baseline_profile` did not name a declared profile.
+    UnknownBaselineProfile {
+        /// The unresolved baseline name.
+        name: String,
+    },
+    /// A profile was less aggressive than, or incomparable to, the
+    /// configured baseline.
+    LessAggressiveThanBaseline {
+        /// The profile name.
+        profile: String,
+        /// The exact aggressiveness comparison against the baseline.
+        order: AggressivenessOrder,
+    },
+}
+
+fn joined_path(path: &[String], key: &str) -> String {
+    if path.is_empty() {
+        key.to_owned()
+    } else {
+        format!("{}.{key}", path.join("."))
+    }
+}
+
+impl fmt::Display for SemanticViolation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingKey { path, key } => {
+                write!(
+                    formatter,
+                    "missing required key `{}`",
+                    joined_path(path, key)
+                )
+            }
+            Self::UnknownKey { path, key } => {
+                write!(formatter, "unknown key `{}`", joined_path(path, key))
+            }
+            Self::WrongType {
+                path,
+                key,
+                expected,
+                found,
+            } => write!(
+                formatter,
+                "key `{}` must be a {expected}, found a {found}",
+                joined_path(path, key)
+            ),
+            Self::UnsupportedSchemaVersion { found, supported } => write!(
+                formatter,
+                "unsupported schema version {found} (supported: {supported})"
+            ),
+            Self::UnsupportedProfileSensor { profile, sensor } => write!(
+                formatter,
+                "profile `{profile}` targets unsupported sensor `{sensor}` \
+                 (only `apu` is supported)"
+            ),
+            Self::IntegerOverflow {
+                profile,
+                field,
+                value,
+            } => write!(
+                formatter,
+                "profile `{profile}` field `{field}` value {value} does not fit \
+                 the platform's integer temperature range"
+            ),
+            Self::InvalidCelsius {
+                profile,
+                field,
+                error,
+            } => write!(
+                formatter,
+                "profile `{profile}` field `{field}` is invalid: {error}"
+            ),
+            Self::EndpointsNotOrdered { profile, error } => {
+                write!(formatter, "profile `{profile}` is invalid: {error}")
+            }
+            Self::PolicyRejection { profile, rejection } => write!(
+                formatter,
+                "profile `{profile}` violates platform policy: {rejection}"
+            ),
+            Self::NoProfilesDefined => formatter.write_str("no profiles are defined"),
+            Self::UnknownBaselineProfile { name } => write!(
+                formatter,
+                "baseline_profile `{name}` does not name a defined profile"
+            ),
+            Self::LessAggressiveThanBaseline { profile, order } => write!(
+                formatter,
+                "profile `{profile}` is not at least as aggressive as the baseline ({order:?})"
+            ),
+        }
+    }
+}
+
+impl Error for SemanticViolation {}
+
+/// The complete, stable set of reasons a document failed semantic
+/// validation, in evaluation order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SemanticViolations {
+    violations: Vec<SemanticViolation>,
+}
+
+impl SemanticViolations {
+    /// Returns every violated reason in evaluation order.
+    #[must_use]
+    pub fn violations(&self) -> &[SemanticViolation] {
+        &self.violations
+    }
+}
+
+impl fmt::Display for SemanticViolations {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("invalid configuration: ")?;
+        for (position, violation) in self.violations.iter().enumerate() {
+            if position != 0 {
+                formatter.write_str("; ")?;
+            }
+            write!(formatter, "{violation}")?;
+        }
+        Ok(())
+    }
+}
+
+impl Error for SemanticViolations {}
+
+/// A fully validated configuration: every profile is a live
+/// [`crate::profile::Profile`] and the baseline is proven to exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Configuration {
+    version: u32,
+    baseline_profile: String,
+    profiles: Vec<(String, Profile)>,
+}
+
+impl Configuration {
+    /// Returns the configuration's schema version.
+    #[must_use]
+    pub const fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Returns the configured baseline profile's name.
+    #[must_use]
+    pub fn baseline_profile_name(&self) -> &str {
+        &self.baseline_profile
+    }
+
+    /// Returns every profile in source order, including the baseline.
+    #[must_use]
+    pub fn profiles(&self) -> &[(String, Profile)] {
+        &self.profiles
+    }
+
+    /// Returns the configured baseline profile.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: [`validate`] never returns a [`Configuration`] whose
+    /// `baseline_profile` does not name one of its `profiles`.
+    #[must_use]
+    pub fn baseline_profile(&self) -> &Profile {
+        self.profiles
+            .iter()
+            .find(|(name, _)| name == &self.baseline_profile)
+            .map(|(_, profile)| profile)
+            .expect("validate() never returns an unresolved baseline")
+    }
+}
+
+const TOP_LEVEL_KEYS: [&str; 5] = [
+    "version",
+    "baseline_profile",
+    "stop_behavior",
+    "profiles",
+    "policy",
+];
+const APU_KEYS: [&str; 2] = ["fan_off_c", "fan_max_c"];
+
+/// Sentinel host-warning threshold used to reuse
+/// [`Profile::validate_against_policy`] wholesale during static
+/// configuration validation, where no live telemetry-derived host-warning
+/// threshold exists. It is permissive by construction: `i32::MAX` is far
+/// above every realistic `fan_max`, so the shared check's
+/// `fan_max < host_warning` component is always satisfied here, and only
+/// its sensor and bounds components have any effect at this layer.
+const SENTINEL_HOST_WARNING: Celsius = match Celsius::new(i32::MAX) {
+    Ok(value) => value,
+    Err(_) => panic!("i32::MAX is always a valid Celsius sentinel"),
+};
+
+/// Validates a parsed [`Document`] against this program's schema and
+/// `policy`.
+///
+/// # Errors
+///
+/// Returns every violated [`SemanticViolation`], in a stable evaluation
+/// order, rather than stopping at the first one.
+///
+/// # Panics
+///
+/// Never panics: the final [`Configuration`] is only constructed once every
+/// violation-producing check above it (including the `version` and
+/// `baseline_profile` presence/type checks) has already found nothing to
+/// report.
+pub fn validate(
+    document: &Document,
+    policy: &ProfilePolicy,
+) -> Result<Configuration, SemanticViolations> {
+    let mut violations = Vec::new();
+    let root = document.root();
+
+    let version = validate_version(root, &mut violations);
+    let baseline_name = validate_baseline_profile_key(root, &mut violations);
+    validate_deferred_fields(root, &mut violations);
+    validate_unknown_top_level_keys(root, &mut violations);
+    let profiles = validate_profiles_table(root, policy, &mut violations);
+    validate_baseline_relationships(baseline_name.as_deref(), &profiles, &mut violations);
+
+    if violations.is_empty() {
+        Ok(Configuration {
+            version: u32::try_from(
+                version.expect("no MissingKey violation means version is present"),
+            )
+            .expect("SUPPORTED_SCHEMA_VERSION checks already ruled out any other value"),
+            baseline_profile: baseline_name
+                .expect("no MissingKey violation means baseline is present"),
+            profiles,
+        })
+    } else {
+        Err(SemanticViolations { violations })
+    }
+}
+
+fn validate_version(root: &Table, violations: &mut Vec<SemanticViolation>) -> Option<i64> {
+    match root.get("version") {
+        None => {
+            violations.push(SemanticViolation::MissingKey {
+                path: vec![],
+                key: "version".to_owned(),
+            });
+            None
+        }
+        Some(Node::Value(Value::Integer(value))) => {
+            if *value != SUPPORTED_SCHEMA_VERSION {
+                violations.push(SemanticViolation::UnsupportedSchemaVersion {
+                    found: *value,
+                    supported: SUPPORTED_SCHEMA_VERSION,
+                });
+            }
+            Some(*value)
+        }
+        Some(node) => {
+            violations.push(SemanticViolation::WrongType {
+                path: vec![],
+                key: "version".to_owned(),
+                expected: ValueKind::Integer,
+                found: node.kind(),
+            });
+            None
+        }
+    }
+}
+
+fn validate_baseline_profile_key(
+    root: &Table,
+    violations: &mut Vec<SemanticViolation>,
+) -> Option<String> {
+    match root.get("baseline_profile") {
+        None => {
+            violations.push(SemanticViolation::MissingKey {
+                path: vec![],
+                key: "baseline_profile".to_owned(),
+            });
+            None
+        }
+        Some(Node::Value(Value::String(name))) => Some(name.clone()),
+        Some(node) => {
+            violations.push(SemanticViolation::WrongType {
+                path: vec![],
+                key: "baseline_profile".to_owned(),
+                expected: ValueKind::String,
+                found: node.kind(),
+            });
+            None
+        }
+    }
+}
+
+/// Type-checks the recognized-but-deferred `stop_behavior` and `[policy]`
+/// fields without validating their contents; see the module documentation.
+fn validate_deferred_fields(root: &Table, violations: &mut Vec<SemanticViolation>) {
+    if let Some(node) = root.get("stop_behavior") {
+        if !matches!(node, Node::Value(Value::String(_))) {
+            violations.push(SemanticViolation::WrongType {
+                path: vec![],
+                key: "stop_behavior".to_owned(),
+                expected: ValueKind::String,
+                found: node.kind(),
+            });
+        }
+    }
+
+    if let Some(node) = root.get("policy") {
+        if !matches!(node, Node::Table(_)) {
+            violations.push(SemanticViolation::WrongType {
+                path: vec![],
+                key: "policy".to_owned(),
+                expected: ValueKind::Table,
+                found: node.kind(),
+            });
+        }
+    }
+}
+
+fn validate_unknown_top_level_keys(root: &Table, violations: &mut Vec<SemanticViolation>) {
+    for (key, _) in root.entries() {
+        if !TOP_LEVEL_KEYS.contains(&key.as_str()) {
+            violations.push(SemanticViolation::UnknownKey {
+                path: vec![],
+                key: key.clone(),
+            });
+        }
+    }
+}
+
+fn validate_profiles_table(
+    root: &Table,
+    policy: &ProfilePolicy,
+    violations: &mut Vec<SemanticViolation>,
+) -> Vec<(String, Profile)> {
+    let mut profiles: Vec<(String, Profile)> = Vec::new();
+    match root.get("profiles") {
+        None => violations.push(SemanticViolation::MissingKey {
+            path: vec![],
+            key: "profiles".to_owned(),
+        }),
+        Some(Node::Table(declared_profiles)) => {
+            if declared_profiles.entries().is_empty() {
+                violations.push(SemanticViolation::NoProfilesDefined);
+            }
+            for (name, node) in declared_profiles.entries() {
+                match node {
+                    Node::Table(profile_table) => {
+                        if let Some(profile) =
+                            validate_profile(name, profile_table, policy, violations)
+                        {
+                            profiles.push((name.clone(), profile));
+                        }
+                    }
+                    Node::Value(_) => violations.push(SemanticViolation::WrongType {
+                        path: vec!["profiles".to_owned()],
+                        key: name.clone(),
+                        expected: ValueKind::Table,
+                        found: node.kind(),
+                    }),
+                }
+            }
+        }
+        Some(node) => violations.push(SemanticViolation::WrongType {
+            path: vec![],
+            key: "profiles".to_owned(),
+            expected: ValueKind::Table,
+            found: node.kind(),
+        }),
+    }
+    profiles
+}
+
+fn validate_baseline_relationships(
+    baseline_name: Option<&str>,
+    profiles: &[(String, Profile)],
+    violations: &mut Vec<SemanticViolation>,
+) {
+    let Some(name) = baseline_name else {
+        return;
+    };
+    let Some((_, baseline)) = profiles
+        .iter()
+        .find(|(profile_name, _)| profile_name == name)
+    else {
+        violations.push(SemanticViolation::UnknownBaselineProfile {
+            name: name.to_owned(),
+        });
+        return;
+    };
+    let baseline = *baseline;
+    for (profile_name, profile) in profiles {
+        if profile_name == name {
+            continue;
+        }
+        if !profile.is_at_least_as_aggressive_as(&baseline) {
+            violations.push(SemanticViolation::LessAggressiveThanBaseline {
+                profile: profile_name.clone(),
+                order: profile.aggressiveness_order(&baseline),
+            });
+        }
+    }
+}
+
+fn validate_profile(
+    name: &str,
+    table: &Table,
+    policy: &ProfilePolicy,
+    violations: &mut Vec<SemanticViolation>,
+) -> Option<Profile> {
+    let mut apu_table: Option<&Table> = None;
+    for (key, node) in table.entries() {
+        if key == "apu" {
+            match node {
+                Node::Table(sub_table) => apu_table = Some(sub_table),
+                Node::Value(_) => violations.push(SemanticViolation::WrongType {
+                    path: vec!["profiles".to_owned(), name.to_owned()],
+                    key: "apu".to_owned(),
+                    expected: ValueKind::Table,
+                    found: node.kind(),
+                }),
+            }
+        } else {
+            violations.push(SemanticViolation::UnsupportedProfileSensor {
+                profile: name.to_owned(),
+                sensor: key.clone(),
+            });
+        }
+    }
+
+    let apu_table = apu_table.or_else(|| {
+        violations.push(SemanticViolation::MissingKey {
+            path: vec!["profiles".to_owned(), name.to_owned()],
+            key: "apu".to_owned(),
+        });
+        None
+    })?;
+
+    let fan_off = read_endpoint(name, "fan_off_c", apu_table, violations);
+    let fan_max = read_endpoint(name, "fan_max_c", apu_table, violations);
+
+    for (key, _) in apu_table.entries() {
+        if !APU_KEYS.contains(&key.as_str()) {
+            violations.push(SemanticViolation::UnknownKey {
+                path: vec!["profiles".to_owned(), name.to_owned(), "apu".to_owned()],
+                key: key.clone(),
+            });
+        }
+    }
+
+    let (fan_off, fan_max) = (fan_off?, fan_max?);
+
+    let profile = match Profile::new(policy.sensor(), fan_off, fan_max) {
+        Ok(profile) => profile,
+        Err(error) => {
+            violations.push(SemanticViolation::EndpointsNotOrdered {
+                profile: name.to_owned(),
+                error,
+            });
+            return None;
+        }
+    };
+
+    if let Err(rejection) = profile.validate_against_policy(policy, SENTINEL_HOST_WARNING) {
+        violations.push(SemanticViolation::PolicyRejection {
+            profile: name.to_owned(),
+            rejection,
+        });
+    }
+
+    Some(profile)
+}
+
+fn read_endpoint(
+    profile: &str,
+    field: &'static str,
+    table: &Table,
+    violations: &mut Vec<SemanticViolation>,
+) -> Option<Celsius> {
+    match table.get(field) {
+        None => {
+            violations.push(SemanticViolation::MissingKey {
+                path: vec!["profiles".to_owned(), profile.to_owned(), "apu".to_owned()],
+                key: field.to_owned(),
+            });
+            None
+        }
+        Some(Node::Value(Value::Integer(raw))) => {
+            let Ok(value) = i32::try_from(*raw) else {
+                violations.push(SemanticViolation::IntegerOverflow {
+                    profile: profile.to_owned(),
+                    field,
+                    value: *raw,
+                });
+                return None;
+            };
+            match Celsius::new(value) {
+                Ok(celsius) => Some(celsius),
+                Err(error) => {
+                    violations.push(SemanticViolation::InvalidCelsius {
+                        profile: profile.to_owned(),
+                        field,
+                        error,
+                    });
+                    None
+                }
+            }
+        }
+        Some(node) => {
+            violations.push(SemanticViolation::WrongType {
+                path: vec!["profiles".to_owned(), profile.to_owned(), "apu".to_owned()],
+                key: field.to_owned(),
+                expected: ValueKind::Integer,
+                found: node.kind(),
+            });
+            None
+        }
+    }
+}
+
+/// Combined syntax-or-semantic configuration failure, used by [`run_cli`]'s
+/// stable exit-code mapping.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConfigError {
+    /// Configuration text was not valid TOML-subset syntax.
+    Syntax(SyntaxError),
+    /// Configuration text parsed but failed schema/platform validation.
+    Semantic(SemanticViolations),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Syntax(error) => write!(formatter, "syntax error at {error}"),
+            Self::Semantic(errors) => write!(formatter, "{errors}"),
+        }
+    }
+}
+
+impl Error for ConfigError {}
+
+/// Parses and validates configuration text in one step.
+///
+/// # Errors
+///
+/// Returns [`ConfigError::Syntax`] or [`ConfigError::Semantic`] as
+/// appropriate.
+pub fn load(source: &str, policy: &ProfilePolicy) -> Result<Configuration, ConfigError> {
+    let document = parse(source).map_err(ConfigError::Syntax)?;
+    validate(&document, policy).map_err(ConfigError::Semantic)
+}
+
+fn write_all_or_exit(output: &mut impl Write, text: &str, code_if_written: ExitCode) -> ExitCode {
+    match output.write_all(text.as_bytes()) {
+        Ok(()) => code_if_written,
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::Success,
+        Err(_) => ExitCode::Presentation,
+    }
+}
+
+fn usage_error(output: &mut impl Write) -> ExitCode {
+    write_all_or_exit(
+        output,
+        "usage: framework-fanctl profiles --config FILE\n       \
+         framework-fanctl validate --config FILE\n",
+        ExitCode::Usage,
+    )
+}
+
+fn io_error_code(error: &io::Error) -> ExitCode {
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        ExitCode::Permission
+    } else {
+        ExitCode::Transport
+    }
+}
+
+fn semantic_error_code(errors: &SemanticViolations) -> ExitCode {
+    let has_unsupported_schema = errors.violations().iter().any(|violation| {
+        matches!(
+            violation,
+            SemanticViolation::UnsupportedSchemaVersion { .. }
+        )
+    });
+    if has_unsupported_schema {
+        ExitCode::UnsupportedConfigSchema
+    } else {
+        ExitCode::InvalidConfigSemantics
+    }
+}
+
+/// Validates exact CLI arguments and reads configuration only after argument
+/// validation succeeds.
+///
+/// `read_config` is the injected configuration source: production code
+/// supplies `std::fs::read_to_string`, and unit tests supply an in-memory
+/// reader so the ordinary test suite never opens a real file, following the
+/// same seam pattern as [`crate::status::run_cli`]'s injected `StatusHost`
+/// and `open_ec`.
+pub fn run_cli<A, S, R, W>(
+    arguments: A,
+    read_config: R,
+    policy: &ProfilePolicy,
+    output: &mut W,
+) -> ExitCode
+where
+    A: IntoIterator<Item = S>,
+    S: AsRef<str>,
+    R: FnOnce(&str) -> io::Result<String>,
+    W: Write,
+{
+    let arguments: Vec<S> = arguments.into_iter().collect();
+    let (command, config_path) = match arguments.as_slice() {
+        [command, flag, path]
+            if (command.as_ref() == "profiles" || command.as_ref() == "validate")
+                && flag.as_ref() == "--config" =>
+        {
+            (command.as_ref().to_owned(), path.as_ref().to_owned())
+        }
+        _ => return usage_error(output),
+    };
+
+    let source = match read_config(&config_path) {
+        Ok(source) => source,
+        Err(error) => {
+            let code = io_error_code(&error);
+            return write_all_or_exit(
+                output,
+                &format!("error: failed to read configuration: {error}\n"),
+                code,
+            );
+        }
+    };
+
+    let document = match parse(&source) {
+        Ok(document) => document,
+        Err(error) => {
+            return write_all_or_exit(
+                output,
+                &format!("error: invalid configuration syntax at {error}\n"),
+                ExitCode::InvalidConfigSyntax,
+            );
+        }
+    };
+
+    let configuration = match validate(&document, policy) {
+        Ok(configuration) => configuration,
+        Err(errors) => {
+            let code = semantic_error_code(&errors);
+            let mut text = String::from("error: invalid configuration:\n");
+            for violation in errors.violations() {
+                writeln!(text, "  - {violation}").expect("string write");
+            }
+            return write_all_or_exit(output, &text, code);
+        }
+    };
+
+    if command == "profiles" {
+        write_profiles(output, &configuration)
+    } else {
+        write_validate_success(output, &configuration)
+    }
+}
+
+fn write_validate_success(output: &mut impl Write, configuration: &Configuration) -> ExitCode {
+    write_all_or_exit(
+        output,
+        &format!(
+            "configuration is valid: schema version {}, {} profile(s), baseline `{}`\n",
+            configuration.version(),
+            configuration.profiles().len(),
+            configuration.baseline_profile_name()
+        ),
+        ExitCode::Success,
+    )
+}
+
+fn write_profiles(output: &mut impl Write, configuration: &Configuration) -> ExitCode {
+    let mut text = String::new();
+    for (name, profile) in configuration.profiles() {
+        let marker = if name == configuration.baseline_profile_name() {
+            " (baseline)"
+        } else {
+            ""
+        };
+        writeln!(text, "{name}{marker}: {profile}").expect("string write");
+    }
+    write_all_or_exit(output, &text, ExitCode::Success)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::{EndpointBounds, direct_apu_profile_policy};
+    use crate::profile::RejectionReason;
+    use crate::thermal::SensorIndex;
+
+    fn celsius(value: i32) -> Celsius {
+        Celsius::new(value).expect("fixture values are valid")
+    }
+
+    fn policy() -> ProfilePolicy {
+        direct_apu_profile_policy()
+    }
+
+    // ---- Syntax tests ----------------------------------------------------
+
+    #[test]
+    fn parse_accepts_every_supported_value_kind_and_nesting() {
+        let source = "\
+# leading comment
+version = 1
+name = \"hello \\\"world\\\"\\n\"
+
+[profiles.responsive.apu]
+fan_off_c = 55
+fan_max_c = 85
+
+[policy]
+enter_cpu_percent = 20.0
+";
+        let document = parse(source).unwrap();
+        let root = document.root();
+        assert_eq!(root.get("version"), Some(&Node::Value(Value::Integer(1))));
+        assert_eq!(
+            root.get("name"),
+            Some(&Node::Value(Value::String("hello \"world\"\n".to_owned())))
+        );
+        let profiles = root.get_table("profiles").unwrap();
+        let responsive = profiles.get_table("responsive").unwrap();
+        let apu = responsive.get_table("apu").unwrap();
+        assert_eq!(apu.get("fan_off_c"), Some(&Node::Value(Value::Integer(55))));
+        assert_eq!(apu.get("fan_max_c"), Some(&Node::Value(Value::Integer(85))));
+        let policy_table = root.get_table("policy").unwrap();
+        assert_eq!(
+            policy_table.get("enter_cpu_percent"),
+            Some(&Node::Value(Value::Float(20.0)))
+        );
+    }
+
+    #[test]
+    fn node_as_table_and_table_get_table_distinguish_scalars_from_tables() {
+        assert_eq!(Node::Value(Value::Integer(1)).as_table(), None);
+        let document = parse("x = 1\n[t]\ny = 2\n").unwrap();
+        assert!(document.root().get_table("t").is_some());
+        assert_eq!(document.root().get_table("x"), None);
+        assert_eq!(document.root().get_table("missing"), None);
+    }
+
+    #[test]
+    fn parse_ignores_blank_lines_and_hash_comments_outside_strings() {
+        let document = parse("\n  \n# just a comment\nversion = 1 # trailing\n").unwrap();
+        assert_eq!(
+            document.root().get("version"),
+            Some(&Node::Value(Value::Integer(1)))
+        );
+    }
+
+    #[test]
+    fn parse_does_not_treat_hash_inside_a_string_as_a_comment() {
+        let document = parse("baseline_profile = \"resp#onsive\"\n").unwrap();
+        assert_eq!(
+            document.root().get("baseline_profile"),
+            Some(&Node::Value(Value::String("resp#onsive".to_owned())))
+        );
+    }
+
+    #[test]
+    fn parse_table_headers_allow_whitespace_around_dots() {
+        let document = parse("[ profiles . responsive . apu ]\nfan_off_c = 1\n").unwrap();
+        let profiles = document.root().get_table("profiles").unwrap();
+        let responsive = profiles.get_table("responsive").unwrap();
+        assert!(responsive.get("apu").is_some());
+    }
+
+    #[test]
+    fn parse_rejects_a_bare_word_value_as_unexpected_character() {
+        let error = parse("stop_behavior = baseline\n").unwrap_err();
+        assert_eq!(error.location, Location { line: 1 });
+        assert_eq!(error.kind, SyntaxErrorKind::UnexpectedCharacter('b'));
+    }
+
+    #[test]
+    fn parse_rejects_an_unterminated_string() {
+        let error = parse("baseline_profile = \"resp\n").unwrap_err();
+        assert_eq!(error.kind, SyntaxErrorKind::UnterminatedString);
+    }
+
+    #[test]
+    fn parse_rejects_an_unsupported_escape() {
+        let error = parse("baseline_profile = \"a\\qb\"\n").unwrap_err();
+        assert_eq!(error.kind, SyntaxErrorKind::InvalidEscape('q'));
+    }
+
+    #[test]
+    fn parse_rejects_malformed_numbers() {
+        for text in ["12abc", "1.2.3", "1.", "1e10", "-", "-.5", "1a.5"] {
+            let source = format!("fan_off_c = {text}\n");
+            let error = parse(&source).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SyntaxErrorKind::InvalidNumber(text.to_owned()),
+                "text {text} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_accepts_a_leading_plus_sign_on_integers_and_floats() {
+        let document = parse("a = +5\nb = +5.5\n").unwrap();
+        assert_eq!(
+            document.root().get("a"),
+            Some(&Node::Value(Value::Integer(5)))
+        );
+        assert_eq!(
+            document.root().get("b"),
+            Some(&Node::Value(Value::Float(5.5)))
+        );
+    }
+
+    #[test]
+    fn parse_rejects_a_leading_dot_float_as_an_unsupported_value_start() {
+        // A leading-dot float (`.5`) is outside the supported subset: value
+        // dispatch only recognizes digits/`+`/`-` as the start of a number,
+        // matching TOML's own requirement for a digit before the dot.
+        let error = parse("fan_off_c = .5\n").unwrap_err();
+        assert_eq!(error.kind, SyntaxErrorKind::UnexpectedCharacter('.'));
+    }
+
+    #[test]
+    fn parse_rejects_an_integer_literal_too_large_for_i64() {
+        let error = parse("fan_off_c = 99999999999999999999\n").unwrap_err();
+        assert_eq!(
+            error.kind,
+            SyntaxErrorKind::InvalidNumber("99999999999999999999".to_owned())
+        );
+    }
+
+    #[test]
+    fn parse_rejects_a_line_with_no_equals() {
+        let error = parse("version\n").unwrap_err();
+        assert_eq!(error.kind, SyntaxErrorKind::ExpectedEquals);
+    }
+
+    #[test]
+    fn parse_rejects_an_empty_key() {
+        let error = parse(" = 1\n").unwrap_err();
+        assert_eq!(error.kind, SyntaxErrorKind::ExpectedKey);
+    }
+
+    #[test]
+    fn parse_rejects_an_empty_value() {
+        let error = parse("version = \n").unwrap_err();
+        assert_eq!(error.kind, SyntaxErrorKind::ExpectedValue);
+    }
+
+    #[test]
+    fn parse_rejects_invalid_key_characters() {
+        let error = parse("bad key = 1\n").unwrap_err();
+        assert_eq!(
+            error.kind,
+            SyntaxErrorKind::InvalidKey("bad key".to_owned())
+        );
+    }
+
+    #[test]
+    fn parse_rejects_a_duplicate_key_reporting_the_second_lines_location() {
+        let error = parse("version = 1\nversion = 2\n").unwrap_err();
+        assert_eq!(error.location, Location { line: 2 });
+        assert_eq!(
+            error.kind,
+            SyntaxErrorKind::DuplicateKey("version".to_owned())
+        );
+    }
+
+    #[test]
+    fn parse_rejects_a_duplicate_table_header_reporting_the_second_lines_location() {
+        let source = "[profiles.responsive.apu]\nfan_off_c = 1\nfan_max_c = 2\n\
+                       [profiles.responsive.apu]\nfan_off_c = 3\nfan_max_c = 4\n";
+        let error = parse(source).unwrap_err();
+        assert_eq!(error.location, Location { line: 4 });
+        assert_eq!(
+            error.kind,
+            SyntaxErrorKind::DuplicateTable("profiles.responsive.apu".to_owned())
+        );
+    }
+
+    #[test]
+    fn profile_name_uniqueness_is_enforced_at_the_syntax_layer_via_duplicate_tables() {
+        // The TOML subset only allows declaring a profile via its
+        // `[profiles.NAME.apu]` header, so two profiles sharing a name are
+        // already structurally unreachable by the time semantic validation
+        // would otherwise need its own uniqueness check; see the module
+        // documentation.
+        let source = "[profiles.boost.apu]\nfan_off_c = 1\nfan_max_c = 2\n\
+                       [profiles.boost.apu]\nfan_off_c = 3\nfan_max_c = 4\n";
+        let error = parse(source).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SyntaxErrorKind::DuplicateTable("profiles.boost.apu".to_owned())
+        );
+    }
+
+    #[test]
+    fn parse_rejects_an_array_of_tables_header() {
+        let error = parse("[[profiles]]\n").unwrap_err();
+        assert_eq!(error.kind, SyntaxErrorKind::ArrayOfTablesNotSupported);
+    }
+
+    #[test]
+    fn parse_rejects_an_unclosed_table_header() {
+        let error = parse("[profiles.responsive.apu\n").unwrap_err();
+        assert_eq!(error.kind, SyntaxErrorKind::UnclosedTableHeader);
+    }
+
+    #[test]
+    fn parse_rejects_a_table_path_conflicting_with_an_existing_key() {
+        let error = parse("foo = 1\n[foo]\nbar = 2\n").unwrap_err();
+        assert_eq!(
+            error.kind,
+            SyntaxErrorKind::TableConflictsWithKey("foo".to_owned())
+        );
+    }
+
+    #[test]
+    fn parse_rejects_an_intermediate_header_segment_conflicting_with_an_existing_key() {
+        // Distinct from the single-segment case above: this exercises the
+        // shared `walk_or_create_table` parent-path walker (used by both
+        // headers and key/value lines) rather than `declare_table`'s own
+        // final-segment check.
+        let error = parse("foo = 1\n[foo.bar.baz]\n").unwrap_err();
+        assert_eq!(
+            error.kind,
+            SyntaxErrorKind::TableConflictsWithKey("foo".to_owned())
+        );
+    }
+
+    #[test]
+    fn parse_allows_explicitly_redeclaring_a_table_that_was_only_implicitly_created() {
+        let document = parse("[a.b]\nx = 1\n[a]\ny = 2\n").unwrap();
+        let a = document.root().get_table("a").unwrap();
+        assert_eq!(a.get("y"), Some(&Node::Value(Value::Integer(2))));
+        assert_eq!(
+            a.get_table("b").unwrap().get("x"),
+            Some(&Node::Value(Value::Integer(1)))
+        );
+    }
+
+    #[test]
+    fn parse_accepts_every_supported_string_escape() {
+        let document = parse("s = \"a\\\\b\\tc\\rd\\\"e\\nf\"\n").unwrap();
+        assert_eq!(
+            document.root().get("s"),
+            Some(&Node::Value(Value::String("a\\b\tc\rd\"e\nf".to_owned())))
+        );
+    }
+
+    #[test]
+    fn parse_rejects_a_string_ending_right_after_a_backslash() {
+        let error = parse("s = \"abc\\\n").unwrap_err();
+        assert_eq!(error.kind, SyntaxErrorKind::UnterminatedString);
+    }
+
+    #[test]
+    fn find_unquoted_treats_only_a_literal_backslash_as_an_escape_introducer() {
+        // `"\\"=`: a string holding one escaped backslash, then an
+        // unquoted `=`. The escaped backslash must close the string at the
+        // second `"` so the `=` outside is found; only a literal backslash
+        // may introduce that escape.
+        let text = "\"\\\\\"=";
+        assert_eq!(find_unquoted(text, '='), Some(4));
+    }
+
+    #[test]
+    fn parse_rejects_trailing_content_after_a_string_value() {
+        let error = parse("baseline_profile = \"resp\" garbage\n").unwrap_err();
+        assert_eq!(
+            error.kind,
+            SyntaxErrorKind::TrailingContent("garbage".to_owned())
+        );
+    }
+
+    #[test]
+    fn syntax_errors_have_stable_display_messages() {
+        let cases = [
+            (
+                SyntaxErrorKind::UnexpectedCharacter('x'),
+                "unexpected character `x`",
+            ),
+            (SyntaxErrorKind::UnterminatedString, "unterminated string"),
+            (SyntaxErrorKind::InvalidEscape('q'), "invalid escape `\\q`"),
+            (
+                SyntaxErrorKind::InvalidNumber("1e10".to_owned()),
+                "invalid number `1e10`",
+            ),
+            (SyntaxErrorKind::ExpectedEquals, "expected `=` after key"),
+            (SyntaxErrorKind::ExpectedKey, "expected a key"),
+            (
+                SyntaxErrorKind::InvalidKey("a b".to_owned()),
+                "invalid key `a b`",
+            ),
+            (SyntaxErrorKind::ExpectedValue, "expected a value after `=`"),
+            (
+                SyntaxErrorKind::UnclosedTableHeader,
+                "table header must end with `]` on the same line",
+            ),
+            (
+                SyntaxErrorKind::ArrayOfTablesNotSupported,
+                "array-of-tables headers (`[[...]]`) are not supported",
+            ),
+            (
+                SyntaxErrorKind::DuplicateKey("k".to_owned()),
+                "duplicate key `k`",
+            ),
+            (
+                SyntaxErrorKind::DuplicateTable("a.b".to_owned()),
+                "duplicate table `[a.b]`",
+            ),
+            (
+                SyntaxErrorKind::TableConflictsWithKey("a".to_owned()),
+                "table path `a` conflicts with an existing key",
+            ),
+            (
+                SyntaxErrorKind::TrailingContent("x".to_owned()),
+                "unexpected trailing content `x` after value",
+            ),
+        ];
+        for (kind, expected) in cases {
+            assert_eq!(kind.to_string(), expected);
+        }
+        let error = SyntaxError {
+            location: Location { line: 5 },
+            kind: SyntaxErrorKind::ExpectedEquals,
+        };
+        assert_eq!(error.to_string(), "line 5: expected `=` after key");
+    }
+
+    // ---- Semantic tests ----------------------------------------------------
+
+    fn minimal_source() -> &'static str {
+        "version = 1\n\
+         baseline_profile = \"responsive\"\n\
+         \n\
+         [profiles.responsive.apu]\n\
+         fan_off_c = 55\n\
+         fan_max_c = 85\n"
+    }
+
+    #[test]
+    fn minimal_valid_configuration_validates() {
+        let document = parse(minimal_source()).unwrap();
+        let configuration = validate(&document, &policy()).unwrap();
+
+        assert_eq!(configuration.version(), 1);
+        assert_eq!(configuration.baseline_profile_name(), "responsive");
+        assert_eq!(configuration.profiles().len(), 1);
+        assert_eq!(
+            configuration.baseline_profile(),
+            &Profile::new(policy().sensor(), celsius(55), celsius(85)).unwrap()
+        );
+    }
+
+    /// Verbatim design.md §15 example, including the deferred
+    /// `stop_behavior` and `[policy]` fields.
+    fn responsive_boost_example_source() -> &'static str {
+        "version = 1\n\
+         baseline_profile = \"responsive\"\n\
+         stop_behavior = \"baseline\"\n\
+         \n\
+         [profiles.responsive.apu]\n\
+         fan_off_c = 55\n\
+         fan_max_c = 85\n\
+         \n\
+         [profiles.boost.apu]\n\
+         fan_off_c = 50\n\
+         fan_max_c = 80\n\
+         \n\
+         [policy]\n\
+         sample_interval_ms = 1000\n\
+         enter_cpu_percent = 20.0\n\
+         enter_apu_rise_c_per_second = 4.0\n\
+         minimum_boost_seconds = 5\n\
+         exit_cpu_percent = 10.0\n\
+         exit_apu_below_c = 65\n\
+         exit_valid_samples = 3\n"
+    }
+
+    #[test]
+    fn documented_responsive_boost_example_validates() {
+        let document = parse(responsive_boost_example_source()).unwrap();
+        let configuration = validate(&document, &policy()).unwrap();
+
+        assert_eq!(configuration.baseline_profile_name(), "responsive");
+        assert_eq!(
+            configuration
+                .profiles()
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["responsive", "boost"]
+        );
+        let (_, boost) = &configuration.profiles()[1];
+        assert!(boost.is_at_least_as_aggressive_as(configuration.baseline_profile()));
+    }
+
+    #[test]
+    fn stop_behavior_and_policy_are_recognized_but_not_deeply_validated() {
+        // An unrecognized stop_behavior value and arbitrary policy contents
+        // are both accepted; only their top-level presence and coarse type
+        // are checked in this slice.
+        let source = "version = 1\n\
+                       baseline_profile = \"responsive\"\n\
+                       stop_behavior = \"not_a_real_enum_value\"\n\
+                       \n\
+                       [profiles.responsive.apu]\n\
+                       fan_off_c = 55\n\
+                       fan_max_c = 85\n\
+                       \n\
+                       [policy]\n\
+                       whatever_field_phase_4_might_add = 1\n";
+        let document = parse(source).unwrap();
+        assert!(validate(&document, &policy()).is_ok());
+    }
+
+    #[test]
+    fn missing_version_and_baseline_profile_are_reported() {
+        let document =
+            parse("[profiles.responsive.apu]\nfan_off_c = 55\nfan_max_c = 85\n").unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert_eq!(
+            violations.violations(),
+            [
+                SemanticViolation::MissingKey {
+                    path: vec![],
+                    key: "version".to_owned(),
+                },
+                SemanticViolation::MissingKey {
+                    path: vec![],
+                    key: "baseline_profile".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn version_wrong_type_is_reported() {
+        let document = parse(
+            "version = \"one\"\nbaseline_profile = \"responsive\"\n\
+                               [profiles.responsive.apu]\nfan_off_c = 55\nfan_max_c = 85\n",
+        )
+        .unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert!(
+            violations
+                .violations()
+                .contains(&SemanticViolation::WrongType {
+                    path: vec![],
+                    key: "version".to_owned(),
+                    expected: ValueKind::Integer,
+                    found: ValueKind::String,
+                })
+        );
+    }
+
+    #[test]
+    fn unsupported_schema_version_is_reported() {
+        let document = parse(
+            "version = 2\nbaseline_profile = \"responsive\"\n\
+                               [profiles.responsive.apu]\nfan_off_c = 55\nfan_max_c = 85\n",
+        )
+        .unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert_eq!(
+            violations.violations(),
+            [SemanticViolation::UnsupportedSchemaVersion {
+                found: 2,
+                supported: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn unknown_top_level_key_is_reported() {
+        let source = "version = 1\nbaseline_profile = \"responsive\"\nmystery = 1\n\
+                       [profiles.responsive.apu]\nfan_off_c = 55\nfan_max_c = 85\n";
+        let document = parse(source).unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert_eq!(
+            violations.violations(),
+            [SemanticViolation::UnknownKey {
+                path: vec![],
+                key: "mystery".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn stop_behavior_and_policy_wrong_type_are_reported() {
+        let source = "version = 1\nbaseline_profile = \"responsive\"\nstop_behavior = 5\npolicy = 1\n\
+                       [profiles.responsive.apu]\nfan_off_c = 55\nfan_max_c = 85\n";
+        let document = parse(source).unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert_eq!(
+            violations.violations(),
+            [
+                SemanticViolation::WrongType {
+                    path: vec![],
+                    key: "stop_behavior".to_owned(),
+                    expected: ValueKind::String,
+                    found: ValueKind::Integer,
+                },
+                SemanticViolation::WrongType {
+                    path: vec![],
+                    key: "policy".to_owned(),
+                    expected: ValueKind::Table,
+                    found: ValueKind::Integer,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_profiles_table_is_reported() {
+        let document = parse("version = 1\nbaseline_profile = \"responsive\"\n").unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert_eq!(
+            violations.violations(),
+            [
+                SemanticViolation::MissingKey {
+                    path: vec![],
+                    key: "profiles".to_owned(),
+                },
+                SemanticViolation::UnknownBaselineProfile {
+                    name: "responsive".to_owned(),
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn profiles_wrong_type_is_reported() {
+        let document =
+            parse("version = 1\nbaseline_profile = \"responsive\"\nprofiles = 5\n").unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert!(
+            violations
+                .violations()
+                .contains(&SemanticViolation::WrongType {
+                    path: vec![],
+                    key: "profiles".to_owned(),
+                    expected: ValueKind::Table,
+                    found: ValueKind::Integer,
+                })
+        );
+    }
+
+    #[test]
+    fn a_profiles_entry_that_is_a_plain_value_is_reported() {
+        let document =
+            parse("version = 1\nbaseline_profile = \"responsive\"\n[profiles]\nresponsive = 5\n")
+                .unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert!(
+            violations
+                .violations()
+                .contains(&SemanticViolation::WrongType {
+                    path: vec!["profiles".to_owned()],
+                    key: "responsive".to_owned(),
+                    expected: ValueKind::Table,
+                    found: ValueKind::Integer,
+                })
+        );
+    }
+
+    #[test]
+    fn empty_profiles_table_is_reported() {
+        let document =
+            parse("version = 1\nbaseline_profile = \"responsive\"\n[profiles]\n").unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert_eq!(
+            violations.violations(),
+            [
+                SemanticViolation::NoProfilesDefined,
+                SemanticViolation::UnknownBaselineProfile {
+                    name: "responsive".to_owned(),
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn direct_apu_only_shape_rejects_other_profile_sensors() {
+        let document = parse(
+            "version = 1\nbaseline_profile = \"responsive\"\n\
+             [profiles.responsive.apu]\nfan_off_c = 55\nfan_max_c = 85\n\
+             [profiles.responsive.gpu]\nfan_off_c = 10\nfan_max_c = 20\n",
+        )
+        .unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert_eq!(
+            violations.violations(),
+            [SemanticViolation::UnsupportedProfileSensor {
+                profile: "responsive".to_owned(),
+                sensor: "gpu".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn profile_with_no_apu_table_reports_missing_key() {
+        let document =
+            parse("version = 1\nbaseline_profile = \"responsive\"\n[profiles.responsive]\n")
+                .unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert_eq!(
+            violations.violations(),
+            [
+                SemanticViolation::MissingKey {
+                    path: vec!["profiles".to_owned(), "responsive".to_owned()],
+                    key: "apu".to_owned(),
+                },
+                SemanticViolation::UnknownBaselineProfile {
+                    name: "responsive".to_owned(),
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn apu_shape_is_type_checked() {
+        let document = parse(
+            "version = 1\nbaseline_profile = \"responsive\"\n\
+             [profiles.responsive]\napu = 5\n",
+        )
+        .unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert!(violations.violations().iter().any(|violation| matches!(
+            violation,
+            SemanticViolation::WrongType { key, expected: ValueKind::Table, found: ValueKind::Integer, .. }
+                if key == "apu"
+        )));
+    }
+
+    #[test]
+    fn missing_and_unknown_apu_fields_are_reported() {
+        let document = parse(
+            "version = 1\nbaseline_profile = \"responsive\"\n\
+             [profiles.responsive.apu]\nfan_off_c = 55\nfan_hysteresis_c = 1\n",
+        )
+        .unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert_eq!(
+            violations.violations(),
+            [
+                SemanticViolation::MissingKey {
+                    path: vec![
+                        "profiles".to_owned(),
+                        "responsive".to_owned(),
+                        "apu".to_owned()
+                    ],
+                    key: "fan_max_c".to_owned(),
+                },
+                SemanticViolation::UnknownKey {
+                    path: vec![
+                        "profiles".to_owned(),
+                        "responsive".to_owned(),
+                        "apu".to_owned()
+                    ],
+                    key: "fan_hysteresis_c".to_owned(),
+                },
+                SemanticViolation::UnknownBaselineProfile {
+                    name: "responsive".to_owned(),
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn endpoint_wrong_type_is_reported() {
+        let document = parse(
+            "version = 1\nbaseline_profile = \"responsive\"\n\
+             [profiles.responsive.apu]\nfan_off_c = 55.0\nfan_max_c = 85\n",
+        )
+        .unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert!(
+            violations
+                .violations()
+                .contains(&SemanticViolation::WrongType {
+                    path: vec![
+                        "profiles".to_owned(),
+                        "responsive".to_owned(),
+                        "apu".to_owned()
+                    ],
+                    key: "fan_off_c".to_owned(),
+                    expected: ValueKind::Integer,
+                    found: ValueKind::Float,
+                })
+        );
+    }
+
+    #[test]
+    fn endpoint_declared_as_a_table_is_reported_as_wrong_type() {
+        let document = parse(
+            "version = 1\nbaseline_profile = \"responsive\"\n\
+             [profiles.responsive.apu.fan_max_c]\nnested = 1\n\
+             [profiles.responsive.apu]\nfan_off_c = 55\n",
+        )
+        .unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert!(
+            violations
+                .violations()
+                .contains(&SemanticViolation::WrongType {
+                    path: vec![
+                        "profiles".to_owned(),
+                        "responsive".to_owned(),
+                        "apu".to_owned()
+                    ],
+                    key: "fan_max_c".to_owned(),
+                    expected: ValueKind::Integer,
+                    found: ValueKind::Table,
+                })
+        );
+    }
+
+    #[test]
+    fn endpoint_integer_overflow_is_reported() {
+        let document = parse(
+            "version = 1\nbaseline_profile = \"responsive\"\n\
+             [profiles.responsive.apu]\nfan_off_c = 99999999999\nfan_max_c = 85\n",
+        )
+        .unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert!(
+            violations
+                .violations()
+                .contains(&SemanticViolation::IntegerOverflow {
+                    profile: "responsive".to_owned(),
+                    field: "fan_off_c",
+                    value: 99_999_999_999,
+                })
+        );
+    }
+
+    #[test]
+    fn endpoint_below_absolute_zero_is_reported() {
+        let document = parse(
+            "version = 1\nbaseline_profile = \"responsive\"\n\
+             [profiles.responsive.apu]\nfan_off_c = -1000\nfan_max_c = 85\n",
+        )
+        .unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert_eq!(
+            violations.violations(),
+            [
+                SemanticViolation::InvalidCelsius {
+                    profile: "responsive".to_owned(),
+                    field: "fan_off_c",
+                    error: TemperatureError::BelowAbsoluteZero,
+                },
+                SemanticViolation::UnknownBaselineProfile {
+                    name: "responsive".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn endpoints_not_ordered_reuses_profile_new() {
+        let document = parse(
+            "version = 1\nbaseline_profile = \"responsive\"\n\
+             [profiles.responsive.apu]\nfan_off_c = 90\nfan_max_c = 80\n",
+        )
+        .unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert_eq!(
+            violations.violations(),
+            [
+                SemanticViolation::EndpointsNotOrdered {
+                    profile: "responsive".to_owned(),
+                    error: ProfileError::EndpointsNotOrdered {
+                        fan_off: celsius(90),
+                        fan_max: celsius(80),
+                    },
+                },
+                SemanticViolation::UnknownBaselineProfile {
+                    name: "responsive".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn endpoints_equal_is_also_rejected_by_profile_new() {
+        let document = parse(
+            "version = 1\nbaseline_profile = \"responsive\"\n\
+             [profiles.responsive.apu]\nfan_off_c = 70\nfan_max_c = 70\n",
+        )
+        .unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert_eq!(
+            violations.violations(),
+            [
+                SemanticViolation::EndpointsNotOrdered {
+                    profile: "responsive".to_owned(),
+                    error: ProfileError::EndpointsNotOrdered {
+                        fan_off: celsius(70),
+                        fan_max: celsius(70),
+                    },
+                },
+                SemanticViolation::UnknownBaselineProfile {
+                    name: "responsive".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn platform_policy_bounds_violations_reuse_validate_against_policy() {
+        let document = parse(
+            "version = 1\nbaseline_profile = \"responsive\"\n\
+             [profiles.responsive.apu]\nfan_off_c = 30\nfan_max_c = 96\n",
+        )
+        .unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        let expected_profile = Profile::new(policy().sensor(), celsius(30), celsius(96)).unwrap();
+        let expected_rejection = expected_profile
+            .validate_against_policy(&policy(), SENTINEL_HOST_WARNING)
+            .unwrap_err();
+        assert_eq!(
+            expected_rejection.reasons(),
+            [
+                RejectionReason::FanOffOutsidePolicy {
+                    value: celsius(30),
+                    minimum: celsius(40),
+                    maximum: celsius(75),
+                },
+                RejectionReason::FanMaxOutsidePolicy {
+                    value: celsius(96),
+                    minimum: celsius(60),
+                    maximum: celsius(95),
+                },
+            ]
+        );
+        assert_eq!(
+            violations.violations(),
+            [SemanticViolation::PolicyRejection {
+                profile: "responsive".to_owned(),
+                rejection: expected_rejection,
+            }]
+        );
+    }
+
+    #[test]
+    fn baseline_profile_wrong_type_is_reported() {
+        let document = parse(
+            "version = 1\nbaseline_profile = 5\n\
+             [profiles.responsive.apu]\nfan_off_c = 55\nfan_max_c = 85\n",
+        )
+        .unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert_eq!(
+            violations.violations(),
+            [SemanticViolation::WrongType {
+                path: vec![],
+                key: "baseline_profile".to_owned(),
+                expected: ValueKind::String,
+                found: ValueKind::Integer,
+            }]
+        );
+    }
+
+    #[test]
+    fn unknown_baseline_profile_is_reported() {
+        let document = parse(
+            "version = 1\nbaseline_profile = \"missing\"\n\
+             [profiles.responsive.apu]\nfan_off_c = 55\nfan_max_c = 85\n",
+        )
+        .unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert_eq!(
+            violations.violations(),
+            [SemanticViolation::UnknownBaselineProfile {
+                name: "missing".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn less_aggressive_and_incomparable_profiles_are_both_rejected_against_baseline() {
+        let source = "version = 1\nbaseline_profile = \"responsive\"\n\
+                       [profiles.responsive.apu]\nfan_off_c = 55\nfan_max_c = 85\n\
+                       [profiles.gentle.apu]\nfan_off_c = 60\nfan_max_c = 90\n\
+                       [profiles.mixed.apu]\nfan_off_c = 50\nfan_max_c = 90\n";
+        let document = parse(source).unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert_eq!(
+            violations.violations(),
+            [
+                SemanticViolation::LessAggressiveThanBaseline {
+                    profile: "gentle".to_owned(),
+                    order: AggressivenessOrder::LessAggressive,
+                },
+                SemanticViolation::LessAggressiveThanBaseline {
+                    profile: "mixed".to_owned(),
+                    order: AggressivenessOrder::Incomparable,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn more_aggressive_and_equal_profiles_are_accepted_against_baseline() {
+        let source = "version = 1\nbaseline_profile = \"responsive\"\n\
+                       [profiles.responsive.apu]\nfan_off_c = 55\nfan_max_c = 85\n\
+                       [profiles.boost.apu]\nfan_off_c = 50\nfan_max_c = 80\n\
+                       [profiles.same.apu]\nfan_off_c = 55\nfan_max_c = 85\n";
+        let document = parse(source).unwrap();
+        assert!(validate(&document, &policy()).is_ok());
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the stable-message case table is clearest in one list"
+    )]
+    fn semantic_violations_have_stable_display_messages() {
+        let cases = [
+            (
+                SemanticViolation::MissingKey {
+                    path: vec!["profiles".to_owned(), "x".to_owned()],
+                    key: "apu".to_owned(),
+                },
+                "missing required key `profiles.x.apu`",
+            ),
+            (
+                SemanticViolation::UnknownKey {
+                    path: vec![],
+                    key: "mystery".to_owned(),
+                },
+                "unknown key `mystery`",
+            ),
+            (
+                SemanticViolation::WrongType {
+                    path: vec![],
+                    key: "version".to_owned(),
+                    expected: ValueKind::Integer,
+                    found: ValueKind::String,
+                },
+                "key `version` must be a integer, found a string",
+            ),
+            (
+                SemanticViolation::WrongType {
+                    path: vec!["profiles".to_owned(), "x".to_owned(), "apu".to_owned()],
+                    key: "fan_off_c".to_owned(),
+                    expected: ValueKind::Integer,
+                    found: ValueKind::Float,
+                },
+                "key `profiles.x.apu.fan_off_c` must be a integer, found a float",
+            ),
+            (
+                SemanticViolation::WrongType {
+                    path: vec!["profiles".to_owned(), "x".to_owned(), "apu".to_owned()],
+                    key: "fan_max_c".to_owned(),
+                    expected: ValueKind::Integer,
+                    found: ValueKind::Table,
+                },
+                "key `profiles.x.apu.fan_max_c` must be a integer, found a table",
+            ),
+            (
+                SemanticViolation::UnsupportedSchemaVersion {
+                    found: 2,
+                    supported: 1,
+                },
+                "unsupported schema version 2 (supported: 1)",
+            ),
+            (
+                SemanticViolation::UnsupportedProfileSensor {
+                    profile: "x".to_owned(),
+                    sensor: "gpu".to_owned(),
+                },
+                "profile `x` targets unsupported sensor `gpu` (only `apu` is supported)",
+            ),
+            (
+                SemanticViolation::IntegerOverflow {
+                    profile: "x".to_owned(),
+                    field: "fan_off_c",
+                    value: 99_999_999_999,
+                },
+                "profile `x` field `fan_off_c` value 99999999999 does not fit \
+                 the platform's integer temperature range",
+            ),
+            (
+                SemanticViolation::InvalidCelsius {
+                    profile: "x".to_owned(),
+                    field: "fan_off_c",
+                    error: TemperatureError::BelowAbsoluteZero,
+                },
+                "profile `x` field `fan_off_c` is invalid: temperature is below absolute zero",
+            ),
+            (
+                SemanticViolation::EndpointsNotOrdered {
+                    profile: "x".to_owned(),
+                    error: ProfileError::EndpointsNotOrdered {
+                        fan_off: celsius(70),
+                        fan_max: celsius(70),
+                    },
+                },
+                "profile `x` is invalid: fan_off 70 °C must be strictly less than fan_max 70 °C",
+            ),
+            (
+                SemanticViolation::NoProfilesDefined,
+                "no profiles are defined",
+            ),
+            (
+                SemanticViolation::UnknownBaselineProfile {
+                    name: "x".to_owned(),
+                },
+                "baseline_profile `x` does not name a defined profile",
+            ),
+            (
+                SemanticViolation::LessAggressiveThanBaseline {
+                    profile: "x".to_owned(),
+                    order: AggressivenessOrder::LessAggressive,
+                },
+                "profile `x` is not at least as aggressive as the baseline (LessAggressive)",
+            ),
+        ];
+        for (violation, expected) in cases {
+            assert_eq!(violation.to_string(), expected);
+        }
+
+        let policy_for_rejection = ProfilePolicy::new(
+            SensorIndex::new(3).unwrap(),
+            EndpointBounds::new(celsius(40), celsius(75)).unwrap(),
+            EndpointBounds::new(celsius(60), celsius(95)).unwrap(),
+        );
+        let rejection = Profile::new(SensorIndex::new(3).unwrap(), celsius(30), celsius(96))
+            .unwrap()
+            .validate_against_policy(&policy_for_rejection, SENTINEL_HOST_WARNING)
+            .unwrap_err();
+        let policy_violation = SemanticViolation::PolicyRejection {
+            profile: "x".to_owned(),
+            rejection,
+        };
+        assert!(
+            policy_violation
+                .to_string()
+                .starts_with("profile `x` violates platform policy: ")
+        );
+    }
+
+    #[test]
+    fn golden_test_multiple_violations_are_collected_in_a_stable_order() {
+        let source = "version = 2\n\
+                       extra_key = 1\n\
+                       \n\
+                       [profiles.responsive.apu]\n\
+                       fan_off_c = 90\n\
+                       fan_max_c = 80\n\
+                       \n\
+                       [profiles.responsive.gpu]\n\
+                       fan_off_c = 1\n\
+                       fan_max_c = 2\n";
+        let document = parse(source).unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert_eq!(
+            violations.violations(),
+            [
+                SemanticViolation::UnsupportedSchemaVersion {
+                    found: 2,
+                    supported: 1,
+                },
+                SemanticViolation::MissingKey {
+                    path: vec![],
+                    key: "baseline_profile".to_owned(),
+                },
+                SemanticViolation::UnknownKey {
+                    path: vec![],
+                    key: "extra_key".to_owned(),
+                },
+                SemanticViolation::UnsupportedProfileSensor {
+                    profile: "responsive".to_owned(),
+                    sensor: "gpu".to_owned(),
+                },
+                SemanticViolation::EndpointsNotOrdered {
+                    profile: "responsive".to_owned(),
+                    error: ProfileError::EndpointsNotOrdered {
+                        fan_off: celsius(90),
+                        fan_max: celsius(80),
+                    },
+                },
+            ]
+        );
+        assert_eq!(
+            violations.to_string(),
+            "invalid configuration: unsupported schema version 2 (supported: 1); \
+             missing required key `baseline_profile`; unknown key `extra_key`; \
+             profile `responsive` targets unsupported sensor `gpu` (only `apu` is supported); \
+             profile `responsive` is invalid: fan_off 90 °C must be strictly less than fan_max 80 °C"
+        );
+    }
+
+    #[test]
+    fn load_maps_syntax_and_semantic_errors_through_config_error() {
+        let syntax = load("version = \n", &policy()).unwrap_err();
+        assert!(matches!(syntax, ConfigError::Syntax(_)));
+        assert!(syntax.to_string().starts_with("syntax error at line 1"));
+
+        let semantic = load("version = 2\n", &policy()).unwrap_err();
+        assert!(matches!(semantic, ConfigError::Semantic(_)));
+        assert!(semantic.to_string().starts_with("invalid configuration: "));
+
+        assert!(load(minimal_source(), &policy()).is_ok());
+    }
+
+    // ---- CLI tests ----------------------------------------------------
+
+    fn never_read(_: &str) -> io::Result<String> {
+        panic!("argument validation must complete before any filesystem access")
+    }
+
+    #[test]
+    fn argument_validation_completes_before_any_filesystem_access() {
+        for args in [
+            vec![],
+            vec!["profiles"],
+            vec!["validate"],
+            vec!["profiles", "--config"],
+            vec!["profiles", "FILE"],
+            vec!["profiles", "--wrong", "FILE"],
+            vec!["bogus", "--config", "FILE"],
+            vec!["validate", "--config", "FILE", "extra"],
+        ] {
+            let mut output = Vec::new();
+            let policy = policy();
+            let result = run_cli(args.clone(), never_read, &policy, &mut output);
+            assert_eq!(result, ExitCode::Usage, "args {args:?}");
+            assert_eq!(
+                output,
+                b"usage: framework-fanctl profiles --config FILE\n       \
+                  framework-fanctl validate --config FILE\n"
+            );
+        }
+    }
+
+    #[test]
+    fn read_config_errors_map_to_permission_or_transport() {
+        let policy = policy();
+
+        let mut output = Vec::new();
+        let permission_denied = |_: &str| Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        let result = run_cli(
+            ["validate", "--config", "FILE"],
+            permission_denied,
+            &policy,
+            &mut output,
+        );
+        assert_eq!(result, ExitCode::Permission);
+        assert!(
+            String::from_utf8(output)
+                .unwrap()
+                .contains("failed to read configuration")
+        );
+
+        let mut output = Vec::new();
+        let not_found = |_: &str| Err(io::Error::from(io::ErrorKind::NotFound));
+        let result = run_cli(
+            ["validate", "--config", "FILE"],
+            not_found,
+            &policy,
+            &mut output,
+        );
+        assert_eq!(result, ExitCode::Transport);
+    }
+
+    #[test]
+    fn syntax_error_maps_to_invalid_config_syntax() {
+        let policy = policy();
+        let mut output = Vec::new();
+        let read = |_: &str| Ok("version = \n".to_owned());
+        let result = run_cli(["validate", "--config", "FILE"], read, &policy, &mut output);
+        assert_eq!(result, ExitCode::InvalidConfigSyntax);
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("line 1"));
+        assert!(text.contains("expected a value"));
+    }
+
+    #[test]
+    fn semantic_error_maps_to_invalid_config_semantics_unless_schema_is_unsupported() {
+        let policy = policy();
+
+        let mut output = Vec::new();
+        let read = |_: &str| Ok("version = 1\n".to_owned());
+        let result = run_cli(["validate", "--config", "FILE"], read, &policy, &mut output);
+        assert_eq!(result, ExitCode::InvalidConfigSemantics);
+        assert!(
+            String::from_utf8(output)
+                .unwrap()
+                .contains("baseline_profile")
+        );
+
+        let mut output = Vec::new();
+        let read = |_: &str| Ok("version = 2\n".to_owned());
+        let result = run_cli(["validate", "--config", "FILE"], read, &policy, &mut output);
+        assert_eq!(result, ExitCode::UnsupportedConfigSchema);
+        assert!(
+            String::from_utf8(output)
+                .unwrap()
+                .contains("unsupported schema version")
+        );
+    }
+
+    #[test]
+    fn successful_validate_reports_success() {
+        let policy = policy();
+        let mut output = Vec::new();
+        let read = |_: &str| Ok(minimal_source().to_owned());
+        let result = run_cli(["validate", "--config", "FILE"], read, &policy, &mut output);
+        assert_eq!(result, ExitCode::Success);
+        assert_eq!(
+            output,
+            b"configuration is valid: schema version 1, 1 profile(s), baseline `responsive`\n"
+        );
+    }
+
+    #[test]
+    fn successful_profiles_lists_every_profile_in_source_order_with_baseline_marker() {
+        let policy = policy();
+        let mut output = Vec::new();
+        let read = |_: &str| Ok(responsive_boost_example_source().to_owned());
+        let result = run_cli(["profiles", "--config", "FILE"], read, &policy, &mut output);
+        assert_eq!(result, ExitCode::Success);
+        assert_eq!(
+            output,
+            b"responsive (baseline): sensor 3: fan_off=55 \xc2\xb0C, fan_max=85 \xc2\xb0C\n\
+              boost: sensor 3: fan_off=50 \xc2\xb0C, fan_max=80 \xc2\xb0C\n"
+        );
+    }
+
+    struct FailingWriter {
+        kind: io::ErrorKind,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(self.kind))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn broken_pipe_is_graceful_for_usage_and_success_paths() {
+        let policy = policy();
+        let mut writer = FailingWriter {
+            kind: io::ErrorKind::BrokenPipe,
+        };
+        assert!(writer.flush().is_ok());
+        assert_eq!(
+            run_cli(Vec::<&str>::new(), never_read, &policy, &mut writer),
+            ExitCode::Success
+        );
+
+        let read = |_: &str| Ok(minimal_source().to_owned());
+        let mut writer = FailingWriter {
+            kind: io::ErrorKind::BrokenPipe,
+        };
+        assert_eq!(
+            run_cli(["validate", "--config", "FILE"], read, &policy, &mut writer),
+            ExitCode::Success
+        );
+    }
+
+    #[test]
+    fn other_write_failures_are_presentation_failures() {
+        let policy = policy();
+        let read = |_: &str| Ok(minimal_source().to_owned());
+        let mut writer = FailingWriter {
+            kind: io::ErrorKind::Other,
+        };
+        assert_eq!(
+            run_cli(["validate", "--config", "FILE"], read, &policy, &mut writer),
+            ExitCode::Presentation
+        );
+    }
+
+    #[test]
+    fn config_error_display_and_exit_code_constants_are_stable() {
+        assert_eq!(ExitCode::InvalidConfigSyntax.get(), 9);
+        assert_eq!(ExitCode::InvalidConfigSemantics.get(), 10);
+        assert_eq!(ExitCode::UnsupportedConfigSchema.get(), 11);
+    }
+}

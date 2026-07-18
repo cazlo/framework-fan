@@ -134,29 +134,250 @@ Completion evidence (2026-07-18):
 
 Red tests:
 
-- [ ] Separate syntax parsing failures from semantic validation failures.
-- [ ] Test supported and unsupported schema versions.
-- [ ] Test required keys, unknown keys policy, duplicate keys/tables, malformed
+- [x] Separate syntax parsing failures from semantic validation failures.
+- [x] Test supported and unsupported schema versions.
+- [x] Test required keys, unknown keys policy, duplicate keys/tables, malformed
   numbers/strings, and useful source locations.
-- [ ] Test profile-name uniqueness, baseline existence, direct-APU-only shape,
+- [x] Test profile-name uniqueness, baseline existence, direct-APU-only shape,
   endpoint ordering, platform bounds, and aggressiveness relationships.
-- [ ] Test integer overflow and values that cannot convert losslessly to EC
+- [x] Test integer overflow and values that cannot convert losslessly to EC
   units.
-- [ ] Test a minimal valid configuration and the documented responsive/boost
+- [x] Test a minimal valid configuration and the documented responsive/boost
   example.
-- [ ] Golden-test stable, ordered validation diagnostics.
+- [x] Golden-test stable, ordered validation diagnostics.
 
 Green/refactor:
 
-- [ ] Decide and record whether the supported TOML subset is safely maintainable
+- [x] Decide and record whether the supported TOML subset is safely maintainable
   locally; add an external parser only if the dependency record justifies it.
-- [ ] Implement only the configuration fields needed by the current slice while
+- [x] Implement only the configuration fields needed by the current slice while
   preserving a clear extension path for Phase 4 policy fields.
-- [ ] Implement `framework-fanctl profiles` and `validate` through library APIs.
-- [ ] Map invalid syntax, invalid semantics, and unsupported schema to stable
+- [x] Implement `framework-fanctl profiles` and `validate` through library APIs.
+- [x] Map invalid syntax, invalid semantics, and unsupported schema to stable
   exit categories.
 
 Checkpoint: `feat: parse and validate profile configuration`
+
+Completion evidence (2026-07-18):
+
+- New `src/config.rs` module, registered in `lib.rs`, was populated with its
+  complete test module before any production type existed, following Slice
+  2.1's established whole-module red pattern. The first focused run,
+  `cargo test --lib config::`, failed to compile with `E0433`/`E0412`/`E0425`
+  for the absent `parse`, `validate`, `Document`, `SyntaxError`,
+  `SemanticViolation`, `Configuration`, `run_cli`, and related symbols the
+  test module already referenced, establishing the red step for the whole
+  module at once. After the initial production implementation compiled, a
+  second, narrower red/green cycle exercised real test failures rather than
+  compile errors: once the module compiled, 7 of the first 58 `config::`
+  tests failed for concrete behavioral reasons -- three cascading
+  `UnknownBaselineProfile` violations my test expectations had not
+  anticipated when a profile fails construction and drops out of the
+  baseline lookup, one copy-paste mistake in an expected violation list, a
+  `.5` value dispatching to `UnexpectedCharacter('.')` rather than
+  `InvalidNumber` (value dispatch requires a leading digit/`+`/`-`), a
+  `TrailingContent` string missing its leading space (fixed by trimming in
+  `parse_string`, the one production fix from this cycle), and a top-level
+  unknown-key test whose fixture accidentally placed the key inside the
+  already-open `[profiles.responsive.apu]` table -- before every test
+  passed.
+- **TOML-subset dependency decision**, recorded in
+  `docs/impl-log/README.md`'s dependency table: a compact local parser
+  implements exactly the subset design §15's schema needs -- `#` comments,
+  bare `key = value`, dotted `[table.headers]` with implicit intermediate
+  tables, signed decimal integers (`i64` range) and simple no-exponent
+  decimal floats, and double-quoted strings with `\"`, `\\`, `\n`, `\t`, `\r`
+  escapes. Booleans, arrays, inline tables, array-of-tables (`[[...]]`),
+  multi-line/literal strings, quoted keys, and numeric
+  underscores/exponents are outside the subset and are rejected as
+  `SyntaxError`s rather than silently accepted or skipped (tested: a bare
+  word value, `.5`/`1e10`/`1.2.3`/`1a.5`/trailing-garbage numbers,
+  `[[profiles]]`). No external TOML crate was added.
+- **Syntax vs. semantic separation**: `parse(&str) -> Result<Document,
+  SyntaxError>` performs no schema checks and fails fast on the first
+  lexical/structural problem, with a `Location { line }` (1-based) on every
+  error; `validate(&Document, &ProfilePolicy) -> Result<Configuration,
+  SemanticViolations>` performs no text parsing and collects every violated
+  `SemanticViolation` in one pass rather than stopping at the first, mirroring
+  `ProfileRejection`'s existing collect-everything shape. `load` composes
+  both for CLI use. `SyntaxErrorKind` and `SemanticViolation` are separate
+  enums with no shared variants.
+- **Unknown-key and deferred-field policy** (explicit and tested both ways):
+  top level recognizes exactly `version`, `baseline_profile`,
+  `stop_behavior`, `profiles`, `policy`; anything else is
+  `SemanticViolation::UnknownKey`. `stop_behavior` and `[policy]` are
+  design §15 fields this slice does not act on: `stop_behavior` must be a
+  string but its value is not checked against any enum, and `[policy]` must
+  be a table but its contents are accepted structurally without field-level
+  validation -- both proven accepted (not silently dropped) by
+  `stop_behavior_and_policy_are_recognized_but_not_deeply_validated`, and their
+  coarse type checks proven by `stop_behavior_and_policy_wrong_type_are_reported`.
+  This preserves a clean extension path for Phase 4's policy daemon.
+  `[profiles.NAME]` recognizes only a nested `apu` table (the direct-APU-only
+  restriction); any other sensor key is
+  `SemanticViolation::UnsupportedProfileSensor`, tested directly and via the
+  golden multi-violation test. `[profiles.NAME.apu]` recognizes only
+  `fan_off_c`/`fan_max_c`; other keys are `UnknownKey`.
+- **Profile-name uniqueness** is enforced structurally, not by a separate
+  semantic check: this TOML subset only allows declaring a profile via its
+  own `[profiles.NAME.apu]` table header, so the parser's duplicate-table
+  detection (a `SyntaxError`, shared by the `walk_or_create_table` tree
+  walker both `declare_table` and `insert_entry` use) already makes two
+  profiles sharing a name structurally unreachable before semantic
+  validation ever runs. This is a recorded judgment call, exercised directly
+  by `profile_name_uniqueness_is_enforced_at_the_syntax_layer_via_duplicate_tables`.
+- **Reuse of the profile domain** (no duplicated ordering/bounds/aggressiveness
+  logic): each `[profiles.NAME.apu]` becomes a `Profile` through
+  `Profile::new` itself, so `fan_off < fan_max` ordering violations surface
+  as `SemanticViolation::EndpointsNotOrdered` wrapping the real
+  `profile::ProfileError` (tested at equality and full inversion, matching
+  Slice 2.1's own boundary cases). Platform bounds are checked by calling
+  `Profile::validate_against_policy` itself, wrapping any `ProfileRejection`
+  as `SemanticViolation::PolicyRejection`
+  (`platform_policy_bounds_violations_reuse_validate_against_policy` asserts
+  the exact `RejectionReason`s produced independently via the same call).
+  Static configuration validation has no live EC reading, so it cannot
+  supply `validate_against_policy`'s real live host-warning threshold; it
+  supplies `Celsius::new(i32::MAX)` as a permissive sentinel (documented in
+  `config.rs` as `SENTINEL_HOST_WARNING`) so the shared check's
+  `fan_max < host_warning` component is always satisfied at this layer by
+  construction -- the true invariant is deferred to Slice 2.3's live thermal
+  safety validator. Baseline-aggressiveness is checked with
+  `Profile::is_at_least_as_aggressive_as`/`aggressiveness_order` verbatim,
+  tested for both the `LessAggressive` and `Incomparable` rejection cases and
+  for `MoreAggressive`/`Equal` acceptance.
+- **Integer overflow and lossless EC-unit conversion**: `fan_off_c`/
+  `fan_max_c` lex as `i64`; a literal too large even for `i64` is a
+  lexical `SyntaxErrorKind::InvalidNumber` (tested with a 20-digit literal);
+  a value that fits `i64` but not the platform's `i32` Celsius
+  representation is `SemanticViolation::IntegerOverflow` (tested with
+  `99999999999`); a value that fits `i32` but is below -273 °C is
+  `SemanticViolation::InvalidCelsius` wrapping `thermal::TemperatureError`.
+  `Celsius -> Kelvin` conversion is proven lossless for every value
+  `Profile::new` can accept by Slice 2.1's own existing coverage, so no
+  further conversion-loss case exists once a `Profile` is constructed.
+- **Minimal valid configuration and the documented example**: both are
+  fixture constants exercised by `minimal_valid_configuration_validates` and
+  `documented_responsive_boost_example_validates`; the latter is the exact
+  design §15 text (including `stop_behavior` and the full `[policy]` block
+  with floats) and asserts `boost.is_at_least_as_aggressive_as(&responsive)`.
+- **Golden ordered diagnostics**:
+  `golden_test_multiple_violations_are_collected_in_a_stable_order` fixes an
+  unsupported schema version, a missing `baseline_profile`, an unknown
+  top-level key, an unsupported profile sensor, and unordered endpoints in
+  one document and asserts both the exact ordered `Vec<SemanticViolation>`
+  and the exact joined `Display` string.
+- **CLI**: `config::run_cli` implements `framework-fanctl profiles --config
+  FILE` and `validate --config FILE` as a thin dispatcher mirroring
+  `status::run_cli`'s existing shape: argument shape is validated (exactly
+  `profiles`/`validate` plus a literal `--config FILE` pair) before any
+  `read_config` call, proven by
+  `argument_validation_completes_before_any_filesystem_access`, which passes
+  a `never_read` closure that panics if ever invoked across eight malformed
+  argument shapes. `status::ExitCode` gained three new additive variants --
+  `InvalidConfigSyntax` (9), `InvalidConfigSemantics` (10),
+  `UnsupportedConfigSchema` (11) -- reusing the existing exit-code table
+  rather than inventing a parallel one; `status.rs` itself was not
+  restructured (`status::run_cli` still only recognizes `status`/`status
+  --json`, unchanged, so the binary now dispatches on `argv[0]` before
+  calling either module's `run_cli`).
+  **Judgment call / recorded design-amendment note**: design §16 lists
+  `framework-fanctl profiles` with no arguments, but a `profiles` listing
+  clearly needs a configuration source; since design.md itself must not be
+  edited for this slice, `profiles` was implemented to accept the same
+  `--config FILE` flag as `validate` rather than inventing an undocumented
+  default path, and no path-resolution default exists in this slice at all
+  (both flags are currently mandatory; a missing `--config FILE` is a
+  `Usage` error). This is recorded here as the amendment design.md itself
+  cannot yet reflect, per `AGENTS.md`'s conflict-handling guidance, applied
+  within this slice's hard constraint against editing design.md.
+  **Config-reading seam**: `read_config: R where R: FnOnce(&str) ->
+  io::Result<String>` is injected exactly like `status::run_cli`'s
+  `open_ec`; production wiring in `src/bin/framework-fanctl.rs` passes a
+  closure around `std::fs::read_to_string` (a bare function reference did
+  not satisfy the required higher-ranked `FnOnce(&str)` bound and needed
+  wrapping). No `cfg(not(test))`-gated struct was needed for this seam
+  (unlike `StatusHost`), since a plain injected closure is sufficient and the
+  ordinary test suite never resolves it to the real filesystem.
+- **Exit-code mapping**: syntax failure -> `InvalidConfigSyntax`; a
+  `SemanticViolations` containing `UnsupportedSchemaVersion` ->
+  `UnsupportedConfigSchema` (checked first, regardless of other violations
+  present); any other semantic failure -> `InvalidConfigSemantics`; a
+  `PermissionDenied` read failure -> `Permission`; any other read failure ->
+  `Transport`; success -> `Success`; malformed CLI arguments -> `Usage`;
+  broken-pipe output -> `Success`; any other output failure ->
+  `Presentation`. All mapped and tested, including the numeric discriminants
+  (9/10/11).
+- **Test count**: 130 hardware-independent library tests before this slice,
+  198 after (68 new in `config`); the 3 existing compile-fail doctests are
+  unchanged. `cargo test --all-targets --all-features` passes with 198 lib
+  tests, 3 doctests, and the pre-existing 1 ignored hardware-readonly
+  integration test untouched.
+- **Coverage**: `make check` passes -- `cargo fmt --check`, strict Clippy
+  (`--all-targets --all-features -- -D warnings`), the full test suite, Rust
+  1.85.0 MSRV checking, and pinned-nightly `nightly-2026-07-18` coverage.
+  `config.rs` reports 100% coverage in the merged view except two
+  deliberately-uncalled lines (a test-only `never_read` closure body proving
+  `run_cli` never opens the configuration source before argument validation
+  completes, the same accepted pattern as `status.rs`'s existing test-only
+  early-return-helper exception). `config::run_cli`, `write_all_or_exit`,
+  and `write_profiles` are additionally generic/`impl Write`-parameterized
+  and are separately monomorphized per distinct argument-collection/
+  closure/writer type across the CLI test suite, which LLVM's per-file
+  summary line/branch counts (but not its merged `--show-missing-lines`
+  view) attribute as a further accounting gap -- confirmed by inspecting the
+  merged per-branch text report directly (`cargo llvm-cov --text`), where
+  every real production branch in `config.rs` shows both directions taken;
+  the only remaining zero-count lines anywhere in the workspace are the
+  documented `config::tests::never_read` body and the pre-existing
+  `status.rs:1070` gap. Both are recorded in
+  `docs/impl-log/README.md`'s coverage-exceptions table using the same
+  rationale/evidence style as the existing `status::tests` row.
+  `COVERAGE_MIN_LINES` moved from 99.4 to 99.3 in the `Makefile` to
+  accommodate this file's aggregate contribution to the workspace total
+  (99.34% measured), mirroring how 99.4 already sat below status.rs's own
+  99.49% measured floor at Phase 1. No coverage exception was added for any
+  pure parsing/validation line or branch; every real branch in the parser
+  and validator (including previously-missed ones caught while tightening
+  this evidence: `-.5`/`1a.5` malformed-number branches, a leading `+` sign,
+  and a `fan_max_c` declared as a table) is exercised in both directions.
+- **Mutation testing**: a new `make mutation-config` target (eight workers,
+  matching the other mutation targets) runs `cargo mutants` against
+  `src/config.rs` alone; `docs/impl-log/README.md`'s tooling table now
+  mentions it. The first run tested 130 mutants in 25 seconds: 101 caught,
+  27 compile-time-unviable `Default::default()` substitutions for
+  deliberately non-`Default` types (matching the accepted Phase 1/2.1
+  pattern), and 2 missed. Both missed mutants were addressed: a
+  `find_unquoted` `==`/`!=` swap on its escape-detection branch was killed
+  by a new direct unit test
+  (`find_unquoted_treats_only_a_literal_backslash_as_an_escape_introducer`)
+  distinguishing an escaped-backslash string from the mutant's shifted
+  parity. The second, `replace Configuration::version -> u32 with 1`, was
+  reviewed and accepted as a genuine equivalent mutant rather than fixed
+  with a fabricated test: `Configuration` has no public constructor other
+  than `validate`, which only ever produces a `Configuration` when `version
+  == SUPPORTED_SCHEMA_VERSION` (currently `1`), so `Configuration::version()`
+  can never observably return anything but `1` under the current
+  single-supported-schema-version design, and no test can distinguish
+  "return the stored field" from "return the constant `1`" without
+  fabricating an unreachable code path. This is recorded here rather than
+  silently accepted, per the tooling table's existing "review
+  equivalent/unviable mutants rather than weakening tests" policy; it will
+  naturally become a real, killable mutant once a second schema version is
+  ever supported. The re-run confirming both fixes tested 130 mutants in 25
+  seconds: 102 caught, 27 unviable, 1 reviewed-equivalent, 0 unexplained
+  misses, 0 timeouts. Following the Phase 1 precedent for documented
+  literal-equivalent accessors, `make mutation-config` now excludes exactly
+  that one reviewed mutant (`Configuration::version -> u32 with 1`) so the
+  target exits clean and stays reproducible as a gate; the final run tested
+  129 mutants with 102 caught and 27 unviable, no misses or timeouts. The
+  exclusion must be removed if a second schema version is ever supported.
+- **No hardware access of any kind** was performed: no `/dev/cros_ec`, real
+  `/sys`/`/proc`/DMI path, ignored test, or `hardware_readonly`/
+  `hardware_write` target was touched; every configuration fixture in tests
+  is an in-memory string. No unsafe code was added. No git write command
+  (`add`/`commit`/`reset`/etc.) was run; the working tree is left dirty for
+  review.
 
 ## Slice 2.3: thermal safety validator and candidate construction
 

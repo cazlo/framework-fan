@@ -236,6 +236,14 @@ pub enum ExitCode {
     Presentation = 7,
     /// Parsed platform or sensor data failed structural verification.
     Verification = 8,
+    /// Configuration text was not valid TOML-subset syntax.
+    InvalidConfigSyntax = 9,
+    /// Configuration text parsed but failed schema/platform semantic
+    /// validation.
+    InvalidConfigSemantics = 10,
+    /// Configuration declared a schema version this program does not
+    /// support.
+    UnsupportedConfigSchema = 11,
 }
 
 impl ExitCode {
