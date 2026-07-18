@@ -63,13 +63,15 @@ host's real hwmon/DMI/proc/power-supply trees, send signals to unrelated
 processes, or otherwise depend on the developer's machine. Use fake transports,
 fake clocks, fake executors, and temporary fixture trees.
 
-Expected green checkpoint checks, once the associated tooling is introduced:
+Use `make check` as the canonical green-checkpoint command. It expands to the
+format, lint, test, and pinned-nightly coverage checks below:
 
 ```text
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-targets --all-features
-cargo llvm-cov --all-features --workspace --branch --fail-under-lines 100
+cargo +nightly-2026-07-18 llvm-cov --lib --all-features --workspace \
+  --branch --show-missing-lines --fail-under-lines 100
 ```
 
 During early slices, run every check currently supported by the scaffold and

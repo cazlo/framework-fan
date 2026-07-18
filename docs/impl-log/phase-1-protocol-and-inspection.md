@@ -1,6 +1,6 @@
 # Phase 1: protocol and inspection
 
-Status: Not started
+Status: In progress
 
 Hardware authority: hardware-independent by default; narrowly invoked read-only
 tests only
@@ -22,16 +22,18 @@ run explicitly on the supported laptop.
   Framework source; identify the exact source tag/commit and files used.
 - [ ] Confirm the crate's `rust-version = "1.85"` remains the intended MSRV and
   add an MSRV check that does not silently follow the newest installed compiler.
-- [ ] Keep the initial runtime dependency set empty.
+- [x] Keep the initial runtime dependency set empty.
 - [ ] For every proposed dependency, first add a decision row to
   `docs/impl-log/README.md` and test whether a focused local/std implementation
   is smaller and auditable.
 - [ ] Add test-only compile guards or path injection so default tests cannot
   resolve `/dev/cros_ec` or real `/sys`/`/proc` paths accidentally.
-- [ ] Install/configure `cargo-llvm-cov` as development tooling, document its
-  version, and verify branch reporting on a deliberately branched test helper.
-- [ ] Add CI or a reproducible local script for format, clippy, all-target unit
-  tests, and coverage. Do not hide the full coverage report behind a percentage.
+- [x] Install/configure `cargo-llvm-cov` 0.8.7 as development tooling, document
+  its version, and verify nightly branch reporting on the first branched domain
+  code.
+- [x] Add a reproducible local `Makefile` for format, clippy, all-target unit
+  tests, line/branch coverage, builds, and safe run modes. Keep the complete
+  coverage report visible rather than publishing only a percentage.
 - [ ] Establish naming for test targets so `hardware_readonly` cannot select or
   be confused with future `hardware_write` tests.
 
@@ -41,25 +43,42 @@ Checkpoint: `chore: establish test and coverage gates`
 
 Red tests:
 
-- [ ] Test valid and invalid `SensorIndex` construction, including the supported
+- [x] Test valid and invalid `SensorIndex` construction, including the supported
   sensor range and values that do not fit the wire representation.
-- [ ] Test exact Celsius↔Kelvin conversions at zero Celsius and the planned
+- [x] Test exact Celsius↔Kelvin conversions at zero Celsius and the planned
   50/55/80/85 °C profile values.
-- [ ] Test invalid below-absolute-zero input and every addition/subtraction
-  overflow path.
-- [ ] Test millidegree Celsius conversion without implicit truncation; make the
+- [x] Test invalid below-absolute-zero input and every implemented
+  addition/subtraction overflow path.
+- [x] Test millidegree Celsius conversion without implicit truncation; make the
   rounding/rejection rule explicit for non-integral EC degrees.
 - [ ] Test `Rpm`, `CpuUtilization`, `MonotonicTime`, and `SampleAge` bounds and
   formatting independently of calculation values.
-- [ ] Add table-driven boundary tests for checked arithmetic and comparisons.
+- [x] Add table-driven boundary tests for implemented conversions, errors,
+  checked arithmetic, and comparisons.
 
 Green/refactor:
 
 - [ ] Implement small checked newtypes in the narrowest appropriate modules.
-- [ ] Keep raw integer conversion at input/output boundaries.
-- [ ] Ensure display formatting cannot be parsed back implicitly into policy
+- [x] Keep raw integer conversion at input/output boundaries for the implemented
+  sensor and temperature types.
+- [x] Ensure temperature display formatting cannot be parsed back implicitly
+  into policy
   calculations.
-- [ ] Run coverage and close every meaningful constructor/conversion branch.
+- [x] Run coverage and close every meaningful implemented
+  constructor/conversion branch.
+
+Progress evidence (2026-07-18):
+
+- The initial focused test run failed because the new types did not exist,
+  establishing the red step.
+- `SensorIndex`, `Celsius`, `Kelvin`, and `MilliCelsius` are implemented without
+  external crate dependencies.
+- `make check` passes with 13 hardware-independent unit tests.
+- Coverage for implemented library code is 100% of 210 lines, 35 functions, 316
+  regions, and 18 measured branches.
+- No hardware path or command was accessed.
+
+Intermediate checkpoint: `feat: add checked thermal domain types`
 
 Checkpoint: `feat: add checked thermal and telemetry units`
 

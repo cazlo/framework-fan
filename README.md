@@ -16,3 +16,32 @@ Planned executables:
 Development follows the test-first, hardware-gated checklists in
 [`docs/impl-log/`](docs/impl-log/README.md). The project is licensed under the
 [MIT License](LICENSE).
+
+## Development
+
+The project uses a small `Makefile` as its repeatable local interface. Runtime
+code currently has no external Cargo dependencies.
+
+Coverage prerequisites are `cargo-llvm-cov` 0.8.7 and the pinned
+`nightly-2026-07-18` toolchain with LLVM tools:
+
+```text
+cargo install cargo-llvm-cov --version 0.8.7 --locked
+rustup toolchain install nightly-2026-07-18 --component llvm-tools-preview
+```
+
+Common commands:
+
+```text
+make build
+make test
+make coverage
+make check
+make run-fanctl ARGS="status"
+make run-fand-observe ARGS="--config framework-fan.toml"
+```
+
+`make coverage` prints line and branch coverage for the hardware-independent
+library and fails if line coverage drops below 100%. Branch coverage is kept
+visible in the report because the current `cargo-llvm-cov` release does not
+provide a native branch-percentage failure threshold.
