@@ -1,0 +1,364 @@
+use std::error::Error;
+use std::fmt;
+
+use super::protocol::{
+    AutomaticFanControlRequest, EcFailure, ProtocolError, ThermalConfig, ThermalGetRequest,
+    ThermalSetRequest,
+};
+use crate::thermal::SensorIndex;
+
+/// A stable description of the syscall operation which failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyscallOperation {
+    /// Opening the EC device failed.
+    Open,
+    /// Submitting a command to the EC driver failed.
+    Command,
+}
+
+/// A transport syscall failure which preserves an OS error code when present.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyscallFailure {
+    /// Operation which failed.
+    pub operation: SyscallOperation,
+    /// Raw platform error code, if one was supplied.
+    pub raw_os_error: Option<i32>,
+}
+
+/// A failure visible through the restricted thermal EC interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EcError {
+    /// The operating-system transport failed.
+    Syscall(SyscallFailure),
+    /// The EC completed the command with a non-success result.
+    Controller(EcFailure),
+    /// The response bytes do not form the exact typed thermal response.
+    MalformedResponse(ProtocolError),
+}
+
+impl fmt::Display for EcError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+impl Error for EcError {}
+
+/// Restricted thermal operations available to library services.
+pub trait ThermalEc {
+    /// Reads one complete thermal configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed syscall, controller-result, or malformed-response error.
+    fn get_thermal_config(&mut self, sensor: SensorIndex) -> Result<ThermalConfig, EcError>;
+
+    /// Replaces one complete thermal configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed syscall, controller-result, or malformed-response error.
+    fn set_thermal_config(
+        &mut self,
+        sensor: SensorIndex,
+        config: &ThermalConfig,
+    ) -> Result<(), EcError>;
+
+    /// Returns all fans to EC-managed automatic control.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed syscall, controller-result, or malformed-response error.
+    fn enable_automatic_fan_control(&mut self) -> Result<(), EcError>;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EcCommand<'a> {
+    pub(super) version: u32,
+    pub(super) command_id: u32,
+    pub(super) request: &'a [u8],
+    pub(super) response_capacity: usize,
+}
+
+impl<'a> EcCommand<'a> {
+    const fn new(
+        version: u32,
+        command_id: u32,
+        request: &'a [u8],
+        response_capacity: usize,
+    ) -> Self {
+        Self {
+            version,
+            command_id,
+            request,
+            response_capacity,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransportError {
+    Syscall(SyscallFailure),
+    Controller(EcFailure),
+}
+
+pub(crate) trait EcTransport {
+    fn execute(&mut self, command: EcCommand<'_>) -> Result<Vec<u8>, TransportError>;
+}
+
+/// An owned, exact command envelope used by deterministic journals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommandRecord {
+    pub(super) version: u32,
+    pub(super) command_id: u32,
+    pub(super) request: Vec<u8>,
+    pub(super) response_capacity: usize,
+}
+
+impl CommandRecord {
+    pub(crate) fn new(
+        version: u32,
+        command_id: u32,
+        request: Vec<u8>,
+        response_capacity: usize,
+    ) -> Self {
+        Self {
+            version,
+            command_id,
+            request,
+            response_capacity,
+        }
+    }
+}
+
+impl From<EcCommand<'_>> for CommandRecord {
+    fn from(command: EcCommand<'_>) -> Self {
+        Self::new(
+            command.version,
+            command.command_id,
+            command.request.to_vec(),
+            command.response_capacity,
+        )
+    }
+}
+
+pub(crate) struct TransportThermalEc<'a, T> {
+    transport: &'a mut T,
+}
+
+impl<'a, T> TransportThermalEc<'a, T> {
+    pub(crate) const fn new(transport: &'a mut T) -> Self {
+        Self { transport }
+    }
+}
+
+impl<T: EcTransport> ThermalEc for TransportThermalEc<'_, T> {
+    fn get_thermal_config(&mut self, sensor: SensorIndex) -> Result<ThermalConfig, EcError> {
+        let request = ThermalGetRequest::new(sensor);
+        let response = self
+            .transport
+            .execute(EcCommand::new(
+                request.command_version(),
+                request.command_id(),
+                request.payload(),
+                request.response_capacity(),
+            ))
+            .map_err(map_transport_error)?;
+        ThermalConfig::decode_get_response(&response).map_err(EcError::MalformedResponse)
+    }
+
+    fn set_thermal_config(
+        &mut self,
+        sensor: SensorIndex,
+        config: &ThermalConfig,
+    ) -> Result<(), EcError> {
+        let request = ThermalSetRequest::new(sensor, config);
+        let response = self
+            .transport
+            .execute(EcCommand::new(
+                request.command_version(),
+                request.command_id(),
+                request.payload(),
+                request.response_capacity(),
+            ))
+            .map_err(map_transport_error)?;
+        require_empty_response(&response)
+    }
+
+    fn enable_automatic_fan_control(&mut self) -> Result<(), EcError> {
+        let request = AutomaticFanControlRequest::new();
+        let response = self
+            .transport
+            .execute(EcCommand::new(
+                request.command_version(),
+                request.command_id(),
+                request.payload(),
+                request.response_capacity(),
+            ))
+            .map_err(map_transport_error)?;
+        require_empty_response(&response)
+    }
+}
+
+const fn map_transport_error(error: TransportError) -> EcError {
+    match error {
+        TransportError::Syscall(error) => EcError::Syscall(error),
+        TransportError::Controller(error) => EcError::Controller(error),
+    }
+}
+
+fn require_empty_response(response: &[u8]) -> Result<(), EcError> {
+    if response.is_empty() {
+        Ok(())
+    } else {
+        Err(EcError::MalformedResponse(ProtocolError::InvalidLength {
+            expected: 0,
+            actual: response.len(),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ec::protocol::{ThermalConfig, ThermalSafetyThresholds};
+    use crate::thermal::{Kelvin, SensorIndex};
+
+    #[derive(Debug, Default)]
+    struct RecordingTransport {
+        commands: Vec<CommandRecord>,
+        responses: std::collections::VecDeque<Result<Vec<u8>, TransportError>>,
+    }
+
+    impl EcTransport for RecordingTransport {
+        fn execute(&mut self, command: EcCommand<'_>) -> Result<Vec<u8>, TransportError> {
+            self.commands.push(CommandRecord::from(command));
+            self.responses
+                .pop_front()
+                .expect("one response per command")
+        }
+    }
+
+    fn config(fan_off: u32, fan_max: u32) -> ThermalConfig {
+        let safety = ThermalSafetyThresholds::new(
+            [Kelvin::new(343), Kelvin::new(353), Kelvin::new(363)],
+            [Kelvin::new(338), Kelvin::new(348), Kelvin::new(358)],
+        )
+        .unwrap();
+        ThermalConfig::new(safety, Kelvin::new(fan_off), Kelvin::new(fan_max)).unwrap()
+    }
+
+    #[test]
+    fn restricted_adapter_emits_exact_get_set_and_automatic_envelopes() {
+        let initial = config(328, 358);
+        let replacement = config(323, 353);
+        let mut transport = RecordingTransport {
+            responses: [
+                Ok(initial.encode_get_response().to_vec()),
+                Ok(vec![]),
+                Ok(vec![]),
+            ]
+            .into(),
+            ..RecordingTransport::default()
+        };
+        let sensor = SensorIndex::new(3).unwrap();
+
+        {
+            let mut ec = TransportThermalEc::new(&mut transport);
+            assert_eq!(ec.get_thermal_config(sensor), Ok(initial));
+            assert_eq!(ec.set_thermal_config(sensor, &replacement), Ok(()));
+            assert_eq!(ec.enable_automatic_fan_control(), Ok(()));
+        }
+
+        assert_eq!(
+            transport.commands,
+            [
+                CommandRecord::new(1, 0x0051, vec![3, 0, 0, 0], 32),
+                CommandRecord::new(
+                    1,
+                    0x0050,
+                    [
+                        sensor.get().to_le_bytes().as_slice(),
+                        replacement.encode_get_response().as_slice()
+                    ]
+                    .concat(),
+                    0,
+                ),
+                CommandRecord::new(0, 0x0052, vec![], 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn restricted_adapter_preserves_typed_transport_failures() {
+        let syscall = SyscallFailure {
+            operation: SyscallOperation::Command,
+            raw_os_error: Some(5),
+        };
+        let controller = EcFailure {
+            result: super::super::protocol::EcResult::Busy,
+        };
+        let mut transport = RecordingTransport {
+            responses: [
+                Err(TransportError::Syscall(syscall)),
+                Err(TransportError::Controller(controller)),
+            ]
+            .into(),
+            ..RecordingTransport::default()
+        };
+        let mut ec = TransportThermalEc::new(&mut transport);
+
+        assert_eq!(
+            ec.get_thermal_config(SensorIndex::new(3).unwrap()),
+            Err(EcError::Syscall(syscall))
+        );
+        assert_eq!(
+            ec.enable_automatic_fan_control(),
+            Err(EcError::Controller(controller))
+        );
+        assert_eq!(transport.commands.len(), 2);
+    }
+
+    #[test]
+    fn restricted_adapter_rejects_malformed_exact_response_bytes() {
+        let mut transport = RecordingTransport {
+            responses: [Ok(vec![0; 31]), Ok(vec![1]), Ok(vec![1])].into(),
+            ..RecordingTransport::default()
+        };
+        let mut ec = TransportThermalEc::new(&mut transport);
+
+        assert_eq!(
+            ec.get_thermal_config(SensorIndex::new(3).unwrap()),
+            Err(EcError::MalformedResponse(ProtocolError::InvalidLength {
+                expected: 32,
+                actual: 31,
+            }))
+        );
+        assert_eq!(
+            ec.set_thermal_config(SensorIndex::new(3).unwrap(), &config(328, 358)),
+            Err(EcError::MalformedResponse(ProtocolError::InvalidLength {
+                expected: 0,
+                actual: 1,
+            }))
+        );
+        assert_eq!(
+            ec.enable_automatic_fan_control(),
+            Err(EcError::MalformedResponse(ProtocolError::InvalidLength {
+                expected: 0,
+                actual: 1,
+            }))
+        );
+    }
+
+    #[test]
+    fn public_errors_have_stable_diagnostic_content() {
+        let error = EcError::Syscall(SyscallFailure {
+            operation: SyscallOperation::Open,
+            raw_os_error: None,
+        });
+        assert_eq!(
+            error.to_string(),
+            "Syscall(SyscallFailure { operation: Open, raw_os_error: None })"
+        );
+    }
+}

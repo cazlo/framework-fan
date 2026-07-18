@@ -169,27 +169,59 @@ Checkpoint: `feat: implement typed EC protocol codecs`
 
 Red tests:
 
-- [ ] Specify the internal `EcTransport` contract for command version, command
+- [x] Specify the internal `EcTransport` contract for command version, command
   ID, request bytes, response capacity, syscall failure, EC failure, and exact
   response bytes.
-- [ ] Test the restricted `ThermalEc` adapter emits the exact typed envelopes for
+- [x] Test the restricted `ThermalEc` adapter emits the exact typed envelopes for
   GET, SET, and automatic-fan-control operations.
-- [ ] Test fake initialization with multiple sensor configurations.
-- [ ] Test deterministic GET/SET behavior, injected syscall errors, every EC
+- [x] Test fake initialization with multiple sensor configurations.
+- [x] Test deterministic GET/SET behavior, injected syscall errors, every EC
   result, malformed responses, readback drift, and queued one-shot failures.
-- [ ] Test the command journal records exact order and payloads after success and
+- [x] Test the command journal records exact order and payloads after success and
   failure.
-- [ ] Test fake state is unchanged when a command fails before mutation.
-- [ ] Compile-fail or API-review that higher layers cannot issue arbitrary EC
+- [x] Test fake state is unchanged when a command fails before mutation.
+- [x] Compile-fail or API-review that higher layers cannot issue arbitrary EC
   commands, RPM commands, or PWM commands.
 
 Green/refactor:
 
-- [ ] Implement the narrow transport trait and restricted thermal wrapper.
-- [ ] Implement `FakeEcTransport` with no filesystem, clock, or global state.
-- [ ] Provide focused fake builders/helpers without letting tests bypass
+- [x] Implement the narrow transport trait and restricted thermal wrapper.
+- [x] Implement `FakeEcTransport` with no filesystem, clock, or global state.
+- [x] Provide focused fake builders/helpers without letting tests bypass
   production validation.
-- [ ] Reach 100% line/meaningful branch coverage for protocol and fake modules.
+- [x] Reach 100% line/meaningful branch coverage for protocol and fake modules.
+
+Completion evidence (2026-07-18):
+
+- The initial focused run,
+  `cargo test --lib ec::transport::tests::restricted_adapter_emits_exact_get_set_and_automatic_envelopes`,
+  failed before implementation with `E0405` for the absent `EcTransport` trait,
+  `E0425` for the absent command, error, and journal types, and `E0433` for the
+  absent restricted adapter. This established the red step.
+- The raw `EcTransport`, command envelope, journal representation, and concrete
+  adapter remain inside the private `ec::transport` module. The public EC
+  surface re-exports only the typed `ThermalEc` operations and structured error
+  types; it has no raw-command, RPM, or PWM operation.
+- The deterministic fake initializes unique checked sensor/configuration pairs,
+  decodes every normal GET and SET through the production codecs, preserves
+  exact FIFO journal entries, and has no filesystem, clock, global state,
+  unsafe code, or runtime dependency.
+- Injected syscall and non-success EC outcomes are consumed once before SET
+  mutation. Injected exact response bytes are explicitly post-command, so SET
+  cannot report success while silently skipping its mutation; this also models
+  ambiguous malformed SET responses and valid GET readback drift precisely.
+- Focused EC tests pass (25 tests), and `make check` passes with 52
+  hardware-independent unit tests. Pinned-nightly coverage is 100% of all 1,331
+  library lines and all 42 measured branches. `ec::fake` covers 100% of 339
+  lines and 12 branches; `ec::transport` covers 100% of 184 lines and 2
+  branches; `ec::protocol` retains 100% line and measured-branch coverage.
+- `cargo-mutants` 27.1.0 tested 38 targeted mutants across `ec::transport` and
+  `ec::fake`: 30 were caught and 8 were unviable. Every unviable mutant was a
+  generated `Default::default()` replacement for a deliberately non-`Default`
+  type (`FakeEcTransport`, `ThermalConfig`, `CommandRecord`, `SensorIndex`,
+  `TransportError`, or `EcError`); there were no missed or timed-out mutants.
+- No real device, hardware path, filesystem, clock, process, or global state was
+  accessed.
 
 Checkpoint: `feat: add restricted EC transport and fake`
 
