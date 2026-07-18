@@ -1,0 +1,127 @@
+# Implementation log
+
+Status: planning
+
+This directory turns the phases in `docs/design.md` into executable,
+test-driven work. It is both the implementation checklist and the durable log
+of what was validated. Update it as implementation proceeds; checked boxes must
+correspond to code, tests, or recorded evidence in the repository history.
+
+## Working rules
+
+- Work in red-green-refactor slices and commit coherent green checkpoints.
+- Default tests are entirely hardware-independent.
+- Target 100% line and branch coverage for nontrivial hardware-independent
+  library code.
+- Explain every accepted coverage gap by exact boundary and test it as far as a
+  fake or seam can reach.
+- Keep read-only and write-capable hardware tests ignored, separate, and
+  explicitly named.
+- Obtain fresh permission from Drew immediately before any command capable of a
+  hardware write. The environment acknowledgement is an additional guard, not
+  permission.
+- Prefer the standard library and a small local ioctl adapter. Record and
+  justify any external Cargo dependency before adding it.
+- Preserve the design's allowlist: thermal GET/SET and automatic fan control
+  only. Never add manual RPM/PWM or generic raw EC commands.
+
+## Phase index
+
+| Phase | Checklist | Status | Hardware authority reached |
+|---|---|---|---|
+| 1. Protocol and inspection | [phase-1-protocol-and-inspection.md](phase-1-protocol-and-inspection.md) | Not started | Read-only only |
+| 2. Safe profile transactions | [phase-2-safe-profile-transactions.md](phase-2-safe-profile-transactions.md) | Not started | Write-capable code; gated tests |
+| 3. Observability and replay | [phase-3-observability-and-replay.md](phase-3-observability-and-replay.md) | Not started | Read-only/observe only |
+| 4. Policy daemon | [phase-4-policy-daemon.md](phase-4-policy-daemon.md) | Not started | Writes only after explicit review and permission |
+| 5. Hardened deployment | [phase-5-hardened-deployment.md](phase-5-hardened-deployment.md) | Not started | Deployment-specific approval |
+
+Allowed status values are `Not started`, `In progress`, `Blocked`, and
+`Complete`. When status changes, update both this table and the corresponding
+phase document.
+
+## Global definition of done
+
+- [ ] The shipped behavior matches `docs/design.md`, or an explicit design
+  amendment explains the difference.
+- [ ] Every production module has focused success, boundary, and error tests.
+- [ ] All hardware-independent tests pass without opening real device or host
+  telemetry paths.
+- [ ] `cargo fmt --check` passes.
+- [ ] `cargo clippy --all-targets --all-features -- -D warnings` passes.
+- [ ] `cargo test --all-targets --all-features` passes without ignored hardware
+  tests being selected.
+- [ ] Line coverage is 100% for nontrivial hardware-independent library code,
+  or each remaining line is listed in the coverage exceptions table below.
+- [ ] Branch coverage is inspected and all meaningful hardware-independent
+  branches are exercised.
+- [ ] Mutation testing has been applied to stable safety/policy code, with
+  surviving meaningful mutants addressed or explained.
+- [ ] Unsafe code is confined to the Linux transport boundary, locally
+  justified, and surrounded by tested safe code.
+- [ ] Machine-readable schemas are versioned and compatibility behavior is
+  tested.
+- [ ] No runtime Cargo dependency lacks a recorded rationale and license check.
+- [ ] Public/adapted source retains required attribution.
+- [ ] User-facing failure modes have structured error categories and stable exit
+  code mapping.
+- [ ] Hardware-write behavior was never exercised without explicit permission,
+  exact platform checks, readback verification, and an applicable recovery
+  path.
+- [ ] Documentation covers installation, permissions, recovery, BIOS updates,
+  and the boundary between read-only, observe, and write modes.
+
+## Coverage exceptions
+
+Keep this table empty unless a gap cannot be covered without a real kernel,
+hardware, or process boundary. An exception names exact functions/branches,
+not an entire file.
+
+| Code location | Uncovered behavior | Why a fake is insufficient | Validation substitute | Tracking issue |
+|---|---|---|---|---|
+| _None_ | | | | |
+
+## Dependency decisions
+
+The default is no external Cargo dependency. Add a row before changing
+`Cargo.toml`.
+
+| Capability | Candidate | Std/local alternative considered | Decision and rationale | License reviewed |
+|---|---|---|---|---|
+| _None_ | | | | |
+
+## Hardware-write approval record
+
+This table documents approvals after they are granted; it never grants them.
+Approval must still be obtained in the active conversation immediately before
+the command is run.
+
+| Date/time | Exact command | Intended writes | Safety/recovery summary | Approval reference | Result |
+|---|---|---|---|---|---|
+| _None_ | | | | | |
+
+## Commit checkpoint template
+
+Use this at the end of each slice:
+
+- [ ] The new test was observed failing for the expected reason.
+- [ ] The smallest implementation makes the focused test pass.
+- [ ] Refactoring preserved behavior.
+- [ ] Applicable formatting, lint, unit, and coverage checks are green.
+- [ ] No hardware-write command was run; or current explicit approval and its
+  result are recorded above.
+- [ ] Design and implementation-log documents are current.
+- [ ] Diff contains one coherent change and no secrets/generated noise.
+- [ ] SSH signing key is available and the checkpoint commit is signed.
+
+## Planning checkpoint validation
+
+Validated on 2026-07-18 before the initial implementation-plan commit:
+
+- `cargo fmt --check`: passed.
+- `cargo clippy --all-targets --all-features -- -D warnings`: passed.
+- `cargo test --all-targets --all-features`: passed (the initial scaffold has
+  zero tests).
+- `git diff --check`: passed.
+- `cargo llvm-cov`: not run because the tool is not installed yet; installing
+  and verifying coverage tooling is an explicit Phase 1 entry task.
+- Hardware access: none.

@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.85"
 publish = false
 description = "A testable userspace fan-policy controller for Framework laptops"
+license = "MIT"
 
 [lib]
 name = "framework_fan"

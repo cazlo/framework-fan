@@ -13,3 +13,6 @@ Planned executables:
 - `framework-fanctl`: inspection, profile management, tracing, and replay.
 - `framework-fand`: the long-running policy daemon.
 
+Development follows the test-first, hardware-gated checklists in
+[`docs/impl-log/`](docs/impl-log/README.md). The project is licensed under the
+[MIT License](LICENSE).

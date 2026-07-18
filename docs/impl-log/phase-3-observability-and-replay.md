@@ -1,0 +1,224 @@
+# Phase 3: observability and replay
+
+Status: Not started
+
+Hardware authority: default tests use fixtures; live collection is read-only and
+observe-only
+
+Design source: `docs/design.md` sections 13, 16–19, and 23
+
+## Outcome
+
+Deliver deterministic telemetry sampling, `watch`, versioned JSON Lines record
+and replay, and one explanation path shared by live and replayed decisions. Real
+trace collection may read supported telemetry but must not issue thermal SET or
+automatic-fan-control commands.
+
+## Slice 3.1: CPU statistics parser and utilization deltas
+
+Red tests:
+
+- [ ] Parse aggregate and per-core Linux `/proc/stat` CPU lines while ignoring
+  unrelated records deliberately.
+- [ ] Test minimum and extended field counts, whitespace variants, large
+  counters, malformed names/values, duplicate aggregate/core lines, missing
+  aggregate data, and non-UTF-8 input policy.
+- [ ] Define idle/total arithmetic including idle+iowait and guest counter
+  handling; encode the choice in named tests.
+- [ ] Test first sample (no delta), zero delta, 0%, 100%, fractional utilization,
+  counter wrap/reset, hot-added/removed cores, and inconsistent snapshots.
+- [ ] Property-test utilization is finite and in `[0, 100]` for every accepted
+  monotonic counter pair.
+- [ ] Test aggregate and per-core failures retain enough context without
+  silently producing plausible values.
+
+Green/refactor:
+
+- [ ] Keep parsing pure over bytes/text and delta calculation pure over typed
+  snapshots.
+- [ ] Do not read `/proc/stat` inside the parser.
+- [ ] Reach full line/branch coverage and mutation-test counter arithmetic.
+
+Checkpoint: `feat: parse CPU telemetry deterministically`
+
+## Slice 3.2: power and aggregate telemetry sampling
+
+Red tests using injected roots and clock:
+
+- [ ] Discover AC/battery state by stable attributes rather than enumerated
+  directory names.
+- [ ] Test AC present/absent/unknown, multiple supplies, malformed values,
+  permission errors, and disappearing files.
+- [ ] Build a `TelemetrySample` with monotonic timestamp, elapsed interval, all
+  expected temperatures, actual/target RPM, aggregate/per-core CPU utilization,
+  and power state.
+- [ ] Test elapsed time comes only from the injected monotonic clock and rejects
+  zero/backward/overflowed intervals.
+- [ ] Compute APU temperature rise per second with exact boundary tests and no
+  dependence on display rounding.
+- [ ] Classify validity/age for missing, stale, malformed, duplicated, and
+  contradictory inputs.
+- [ ] Test a partial read cannot combine values from inconsistent sampling epochs
+  without being marked invalid.
+- [ ] Test every host filesystem error becomes data/structured error as designed,
+  not a panic.
+
+Green/refactor:
+
+- [ ] Implement the sampler over injected roots/readers and `FakeClock`.
+- [ ] Separate raw observation, typed conversion, and validity classification.
+- [ ] Keep a complete invalid sample replayable when doing so is safe.
+- [ ] Ensure default tests never read host `/proc`, `/sys`, or power-supply paths.
+
+Checkpoint: `feat: aggregate typed telemetry samples`
+
+## Slice 3.3: watch and structured live presentation
+
+Red tests:
+
+- [ ] Test one-shot and bounded multi-sample watch orchestration with a fake
+  clock/sleeper; no wall-clock sleeps in unit tests.
+- [ ] Test interval scheduling after slow reads, interrupted sleeps, clock
+  anomalies, and clean cancellation.
+- [ ] Snapshot human watch output and golden-test versioned JSON output for valid,
+  degraded, and error samples.
+- [ ] Test broken pipe exits cleanly and other output errors map predictably.
+- [ ] Assert watch opens no write-capable EC path and emits no SET or
+  AUTO_FAN_CTRL commands.
+
+Green/refactor:
+
+- [ ] Implement `framework-fanctl watch [--json]` as a thin adapter.
+- [ ] Share formatting types with status without coupling calculation to display.
+- [ ] Keep foreground cancellation/process handling behind testable seams.
+
+Checkpoint: `feat: add read-only telemetry watch`
+
+## Slice 3.4: versioned trace schema and JSON Lines codec
+
+Red tests:
+
+- [ ] Golden-test metadata, sample, decision, proposed/completed action, and error
+  records as independent JSON Lines variants.
+- [ ] Require schema version, record type, platform fingerprint, configuration
+  digest, and monotonic values where applicable.
+- [ ] Test exact escaping, finite number rules, unknown/missing/duplicate fields,
+  unsupported versions, malformed/truncated lines, blank lines, oversized
+  records, and final line without newline.
+- [ ] Test schema decode→encode stability for canonical fixtures.
+- [ ] Test future unknown record/version behavior is explicit rather than
+  accidentally accepted.
+- [ ] Test raw values needed for deterministic replay are never reconstructed
+  from formatted strings.
+- [ ] Test configuration digest stability and sensitivity to semantic changes;
+  define whether irrelevant formatting affects it.
+
+Green/refactor:
+
+- [ ] Decide and record whether a local JSON Lines codec is still smaller/safer
+  than a dependency given the required correctness and escaping surface.
+- [ ] Keep on-disk schema types separate from evolving internal domain types.
+- [ ] Add checked-in small golden fixtures for every record variant/version.
+- [ ] Reject non-finite JSON values before encoding.
+
+Checkpoint: `feat: define versioned telemetry trace schema`
+
+## Slice 3.5: atomic record path
+
+Red tests:
+
+- [ ] Emit metadata first, then complete sample/decision/action/error records in
+  deterministic order.
+- [ ] Test flush/write failures, partial records, output already exists policy,
+  owner permissions, cancellation, and bounded buffering.
+- [ ] Test proposed actions are clearly distinguishable from completed hardware
+  writes.
+- [ ] Test observe-only recording cannot construct or call a write executor.
+- [ ] Test configuration/platform changes during a recording are represented or
+  cause a clear stop rather than silently changing replay context.
+
+Green/refactor:
+
+- [ ] Implement `framework-fanctl record OUTPUT.jsonl` with explicit ownership of
+  output and cleanup policy.
+- [ ] Reuse the sampler and trace codec without embedding policy side effects.
+- [ ] Ensure errors remain replay/debug useful without logging unrelated system
+  information.
+
+Checkpoint: `feat: record deterministic observe-only traces`
+
+## Slice 3.6: deterministic replay
+
+Red tests:
+
+- [ ] Feed recorded samples and recorded monotonic timestamps to a fake/pure
+  decision consumer without reading live files, clock, or EC device.
+- [ ] Assert exact old state, new state, desired profile, and reason sequence—not
+  only final state.
+- [ ] Replay the same trace repeatedly and assert byte-for-byte equivalent
+  machine output.
+- [ ] Test metadata/config digest mismatch, unsupported version, sequence gaps,
+  out-of-order/backward timestamps, missing records, action inconsistencies, and
+  embedded error records.
+- [ ] Assert replay cannot open `/dev/cros_ec` and has no write executor.
+- [ ] Test alternate validated config input changes only policy-derived records
+  and is clearly labeled.
+
+Green/refactor:
+
+- [ ] Implement `framework-fanctl replay INPUT.jsonl [--config FILE]` over pure
+  replay orchestration.
+- [ ] Keep recorded facts distinct from newly computed decisions.
+- [ ] Make deterministic replay fixtures usable directly by Phase 4 policy tests.
+
+Checkpoint: `feat: replay traces without hardware access`
+
+## Slice 3.7: shared explanation path
+
+Red tests:
+
+- [ ] Format every structured decision reason, threshold comparison, dwell
+  counter, validity failure, and proposed action consistently.
+- [ ] Assert live and replay explanation for the same sample/decision are equal.
+- [ ] Snapshot concise human and versioned machine explanation output.
+- [ ] Test sensitive/unrelated platform data is excluded.
+- [ ] Test `explain` rejects incomplete context rather than inventing a reason.
+
+Green/refactor:
+
+- [ ] Implement one library explanation model used by live logs, replay, and
+  `framework-fanctl explain`.
+- [ ] Preserve raw evaluated values and configured thresholds in reasons.
+
+Checkpoint: `feat: explain live and replayed decisions`
+
+## Slice 3.8: representative trace collection and fixture review
+
+This slice is read-only but touches live telemetry. It must not select a
+write-capable binary/test mode.
+
+- [ ] Review the exact read-only record command and confirm the code path cannot
+  issue SET or AUTO_FAN_CTRL.
+- [ ] Capture idle, transient load, sustained load, AC/battery, and
+  suspend/resume traces separately.
+- [ ] Record BIOS/EC/platform compatibility metadata needed for interpretation.
+- [ ] Review every trace for usernames, paths, serials, workload secrets, and
+  unnecessary machine identifiers.
+- [ ] Minimize useful traces into deterministic fixtures while preserving
+  relevant timing/thermal behavior.
+- [ ] Add fixture tests asserting exact record and eventual policy sequences.
+- [ ] Document provenance and sanitization beside checked-in fixtures.
+
+Checkpoint: `test: add sanitized representative telemetry traces`
+
+## Phase exit gate
+
+- [ ] CPU, power, sampler, clock, trace, replay, and explanation code meet the
+  coverage target with deterministic tests.
+- [ ] Live watch/record paths are demonstrably read-only.
+- [ ] Replay cannot access live telemetry, clocks, or EC transport.
+- [ ] Schema fixtures and compatibility/error behavior are checked in.
+- [ ] Representative fixtures pass privacy review.
+- [ ] Format, clippy, all-target default tests, and coverage are green.
+- [ ] Every checkpoint commit is signed and reviewable.
+- [ ] Update this status and the phase index to `Complete`.

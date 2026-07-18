@@ -146,9 +146,9 @@ Relevant official references:
 - <https://github.com/FrameworkComputer/EmbeddedController/blob/7661088e6cdb36567cb6a6b75e5656e551bde37f/common/thermal.c#L51-L260>
 - <https://github.com/FrameworkComputer/EmbeddedController/blob/7661088e6cdb36567cb6a6b75e5656e551bde37f/common/fan.c#L430-L508>
 
-Any copied or adapted transport code must retain the official source's
-attribution and compatible licensing notice. Project licensing must be decided
-before that code is imported.
+The project is MIT licensed. Any copied or adapted transport code must retain
+the official source's attribution and compatible licensing notice; the exact
+source and required notices must be recorded before that code is imported.
 
 ## 7. Architecture
 
@@ -704,7 +704,7 @@ runtime dependencies.
 
 ### Phase 1: protocol and inspection
 
-- Establish project license and official-source attribution.
+- Record the MIT project license and official-source attribution.
 - Implement typed protocol codecs and fake transport.
 - Implement the minimal Linux ioctl transport.
 - Verify exact platform identity and sensor mapping.
@@ -759,7 +759,6 @@ After a BIOS/EC update:
 
 ## 25. Open decisions
 
-- Project license compatible with attributed Framework transport code.
 - Exact dependency set and minimum supported Rust version.
 - Whether Linux ioctl code is adapted locally or first proposed as a reusable
   public API in Framework's `framework_lib`.
@@ -770,5 +769,5 @@ After a BIOS/EC update:
 - Whether a daemon control socket is warranted or a runtime lock plus signals
   is sufficient.
 
-These decisions do not block Phases 1 and 2 except for licensing, which must be
-resolved before copying or adapting official source code.
+These decisions do not block Phases 1 and 2. Exact attribution and compatible
+notices must still be resolved before copying or adapting official source code.
