@@ -1,11 +1,13 @@
 CARGO ?= cargo
+MSRV_TOOLCHAIN ?= 1.85.0
 COVERAGE_TOOLCHAIN ?= nightly-2026-07-18
 COVERAGE_MIN_LINES ?= 100
+MUTANTS_VERSION ?= 27.1.0
 ARGS ?=
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build fmt fmt-check lint test coverage-lines coverage coverage-html check run-fanctl run-fand-observe
+.PHONY: help build fmt fmt-check lint test msrv coverage-lines coverage coverage-html mutation-ec check run-fanctl run-fand-observe
 
 help:
 	@echo "framework-fan development targets"
@@ -14,9 +16,11 @@ help:
 	@echo "  make fmt-check          Check Rust formatting"
 	@echo "  make lint               Run strict Clippy checks"
 	@echo "  make test               Run hardware-independent tests"
+	@echo "  make msrv               Check all targets with the pinned MSRV"
 	@echo "  make coverage-lines     Run stable line coverage"
 	@echo "  make coverage           Run pinned-nightly line and branch coverage"
 	@echo "  make coverage-html      Write an inspectable HTML coverage report"
+	@echo "  make mutation-ec        Mutation-test the stable EC modules"
 	@echo "  make check              Run all green-checkpoint checks"
 	@echo "  make run-fanctl ARGS=…  Run framework-fanctl"
 	@echo "  make run-fand-observe   Run the daemon in write-free observe mode"
@@ -36,6 +40,9 @@ lint:
 test:
 	$(CARGO) test --all-targets --all-features
 
+msrv:
+	$(CARGO) +$(MSRV_TOOLCHAIN) check --all-targets --all-features
+
 coverage-lines:
 	$(CARGO) llvm-cov --lib --all-features --workspace \
 		--show-missing-lines --fail-under-lines $(COVERAGE_MIN_LINES)
@@ -48,7 +55,21 @@ coverage-html:
 	$(CARGO) +$(COVERAGE_TOOLCHAIN) llvm-cov --lib --all-features --workspace \
 		--branch --html --output-dir target/llvm-cov/html
 
-check: fmt-check lint test coverage
+mutation-ec:
+	@installed="$$($(CARGO) mutants --version)"; \
+		test "$$installed" = "cargo-mutants $(MUTANTS_VERSION)" || { \
+			echo "expected cargo-mutants $(MUTANTS_VERSION), found $$installed"; \
+			exit 1; \
+		}
+	$(CARGO) mutants --features mutation-testing \
+		--file src/ec/protocol.rs \
+		--file src/ec/transport.rs \
+		--file src/ec/fake.rs \
+		--exclude-re 'ThermalGetRequest::command_version -> u32 with 1$$' \
+		--exclude-re 'ThermalSetRequest::command_version -> u32 with 1$$' \
+		--exclude-re 'AutomaticFanControlRequest::command_version -> u32 with 0$$'
+
+check: fmt-check lint test msrv coverage
 
 run-fanctl:
 	$(CARGO) run --bin framework-fanctl -- $(ARGS)

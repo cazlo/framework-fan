@@ -20,7 +20,7 @@ run explicitly on the supported laptop.
 - [x] Select the MIT license and add `LICENSE` for Drew Paettie.
 - [x] Add an attribution/third-party notice before copying or adapting any
   Framework source; identify the exact source tag/commit and files used.
-- [ ] Confirm the crate's `rust-version = "1.85"` remains the intended MSRV and
+- [x] Confirm the crate's `rust-version = "1.85"` remains the intended MSRV and
   add an MSRV check that does not silently follow the newest installed compiler.
 - [x] Keep the initial runtime dependency set empty.
 - [ ] For every proposed dependency, first add a decision row to
@@ -36,6 +36,36 @@ run explicitly on the supported laptop.
   coverage report visible rather than publishing only a percentage.
 - [ ] Establish naming for test targets so `hardware_readonly` cannot select or
   be confused with future `hardware_write` tests.
+
+Entry-scaffolding evidence (2026-07-18):
+
+- Rust 1.85 remains the intentional minimum supported version; `Cargo.toml`
+  continues to declare `rust-version = "1.85"`.
+- Before the target existed, `make msrv` exited 2 with
+  `make: *** No rule to make target 'msrv'.  Stop.`, establishing the tooling
+  red step.
+- `MSRV_TOOLCHAIN ?= 1.85.0` now pins `make msrv` to
+  `cargo +1.85.0 check --all-targets --all-features`, and `make check` includes
+  that target rather than relying only on the default installed compiler.
+- The new standalone `make msrv` passed with Rust 1.85.0. The canonical
+  `make check` also passed: formatting, strict Clippy, all 52
+  hardware-independent tests, the pinned MSRV check, and pinned-nightly
+  coverage with 100% of 1,331 lines, 170 functions, and 42 measured branches.
+- `make mutation-ec` requires cargo-mutants 27.1.0 and reproducibly targets the
+  stable protocol, restricted transport, and deterministic fake modules. An
+  empty development-only feature includes the crate-private fake for mutation
+  analysis without compiling it in default production builds. The target
+  excludes only the three documented literal-equivalent version-accessor
+  replacements from Slice 1.2; changes to the actual command versions remain
+  mutation-tested. The combined target passed with 108 mutants: 82 caught and
+  26 compile-time-unviable `Default` substitutions, with no missed or timed-out
+  mutant.
+- The MSRV and mutation tools remain external development tooling; the runtime
+  Cargo dependency set is still empty. Generated `mutants.out*` output is
+  ignored.
+- Test path-injection/compile guards and `hardware_readonly` versus
+  `hardware_write` target enforcement remain deferred to Slices 1.4/1.7; this
+  scaffolding checkpoint does not claim either is complete.
 
 Checkpoint: `chore: establish test and coverage gates`
 

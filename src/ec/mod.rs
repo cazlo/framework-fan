@@ -1,6 +1,13 @@
 //! Restricted embedded-controller protocol support.
 
-#[cfg(test)]
+#[cfg(any(test, feature = "mutation-testing"))]
+#[cfg_attr(
+    all(not(test), feature = "mutation-testing"),
+    allow(
+        dead_code,
+        reason = "the fake is compiled outside tests only for mutation analysis"
+    )
+)]
 pub(crate) mod fake;
 pub mod protocol;
 #[cfg_attr(

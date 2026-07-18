@@ -80,15 +80,16 @@ not an entire file.
 |---|---|---|---|---|
 | _None_ | | | | |
 
-## Dependency decisions
+## Dependency and development-tooling decisions
 
 The default is no external Cargo dependency. Add a row before changing
 `Cargo.toml`.
 
 | Capability | Candidate | Std/local alternative considered | Decision and rationale | License reviewed |
 |---|---|---|---|---|
+| Minimum supported Rust validation | Rust 1.85.0 toolchain | Checking only with the default installed compiler would not detect accidental MSRV drift | Approved pinned development toolchain outside the crate; `make msrv` runs `cargo +1.85.0 check --all-targets --all-features`, and the canonical `make check` includes it | Apache-2.0 OR MIT |
 | Development coverage reporting | `cargo-llvm-cov` 0.8.7 with pinned nightly LLVM tools | Direct `llvm-cov` scripting would duplicate target discovery/report wiring | Approved development-only tool installed outside the crate; adds no runtime or `Cargo.toml` dependency | Apache-2.0 OR MIT |
-| Development mutation testing | `cargo-mutants` 27.1.0 | Hand-editing mutations would be incomplete and difficult to reproduce | Approved development-only tool installed outside the crate; target stable safety/policy modules explicitly and review equivalent/unviable mutants rather than weakening tests | MIT OR Apache-2.0 |
+| Development mutation testing | `cargo-mutants` 27.1.0 | Hand-editing mutations would be incomplete and difficult to reproduce | Approved development-only tool installed outside the crate; `make mutation-ec` verifies the installed version, enables the empty `mutation-testing` feature so the crate-private fake is analyzed without entering default production builds, and targets the stable protocol, restricted transport, and fake modules; review equivalent/unviable mutants rather than weakening tests | MIT OR Apache-2.0 |
 
 ## Hardware-write approval record
 

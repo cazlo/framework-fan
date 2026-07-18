@@ -21,6 +21,10 @@ path = "src/bin/framework-fand.rs"
 
 [dependencies]
 
+[features]
+default = []
+mutation-testing = []
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
