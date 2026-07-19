@@ -218,11 +218,79 @@ Red tests:
 
 Green/refactor:
 
-- [ ] Implement `framework-fanctl watch [--json]` as a thin adapter.
-- [ ] Share formatting types with status without coupling calculation to display.
-- [ ] Keep foreground cancellation/process handling behind testable seams.
+- [x] Implement `framework-fanctl watch [--json]` as a thin adapter.
+- [x] Share formatting types with status without coupling calculation to display.
+- [x] Keep foreground cancellation/process handling behind testable seams.
 
 Checkpoint: `feat: add read-only telemetry watch`
+
+Recovery evidence and bounded validation (2026-07-18):
+
+- **Red-test record:** no pre-green failing execution was preserved with this
+  interrupted handoff, so the five red-test checkboxes deliberately remain
+  unchecked. The listed deterministic tests exist and pass, but this log does
+  not claim a red observation it cannot substantiate.
+- **Runaway incident and remediation:** the first catch-up implementation
+  advanced a deadline one interval at a time. A fake clock jump to
+  `Duration::MAX` therefore made the old test/mutation binaries spin once per
+  missed nanosecond-scale interval. Four processes reached about 95–96% CPU
+  for 7–9 minutes; the orchestrator interrupted the predecessor and terminated
+  only the exact runaway PIDs `3155766`, `3156679`, `3157840`, and `3159163`,
+  then verified they had exited and host CPU returned to normal. `next_deadline`
+  now uses checked `elapsed / interval + 1` slot arithmetic and checked
+  multiplication/addition to select the first fixed deadline after the read in
+  O(1), with no loop proportional to elapsed time. Zero intervals, backwards
+  time, end-of-`Duration` conversion/addition overflow, and missed intervals
+  all return structured scheduler errors. The direct `Duration::MAX` regression
+  was run first as `timeout 10s cargo test --lib
+  watch::tests::scheduler_cancellation_and_overflow_boundaries_do_not_sample_again
+  -- --exact`; it passed in 0.00 s (401 filtered), rather than hanging.
+- **Production symlink confinement:** `LiveWatchSource::open` now calls
+  `SecureRoot::allow_canonical_target("/sys/devices")` immediately after opening
+  `/sys/class/power_supply`. This is the same narrow class-root pattern as
+  `hwmon::discover_default_cros_ec`: power-supply class children may resolve
+  into the kernel's `/sys/devices` tree, while every other canonical escape is
+  still rejected. No live path was opened to validate it; non-test production
+  code was compiled by the all-target Clippy and MSRV checks below.
+- **Focused and broad bounded checks:** `timeout 30s cargo test --lib
+  watch::tests:: -- --nocapture` passed all 10 watch tests; `timeout 60s cargo
+  fmt --all --check`, `timeout 120s cargo clippy --all-targets --all-features --
+  -D warnings`, and `timeout 120s cargo +1.85.0 check --all-targets
+  --all-features` passed. `timeout 120s cargo test --all-targets --all-features`
+  passed 402 tests, with ignored hardware integration tests not selected.
+  `timeout 120s make coverage` passed at 98.47% workspace line coverage
+  (98.2% gate); `watch.rs` reports 99.23% lines, 100.00% functions, and
+  100.00% branches. The sole displayed `watch.rs` source miss is the
+  `run_watch` epoch-overflow return: a real loop would need more than `u64::MAX`
+  successful samples to reach it, so the exact error is instead asserted
+  directly through `next_epoch(u64::MAX)`. LLVM attributes five aggregate
+  misses to that one generic-call-site source line; this narrow accounting
+  exception is recorded in the implementation-log README.
+  The parent then repeated the direct `Duration::MAX` regression under a 10 s
+  timeout (0.00 s test time) and ran the canonical `timeout 240s make check`;
+  the complete gate passed in 5.6 s with the same 402 tests and 98.47% line
+  coverage. Neither command selected an ignored hardware test.
+- **Mutation evidence:** `MUTANTS_JOBS=1 timeout 120s make mutation-watch`
+  completed once with a single worker (the tool's own 20 s per-test timeout was
+  also in effect): 47 mutants, 38 caught, 9 compile-time-unviable
+  `Default::default()` substitutions, 0 missed, and 0 timeouts. It was not
+  retried and no parallel eight-worker run was made during recovery.
+- **Read-only structural proof and boundaries:** `watch.rs` has no EC
+  transport, transaction, SET, or `AUTO_FAN_CTRL` import/capability;
+  `WatchSource` exposes only `sample`, and the binary routes `watch` directly
+  to `run_production_cli` rather than a writer-bearing command path. The live
+  adapter opens only the established read-only hwmon tree, `/proc`, and the
+  confined power-supply root. Those OS/process-only `cfg(not(test))` paths
+  (`LiveWatchSource`, production clocks/sleeper, and process cancellation) are
+  compiled but not live-tested; `ProcessCancellation` currently always reports
+  false, so a real graceful signal hook remains a production-readiness gap even
+  though fake cancellation behavior is fully tested. No real `/proc`, `/sys`,
+  DMI, hwmon, power-supply path, or `/dev/cros_ec` was opened by this recovery;
+  no ignored, hardware-readonly, or hardware-write test/command was run and no
+  hardware state changed. After every load-bearing command, process inspection
+  found no remaining Cargo/rustc/test/mutation child process (only that
+  inspection command's own sandbox/shell wrapper). This recovery agent sent no
+  signal and made no git add/commit/reset/clean operation.
 
 ## Slice 3.4: versioned trace schema and JSON Lines codec
 

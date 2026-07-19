@@ -47,6 +47,7 @@ fn main() -> std::process::ExitCode {
                 &mut stdout,
             )
         }
+        Some("watch") => framework_fan::watch::run_production_cli(arguments, &mut stdout),
         _ => {
             let mut host = framework_fan::status::LinuxStatusHost;
             framework_fan::status::run_cli(

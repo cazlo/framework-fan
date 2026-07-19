@@ -17,3 +17,4 @@ pub mod status;
 pub mod telemetry;
 pub mod thermal;
 pub mod transaction;
+pub mod watch;
