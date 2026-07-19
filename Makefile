@@ -5,10 +5,12 @@ COVERAGE_MIN_LINES ?= 98.2
 MUTANTS_VERSION ?= 27.1.0
 MUTANTS_JOBS ?= 8
 ARGS ?=
+SYSTEM_CONFIG ?=
+SUDO ?= sudo
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build fmt fmt-check lint test msrv coverage-lines coverage coverage-html mutation-ec mutation-discovery mutation-status mutation-profile mutation-config mutation-thermal mutation-snapshot mutation-lock mutation-transaction mutation-cpu mutation-sampler mutation-watch mutation-trace mutation-record mutation-replay mutation-explain mutation-policy mutation-action mutation-daemon mutation-probe mutation-signal hardware-readonly hardware-write check run-fanctl run-fand-observe
+.PHONY: help build fmt fmt-check lint test msrv coverage-lines coverage coverage-html mutation-ec mutation-discovery mutation-status mutation-profile mutation-config mutation-thermal mutation-snapshot mutation-lock mutation-transaction mutation-cpu mutation-sampler mutation-watch mutation-trace mutation-record mutation-replay mutation-explain mutation-policy mutation-action mutation-daemon mutation-probe mutation-signal hardware-readonly hardware-write check run-fanctl run-fand-observe install-systemd
 
 help:
 	@echo "framework-fan development targets"
@@ -51,6 +53,9 @@ help:
 	@echo "  make check              Run all green-checkpoint checks"
 	@echo "  make run-fanctl ARGS=…  Run framework-fanctl"
 	@echo "  make run-fand-observe   Run the daemon in write-free observe mode"
+	@echo "  make install-systemd SYSTEM_CONFIG=/absolute/config.toml"
+	@echo "                          Build and manually install system-service assets"
+	@echo "                          with sudo; never enables or starts the service"
 
 build:
 	$(CARGO) build --all-targets --all-features
@@ -336,3 +341,27 @@ run-fanctl:
 
 run-fand-observe:
 	$(CARGO) run --bin framework-fand -- --observe --foreground $(ARGS)
+
+# Explicit operator action only. This target builds the two binaries needed
+# for service operation/recovery, then asks sudo to install the checked-in
+# unit, sysusers rule, udev rule, and a caller-selected configuration. The
+# installer deliberately never enables or starts the mutating service.
+install-systemd:
+	@test -n "$(SYSTEM_CONFIG)" || { \
+		echo "usage: make install-systemd SYSTEM_CONFIG=/absolute/path/config.toml" >&2; \
+		exit 2; \
+	}
+	@test -f "$(SYSTEM_CONFIG)" && test ! -L "$(SYSTEM_CONFIG)" || { \
+		echo "SYSTEM_CONFIG must be an existing regular, non-symlink file" >&2; \
+		exit 2; \
+	}
+	@case "$(SYSTEM_CONFIG)" in \
+		/*) ;; \
+		*) echo "SYSTEM_CONFIG must be an absolute path" >&2; exit 2 ;; \
+	esac
+	$(CARGO) build --release --bins
+	target/release/framework-fanctl validate --config "$(SYSTEM_CONFIG)"
+	$(SUDO) ./packaging/install-systemd.sh \
+		--fand target/release/framework-fand \
+		--fanctl target/release/framework-fanctl \
+		--config "$(SYSTEM_CONFIG)"

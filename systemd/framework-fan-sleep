@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+
+# systemd system-sleep adapter for framework-fand's suspend protocol.
+#
+# Before sleep, request quiescence and wait at most four seconds for the
+# daemon's durability marker. A timeout is logged but never prevents sleep.
+# After resume, tell the daemon to rediscover telemetry and begin a fresh
+# policy epoch. This hook never starts an inactive service.
+
+set -u
+
+unit=framework-fan.service
+systemctl_cmd=/usr/bin/systemctl
+sleep_cmd=/usr/bin/sleep
+runtime_dir=/run/framework-fan
+wait_steps=40
+
+# Filesystem-only integration tests execute the repository copy without a live
+# systemd manager. The installed production path always uses fixed commands and
+# timing, even if a manager environment happens to contain similarly named
+# variables.
+if [[ ${FRAMEWORK_FAN_SLEEP_HOOK_TESTING:-} == 1 && $0 != /usr/lib/systemd/system-sleep/framework-fan ]]; then
+    systemctl_cmd=${FRAMEWORK_FAN_TEST_SYSTEMCTL:?}
+    sleep_cmd=${FRAMEWORK_FAN_TEST_SLEEP:?}
+    runtime_dir=${FRAMEWORK_FAN_TEST_RUNTIME_DIR:?}
+    wait_steps=${FRAMEWORK_FAN_TEST_WAIT_STEPS:?}
+fi
+
+is_active() {
+    "$systemctl_cmd" is-active --quiet "$unit"
+}
+
+case "${1:-}" in
+    pre)
+        is_active || exit 0
+        if ! "$systemctl_cmd" kill --kill-whom=main --signal=SIGUSR1 "$unit"; then
+            echo "framework-fan sleep hook: could not request quiescence; proceeding with sleep" >&2
+            exit 0
+        fi
+
+        marker=$runtime_dir/framework-fand.quiesced
+        for ((attempt = 0; attempt < wait_steps; attempt++)); do
+            [[ -e "$marker" ]] && exit 0
+            "$sleep_cmd" 0.1
+        done
+        echo "framework-fan sleep hook: timed out waiting for $marker; proceeding with sleep" >&2
+        ;;
+    post)
+        is_active || exit 0
+        "$systemctl_cmd" kill --kill-whom=main --signal=SIGUSR2 "$unit" ||
+            echo "framework-fan sleep hook: could not deliver the resume notification" >&2
+        ;;
+esac
+
+exit 0

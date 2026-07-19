@@ -44,6 +44,16 @@ make run-fanctl ARGS="status"
 make run-fand-observe ARGS="--config framework-fan.toml"
 ```
 
+Phase 5's local system-service soak uses an explicitly manual installer:
+
+```text
+make install-systemd SYSTEM_CONFIG=/absolute/path/to/config.toml
+```
+
+It prompts through `sudo` but deliberately does not enable or start the
+write-capable service. Read [docs/operations.md](docs/operations.md) before
+using it; activation remains a separately reviewed hardware-write action.
+
 `make coverage` prints line and branch coverage for the hardware-independent
 library and fails if line coverage drops below 100%. Branch coverage is kept
 visible in the report because the current `cargo-llvm-cov` release does not

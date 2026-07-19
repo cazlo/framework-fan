@@ -95,16 +95,30 @@ Red/offline tests:
 - [x] Assert device rules grant only the access required for `/dev/cros_ec` and
   do not expose unrelated devices.
 - [ ] Assert telemetry and DMI paths remain readable under the chosen identity.
-- [ ] Test installation/uninstallation staging under a temporary root; never
-  mutate the host from ordinary tests.
+- [x] Test installation staging under a temporary root; never mutate the host
+  from ordinary tests.
+- [ ] Test uninstallation staging under a temporary root without deleting
+  operator configuration.
 
 Green/refactor:
 
 - [x] Add the smallest identity/device/unit assets needed by the chosen model.
 - [ ] Keep platform-specific paths configurable/testable where deployment varies.
-- [ ] Document any non-Cargo host prerequisites explicitly.
+- [x] Document any non-Cargo host prerequisites explicitly.
 
 Checkpoint: `feat: package least-privilege service identity`
+
+Offline install evidence (2026-07-19): `make install-systemd` now requires an
+explicit absolute, regular, non-symlink configuration, builds both release
+binaries, validates the config, and hands an explicit asset installer to
+`sudo`. Seven filesystem-only integration tests exercise a temporary staging
+root: exact file contents and modes, config preservation across reinstall,
+unsafe root override rejection, and the suspend hook's pre/post/timeout paths.
+The installer refuses a live upgrade while any daemon is running and contains
+no enable/start/restart operation. It installs the Phase 4.5 sleep protocol as
+an executable system-sleep hook: `SIGUSR1`, a four-second marker wait that
+cannot block suspend indefinitely, then `SIGUSR2` after resume. No live host
+installation or service activation was performed by the test suite or agent.
 
 ## Slice 5.3: systemd hardening with functional evidence
 
@@ -145,6 +159,13 @@ targets (hardware tests remained ignored), Rust 1.85 compatibility check, and
 the pinned-nightly coverage gate at 98.21% lines / 90.03% branches overall.
 
 ## Slice 5.4: release and packaging integrity
+
+Distribution decision (2026-07-19): Drew would like an RPM-producing GitHub
+Action and GitHub Release eventually, but public packaging/publishing is
+deliberately deferred. First use the manual system installer on this laptop and
+complete seven full days of ordinary use, including suspend/resume, with no R5
+hard-hang recurrence. A clean soak permits the RPM work to begin; a recurrence
+re-blocks Phase 5 and reopens Phase 4.5 instead.
 
 - [ ] Produce reproducible debug/release build instructions without embedding
   host paths or runtime snapshots.

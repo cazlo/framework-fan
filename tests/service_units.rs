@@ -310,15 +310,23 @@ fn ordinary_build_and_test_commands_install_nothing() {
     );
     let makefile = fs::read_to_string(manifest_dir().join("Makefile"))
         .expect("this repository's checked-in Makefile must exist");
-    assert!(
-        !makefile.to_lowercase().contains("systemd"),
-        "no Makefile target may reference a systemd path or invoke systemctl/loginctl"
-    );
-    assert!(
-        !makefile
+    for target in ["build:", "test:", "check:"] {
+        let recipe = makefile
             .lines()
-            .any(|line| line.trim_start().starts_with("install:")),
-        "no Makefile target named `install` exists to accidentally wire up unit installation"
+            .find(|line| line.starts_with(target))
+            .expect("ordinary target exists");
+        assert!(
+            !recipe.contains("install-systemd"),
+            "{target} must not depend on the explicit manual installer"
+        );
+    }
+    assert_eq!(
+        makefile
+            .lines()
+            .filter(|line| line.starts_with("install-systemd:"))
+            .count(),
+        1,
+        "one explicitly named, non-default manual install target is allowed"
     );
 }
 

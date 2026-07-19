@@ -139,6 +139,79 @@ invalid configuration file, or running on unsupported hardware, so systemd
 stops immediately on any of those instead of spending the restart budget
 repeating an identical failure.
 
+## Manual system-service installation
+
+The Phase 5 soak deployment is intentionally a local, operator-run install,
+not an RPM or a GitHub release. From a clean checkout, select the exact
+configuration to deploy and pass its absolute path:
+
+```text
+make install-systemd SYSTEM_CONFIG=/absolute/path/to/config.toml
+```
+
+The target builds release versions of both binaries, validates the selected
+configuration, and then asks for `sudo` before changing the host. The root
+installer:
+
+- creates the dedicated `framework-fan` account through `systemd-sysusers`;
+- installs `framework-fand` and the recovery CLI under `/usr/local/bin`;
+- installs the system unit, udev rule, and suspend/resume hook under `/usr/lib`;
+- installs a new config as `root:framework-fan` mode `0640`, but preserves an
+  existing `/etc/framework-fan/config.toml` on reinstall; and
+- reloads systemd and the udev rule, then verifies `/dev/cros_ec` is group
+  `framework-fan` and mode `0660`.
+
+It refuses to update while any `framework-fand` process is running. It never
+enables or starts the service, so completing this command does not authorize or
+perform an EC write. Its udev reload can change the device node's Unix
+permissions, but not the embedded controller's configuration.
+
+The host prerequisites are a Rust toolchain, GNU Make, bash, sudo, systemd
+(`systemd-sysusers`, `systemd-analyze`, and `systemctl`), udevadm, procps
+(`pgrep`), and ordinary core utilities. `getfacl` from the ACL utilities is
+strongly recommended; without it the installer cannot report secondary
+named-user grants.
+
+After installation, review the staged state before any activation:
+
+```text
+systemctl cat framework-fan.service
+systemd-analyze verify /usr/lib/systemd/system/framework-fan.service
+stat -c '%U:%G %a %n' /etc/framework-fan/config.toml /dev/cros_ec
+getfacl /dev/cros_ec
+sudo -u framework-fan test -r /etc/framework-fan/config.toml
+sudo -u framework-fan test ! -w /etc/framework-fan/config.toml
+```
+
+This laptop had a pre-existing named `drew:rw-` ACL on `/dev/cros_ec` during
+the 2026-07-19 read-only inventory. The group rule does not necessarily remove
+that ACL. Remove the named-user grant separately and re-run `getfacl` before
+activation so only the dedicated identity retains routine write access. Do not
+enable the service while the old user service or any foreground daemon is
+running.
+
+The installed `/usr/lib/systemd/system-sleep/framework-fan` hook sends
+`SIGUSR1` before sleep and waits up to four seconds for
+`/run/framework-fan/framework-fand.quiesced`; timeout is logged and sleep still
+proceeds. After resume it sends `SIGUSR2`, causing telemetry rediscovery and a
+fresh policy epoch. The hook only signals an already-active service and never
+starts one.
+
+Activation is a separate, hardware-writing step. Immediately before it, review
+the exact command, expected startup `SET`/readback/`AUTO_FAN_CTRL` transaction,
+and recovery plan under the current-conversation hardware gate. For this Phase
+5 trial, run normal event-only logging with no `--record`; the unit emits an
+info record only for decisions that change and applies a per-unit journal burst
+limit. Use `journalctl --disk-usage` to monitor the separate host-wide journal
+budget.
+
+The soak clock starts only after that reviewed activation. Accumulate seven
+full days of ordinary laptop use, including routine suspend/resume, and inspect
+the service journal and device state daily. Any recurrence of the prior s2idle
+hard hang stops the soak, re-blocks Phase 5, and reopens the suspend
+investigation. RPM packaging, a publishing GitHub Action, and a public GitHub
+Release remain deferred until the full week is clean.
+
 To install and enable the write-free observe unit yourself (never run by
 this repository's own tooling):
 
