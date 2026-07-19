@@ -35,6 +35,24 @@ Do not allow sub-agents to delegate further work. Avoid resuming long-lived
 agents for substantial new work because their context and token costs
 accumulate.
 
+REVIEW CADENCE (adjusted after Phase 2)
+
+Phase 2 validated a consolidated review cadence; it supersedes the per-slice
+review steps below. Do not spawn a review sub-agent after each slice. Instead:
+implement all slices sequentially (the orchestrator still inspects each diff
+itself, runs the broad gate, and creates each signed slice checkpoint), then
+run ONE consolidated correctness/safety review sub-agent over the complete
+phase diff as a final numbered slice of the phase (Phase 2 recorded this as
+"Slice 2.10" in its implementation log). The reviewer-conduct and finding
+rules below apply unchanged to that consolidated review; accepted findings go
+to a fresh fix sub-agent, are re-verified, and are recorded in the phase log
+before the exit gate.
+
+Phase 2's gated hardware-write test (tests/hardware_write.rs) was prepared but
+NEVER executed; its "Mandatory stop before execution" checklist, reserved
+checkpoint, and Drew's approval remain open. Executing it is out of scope for
+this phase and must never be triggered by any sub-agent.
+
 ORCHESTRATION
 
 First inspect the worktree, Phase 2 completion state, current branch, and Phase 3
