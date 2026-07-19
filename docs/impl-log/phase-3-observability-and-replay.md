@@ -1,6 +1,6 @@
 # Phase 3: observability and replay
 
-Status: In progress
+Status: Complete
 
 Hardware authority: default tests use fixtures; live collection is read-only and
 observe-only
@@ -1355,14 +1355,80 @@ Fixture minimization evidence (2026-07-19):
   files were only read, never modified or committed verbatim.
   `docs/impl-log/prompts/phase-3-claude.md` was not touched.
 
+## Slice 3.9: consolidated correctness/safety review
+
+Phase 2 validated the consolidated review cadence (recorded there as Slice
+2.10); Phase 3 follows it. One read-only reviewer examined the complete
+phase diff `dd2411a..dc2bf0b` (slices 3.1-3.8) after all implementation
+slices were checkpointed.
+
+Review record (2026-07-19):
+
+- **Reviewer scope/conduct:** independent read of every new module's
+  production code against the diff, with the phase log treated as claims to
+  verify rather than evidence; full default suite re-run (553 tests, no
+  ignored hardware test selected); findings required severity, file:line,
+  a concrete failure mode, and demonstrating evidence; style/naming/
+  speculative items were out of bounds.
+- **Result: no substantive correctness or safety findings.** Explicitly
+  verified: structural read-only proof for watch/record/replay/explain (no
+  `crate::ec`/`crate::transaction` import, no `/dev/cros_ec` open, no SET/
+  AUTO_FAN_CTRL capability reachable; only the pre-existing `apply`/`restore`
+  CLI arms receive a thermal writer); zero changes to frozen Phase 1-2
+  modules; checked CPU counter arithmetic (idle+iowait, guest exclusion,
+  wrap/reset, zero-delta) and the exhaustive `[0,100]` property; byte-
+  identical O(1) scheduler arithmetic in both `watch.rs` and `record.rs`
+  with the `Duration::MAX` regression asserted in each; trace v1 codec
+  strictness with symmetric 16 KiB encoder/decoder caps and strict-order
+  field grammar; shortest-round-trip `f64` Display encoding as the only
+  on-disk float (deterministic re-encode) and no `HashMap` iteration in any
+  output path (replay's `open_proposals` map is get/insert/remove only);
+  two-pass replay validation (structure fully proven before any consumer
+  observation); sampler epoch isolation and exact u128 cross-multiplied
+  APU-rise comparisons; fixture/PROVENANCE privacy (public model-level
+  fingerprint only; PII grep clean).
+- **Documented simplifications accepted, not defects:** completed-action
+  matching ignores `previous_*` endpoints, and a second same-sensor
+  proposal overwrites the first in `open_proposals`. No Phase 3 producer of
+  decision/action records exists, so neither has a reachable failure mode
+  today; both are recorded here for Phase 4 to revisit when the real
+  reducer starts emitting those records.
+- **Orchestrator evaluation:** the parent independently inspected every
+  slice diff during the phase and concurs with the no-findings verdict; no
+  fix agent was needed for this review.
+
+Checkpoint: folded into the phase exit-gate checkpoint below (no code
+changed by review).
+
 ## Phase exit gate
 
-- [ ] CPU, power, sampler, clock, trace, replay, and explanation code meet the
-  coverage target with deterministic tests.
-- [ ] Live watch/record paths are demonstrably read-only.
-- [ ] Replay cannot access live telemetry, clocks, or EC transport.
-- [ ] Schema fixtures and compatibility/error behavior are checked in.
-- [ ] Representative fixtures pass privacy review.
-- [ ] Format, clippy, all-target default tests, and coverage are green.
-- [ ] Every checkpoint commit is signed and reviewable.
-- [ ] Update this status and the phase index to `Complete`.
+- [x] CPU, power, sampler, clock, trace, replay, and explanation code meet the
+  coverage target with deterministic tests. (Every production arm in the new
+  modules is covered; the only remaining listed misses are test-module
+  never-called guard seams and the narrow structural exceptions recorded in
+  the README coverage-exceptions table. Focused mutation targets for cpu,
+  sampler, watch, trace, record, replay, and explain all ended with 0
+  missed and 0 timed-out mutants.)
+- [x] Live watch/record paths are demonstrably read-only. (Structural proof:
+  no `crate::ec`/`crate::transaction` import or write-executor capability in
+  `watch.rs`/`record.rs`; confirmed independently by the orchestrator's
+  Slice 3.8 command review and the Slice 3.9 consolidated review.)
+- [x] Replay cannot access live telemetry, clocks, or EC transport.
+  (`replay.rs`/`explain.rs` have no clock trait, no sampler observer, no EC
+  import; production CLIs read only the two caller-named files.)
+- [x] Schema fixtures and compatibility/error behavior are checked in. (Six
+  per-variant golden fixtures, `replay-small.jsonl`, and the three
+  live-derived minimized fixtures with PROVENANCE.md; unsupported-version/
+  unknown-record/malformed/oversize behavior is strictly tested.)
+- [x] Representative fixtures pass privacy review. (Slice 3.8's dual review:
+  parent raw-capture scan plus per-line fixture re-review; battery-only and
+  suspend/resume legs explicitly deferred by Drew on 2026-07-19.)
+- [x] Format, clippy, all-target default tests, and coverage are green.
+  (Final exit-gate `timeout 500s make check`: 553 hardware-independent
+  tests, ignored hardware tests not selected, 98.26% workspace lines
+  against the 98.2% floor, exit 0, run 2026-07-19.)
+- [x] Every checkpoint commit is signed and reviewable. (`git verify-commit`
+  passed for all eight Phase 3 checkpoints 5a53264, 3165cc8, 2386fc6,
+  a4796b2, 90a12b6, ccd1062, b2d3932, dc2bf0b; the exit-gate docs
+  checkpoint is signed the same way.)
+- [x] Update this status and the phase index to `Complete`.
