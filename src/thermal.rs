@@ -598,6 +598,30 @@ pub struct CandidateDiff {
 }
 
 impl CandidateDiff {
+    /// Constructs a diff directly from an already-observed live
+    /// configuration and an already-trusted target configuration.
+    ///
+    /// `pub(crate)` (not private) so [`crate::transaction`]'s restore
+    /// dry-run (Slice 2.7) can reuse this type's fields, `Display`, and
+    /// no-write marker rather than duplicating a second, near-identical
+    /// diff type. Restore's target is a fingerprint-matched captured
+    /// snapshot's own recorded value, not a profile-shaped candidate
+    /// [`validate_candidate`] produces, so this constructor deliberately
+    /// bypasses that function rather than weakening it to accept a wider
+    /// input shape.
+    #[must_use]
+    pub(crate) const fn for_restore(
+        sensor: SensorIndex,
+        original: ThermalConfig,
+        candidate: ThermalConfig,
+    ) -> Self {
+        Self {
+            sensor,
+            original,
+            candidate,
+        }
+    }
+
     /// Returns the sensor this diff describes.
     #[must_use]
     pub const fn sensor(&self) -> SensorIndex {

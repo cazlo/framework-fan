@@ -1559,25 +1559,272 @@ Completion evidence (2026-07-18):
 
 Red tests:
 
-- [ ] Dry-run restoration from a matching snapshot without emitting SET or
+- [x] Dry-run restoration from a matching snapshot without emitting SET or
   AUTO_FAN_CTRL.
-- [ ] Restore every captured sensor needed by the baseline model in a defined,
+- [x] Restore every captured sensor needed by the baseline model in a defined,
   recorded order.
-- [ ] Revalidate live platform/fingerprint immediately before restoration.
-- [ ] Verify every restored configuration through readback.
-- [ ] Test partial/ambiguous failure reports completed, failed, and unattempted
+- [x] Revalidate live platform/fingerprint immediately before restoration.
+- [x] Verify every restored configuration through readback.
+- [x] Test partial/ambiguous failure reports completed, failed, and unattempted
   sensors without blind retries.
-- [ ] Test already-restored configurations are idempotent.
-- [ ] Test automatic fan control is reasserted only in approved mutating mode.
-- [ ] Test malformed/mismatched snapshots and stale telemetry emit no SET.
+- [x] Test already-restored configurations are idempotent.
+- [x] Test automatic fan control is reasserted only in approved mutating mode.
+- [x] Test malformed/mismatched snapshots and stale telemetry emit no SET.
 
 Green/refactor:
 
-- [ ] Reuse the transaction validator/readback machinery rather than creating a
+- [x] Reuse the transaction validator/readback machinery rather than creating a
   weaker restore path.
-- [ ] Provide precise recovery guidance for ambiguous outcomes.
+- [x] Provide precise recovery guidance for ambiguous outcomes.
 
 Checkpoint: `feat: restore and verify captured EC baseline`
+
+Completion evidence (2026-07-18):
+
+- Restore was added to the existing `src/transaction.rs` module (Slice 2.6's
+  home) rather than a new file, following the checklist's explicit "reuse ...
+  rather than creating a weaker restore path" instruction as literally as
+  possible: `propose_restore`/`restore` reuse
+  [`crate::lock::acquire_lock`], [`crate::snapshot::load_original_snapshot`]/
+  `OriginalSnapshot::require_matching_fingerprint`, the existing
+  `readback_discrepancies` helper, `thermal::safety_contradictions`, the
+  existing `TransactionHost` trait, and (via one new small `pub(crate)`
+  constructor, `CandidateDiff::for_restore`, added in `src/thermal.rs`) the
+  existing `CandidateDiff` type for the dry-run diff -- no parallel diff type
+  was created. To capture the red step for a large addition to an
+  already-compiling module (mirroring Slice 2.6's own established technique
+  for this exact situation), the complete new production block was written
+  first, then *temporarily removed* (replaced with a one-line placeholder)
+  while the complete new test module addition (referencing the not-yet-
+  restored `propose_restore`, `restore`, `RestoreOutcome`,
+  `ProposeRestoreOutcome`, `AmbiguousRestore`, `RestoredSensor`, and related
+  symbols) was run: `cargo test --lib transaction::` failed with 114
+  `E0422`/`E0425` compile errors, establishing the red step for the whole
+  addition at once. The saved production block was then restored verbatim;
+  every new test passed immediately except one, which failed for a genuine
+  test-fixture-arithmetic reason (a hand-written `AmbiguousRestore` Display
+  golden-text scenario asserted "0 of 4 sensor(s) confirmed" for a
+  synthetic, non-sequential fixture whose real total was 1, not 4; the
+  assertion was corrected to match the actual, correctly-computed value, not
+  the production code).
+- **Restore-specific validation posture (the central judgment call)**,
+  recorded in full in `transaction.rs`'s own new "Restore (design §12/§24)"
+  module-doc section and restated here: a restore candidate is not a
+  `Profile`-shaped endpoint pair validated against `ProfilePolicy` bounds --
+  it is the *entire* captured `ThermalConfig` (all six safety fields plus
+  both fan endpoints) from a snapshot this project already trusts as "what
+  this exact firmware, this exact boot, actually had." Design §5's
+  invariants 3-6 (preserved safety group, endpoints-only replacement, live
+  ordering, policy bounds) are apply-time constraints on a *new* candidate
+  derived from live state; none describe what restore does, since restore's
+  entire purpose is to overwrite whatever the live state currently is --
+  possibly drifted, possibly the ordinary disabled-sensor signature design
+  §2 documents, possibly anything else -- with the trusted snapshot.
+  Re-running `validate_candidate` (or any live-ordering/policy-bounds check)
+  against restore's target values would therefore be *wrong*, not merely
+  redundant: it would let a live-state contradiction restore exists to fix
+  instead block the fix. Restore's validation is four independently
+  justified gates instead: (1) the live platform identity must still match
+  `SUPPORTED_PLATFORM` (design §5 invariant 1); (2) the snapshot's own
+  captured fingerprint must match that live identity
+  (`OriginalSnapshot::require_matching_fingerprint`, design §12/§24),
+  which -- combined with gate 1 -- also defends against a corrupted
+  snapshot file whose fabricated fields happen to equal an *unsupported*
+  live identity's own fields; (3) live telemetry must be trustworthy and
+  fresh (design §5 invariant 8 applies to every write, restore included,
+  reused verbatim from `HwmonSample::require_epoch`); (4) the snapshot's
+  own recorded per-sensor safety-threshold groups must each pass the
+  identical structural sanity check `validate_candidate`'s and
+  `apply_profile`'s "unexpected sensor drift" check already apply
+  (`snapshot_sensor_contradictions`/`safety_contradictions`) -- trusting the
+  snapshot as source data does not mean writing it back blindly. Unlike
+  `validate_candidate`'s target-sensor check, the disabled-sensor signature
+  (`fan_off == fan_max`) is deliberately *not* flagged for any sensor during
+  restore, since it is design §2's ordinary, expected stock DDR-sensor
+  state, not a defect -- restore's job is to write it back exactly as
+  captured, not second-guess it. Gates 1-3 happen immediately before the
+  per-sensor restoration loop begins (design §12/§24's "revalidate
+  immediately before restoration"), and together with gate 4 complete
+  entirely before any EC command -- not even a GET -- is issued, tested
+  directly: `restore_refuses_when_no_snapshot_has_been_captured_with_zero_commands`,
+  `restore_refuses_on_fingerprint_mismatch_with_zero_commands`,
+  `restore_refuses_on_unsupported_platform_with_zero_commands`,
+  `restore_refuses_on_untrusted_telemetry_with_zero_commands`, and
+  `restore_refuses_on_snapshot_sensor_contradiction_with_zero_commands` each
+  assert `fake.journal().is_empty()` (not merely zero `SET`), with dry-run
+  equivalents (`propose_restore_refuses_*`) proving the same for
+  `propose_restore`.
+- **API surface**: `ProposeRestoreRefusal` and `RestoreRefusal` mirror
+  Slice 2.6's `ProposeRefusal`/`ApplyRefusal` split exactly (a shared
+  pre-flight `evaluate_restore` helper plus one lock-specific addition for
+  the mutating path). `propose_restore<E: ThermalReadEc>(ec, host,
+  runtime_dir, epoch) -> ProposeRestoreOutcome` mirrors `propose_apply`'s
+  GET-only structural proof, including an identical `compile_fail` doctest
+  and never acquiring the mutation lock
+  (`propose_restore_never_acquires_the_mutation_lock`, matching
+  `lock.rs`'s and `propose_apply`'s own "read-only needs no lock"
+  precedent). `restore<E: ThermalEc>(ec, host, runtime_dir, epoch) ->
+  RestoreOutcome` performs the complete transaction, holding the lock for
+  its entire duration in a single local binding exactly like
+  `apply_profile` (`lock_is_released_after_every_distinct_restore_outcome_shape`
+  proves release across a full success, a pre-loop refusal, and a mid-loop
+  ambiguous outcome). `ProposeRestoreOutcome::{Proposed(RestoreDiff),
+  NoOpAlreadyRestored(RestoreDiff), Refused(ProposeRestoreRefusal)}` and
+  `RestoreOutcome::{Completed(RestoreCompletion), Refused(RestoreRefusal),
+  Ambiguous(AmbiguousRestore)}` match Slice 2.6's
+  Proposed/Completed/Refused/Ambiguous shape exactly, ready for Slice 2.8's
+  human/JSON/exit-code presentation layer.
+- **Defined, recorded restoration order**: ascending
+  `crate::platform::SUPPORTED_SENSORS` index order (0, 1, 2, 3) -- the
+  identical order `OriginalSnapshot::sensors()` already stores its array in
+  and `assemble_fresh_baseline` already populates it in. No new ordering
+  concept was invented; recorded here because design.md itself does not
+  specify a restoration order. `restore_full_success_order_is_get_set_get_per_changed_sensor_then_auto`
+  journal-asserts the exact command sequence for a two-sensor-drifted
+  fixture: `[GET(0), GET(1), SET(1), GET(1), GET(2), GET(3), SET(3),
+  GET(3), AUTO_FAN_CTRL]`.
+- **Idempotency decision**: skip with journal-provable no `SET`, at
+  per-sensor granularity. `restore` reads each sensor's live configuration
+  immediately before deciding whether to write it (design §5 invariant 2,
+  applied per sensor); when the live value already equals the captured
+  baseline exactly, the sensor is recorded as `RestoreAction::AlreadyMatching`
+  and no `SET` is issued.
+  `restore_is_idempotent_and_emits_no_set_when_everything_already_matches`
+  asserts zero `SET` commands and an exact 5-command journal (4 GETs +
+  `AUTO_FAN_CTRL`) when every sensor already matches. This is the "skip
+  with journal proof of no SET" reading the checklist named as the natural
+  one; justified in `transaction.rs`'s own doc comment as mirroring
+  `apply_profile`'s existing idempotent `ApplyCompletion::NoOp` precedent
+  at per-sensor granularity.
+- **Partial/ambiguous failure: completed, failed, unattempted, no blind
+  retries**: the per-sensor loop attempts each sensor exactly once, in
+  order. The *first* failure of any kind -- a live-read failure, a
+  trustworthy EC rejection (`SetRejected`), an uncertain `SET` transport
+  failure, a failed readback, or a readback mismatch -- stops the loop
+  immediately and returns `RestoreOutcome::Ambiguous(AmbiguousRestore {
+  completed, failed_sensor, failure, unattempted })`. This is a
+  deliberately uniform policy, recorded as a judgment call in
+  `transaction.rs`'s doc comment: even a *trustworthy* EC rejection (state
+  for that one sensor is provably unchanged) still halts the whole
+  transaction rather than pressing on to the next independent sensor, since
+  once any single sensor's outcome cannot be reported as a clean success,
+  this module does not keep issuing further sensor writes whose own later
+  failure could compound an already-imperfect picture of device state.
+  Five dedicated tests cover every `RestoreSensorFailure` variant with
+  exact `completed`/`failed_sensor`/`unattempted` assertions:
+  `restore_is_ambiguous_on_live_read_failure_and_reports_unattempted_sensors`,
+  `restore_is_ambiguous_when_the_ec_rejects_a_set_and_stops_without_attempting_remaining_sensors`
+  (which additionally asserts the unattempted sensor's fake-stored value
+  stays drifted, proving it was truly never attempted, not merely
+  unlisted), `restore_is_ambiguous_when_the_set_transport_call_fails`,
+  `restore_is_ambiguous_when_the_readback_fails`, and
+  `restore_is_ambiguous_on_readback_verification_mismatch`.
+  `AmbiguousRestore`'s `Display` provides the checklist's required "precise
+  recovery guidance": how many sensors are confirmed, which failed and why,
+  which remain unattempted, and that retrying `restore` (idempotent for
+  already-matching sensors) or `apply`-ing a known profile are the
+  available next steps (design §24's own recovery ordering).
+- **`AUTO_FAN_CTRL` decision -- always reasserted on full success, including
+  an all-idempotent zero-`SET` restore**: recorded as a deliberate,
+  documented divergence from `apply_profile`'s ordinary idempotent
+  `ApplyCompletion::NoOp` (which never touches `AUTO_FAN_CTRL`). Design §24
+  step 3 states "`framework-fanctl` reasserts automatic fan control during
+  recovery" as an unconditional part of the recovery procedure `restore`
+  itself is (design §24's numbered list), not conditioned on whether a
+  write happened to occur this particular call -- unlike an ordinary
+  `apply`, which is not itself a recovery operation.
+  `restore_is_idempotent_and_emits_no_set_when_everything_already_matches`
+  proves this directly (zero `SET`s, one `AUTO_FAN_CTRL`, still). Automatic
+  control is never asserted before every sensor is confirmed
+  (`restore_never_asserts_automatic_control_when_refused`,
+  `restore_never_asserts_automatic_control_after_an_ambiguous_outcome`), and
+  a failed reassertion after an otherwise fully confirmed restore does not
+  retry blindly and does not downgrade the outcome to ambiguous -- it is
+  reported as `RestoreCompletion::RestoredAutomaticControlNotConfirmed`
+  (`restore_reports_automatic_control_not_confirmed_without_retrying_or_losing_the_verified_restore`
+  proves exactly one `AUTO_FAN_CTRL` attempt, no retry, and the two already-
+  verified `SET`s' values unchanged).
+- **Test count**: 296 hardware-independent library tests before this slice,
+  324 after (28 new, all in `transaction`, whose own module count moved from
+  32 to 60). `cargo test --all-targets --all-features` passes with 324 lib
+  tests; `cargo test --doc` passes 8 compile-fail doctests (one new, on
+  `propose_restore`, mirroring `propose_apply`'s identical proof); the
+  pre-existing 1 ignored `hardware_readonly` integration test is unchanged.
+- **Coverage**: `make check` passes -- `cargo fmt --check`, strict Clippy
+  (`--all-targets --all-features -- -D warnings`), the full test suite, Rust
+  1.85.0 MSRV checking, and pinned-nightly `nightly-2026-07-18` coverage at
+  the existing 98.8%-line workspace floor (measured 98.83% lines / 92.35%
+  branches workspace-wide; `COVERAGE_MIN_LINES` was **not** moved, unlike
+  every prior slice in this phase, since the existing 98.8 floor already
+  accommodated this slice's own measured contribution). `transaction.rs`
+  itself reports 96.86% lines (70 missed of 2228) in the per-file summary;
+  the merged `--show-missing-lines` view (the authoritative one, per this
+  file's own established convention) lists exactly 34 genuinely-unexecuted
+  source lines, individually inspected: one is the single pre-existing,
+  already-documented Slice 2.6 exception
+  (`apply_profile`'s `snapshot::capture_original_snapshot` non-`AlreadyExists`
+  `Err` mapping, line 790, untouched by this slice), and the remaining 33
+  are test-only `panic!`-body/never-called-closure lines in the *new*
+  restore test suite, mirroring the exact accepted pattern this file's own
+  coverage-exceptions rows above already document for Slice 2.6's `apply`
+  tests (the shared `never_read_clock` clock seam, `let ... else { panic!
+  }` outcome-shape guards, `match`/`other => panic!` catch-alls, and the
+  two `assert!(..., "lock file left behind after {:?}", fixture.root())`
+  message-format-argument lines that are only evaluated on failure). No new
+  coverage-exceptions-table row was needed; this slice's contribution is
+  covered by the existing "transaction::tests match/let...else catch-all
+  panic! bodies" row's own general description, and no new row-worthy
+  category was introduced. One real gap *was* found and fixed while
+  verifying this, not merely accepted: `RestoreDiff::fingerprint()` was
+  initially never called by any test (a genuine 3-line gap, not a
+  panic-body artifact); a direct assertion was added to
+  `propose_restore_reports_a_proposed_diff_without_writing_when_sensors_differ`
+  comparing it against the expected fingerprint, closing the gap for real.
+  Branch coverage: `transaction.rs` measured 81.48% (10/54 missed) in the
+  merged per-branch text report (`cargo llvm-cov --text`); every missed
+  branch outside this slice's own new code is the same pre-existing,
+  never-flagged-as-an-exception pattern already present in Slice 2.6's own
+  code (property-test `match` arms and similar test-control-flow branches
+  the Makefile's `--fail-under-lines`-only gate does not score), confirmed
+  by filtering the per-branch report to source lines 908-1521 (this
+  slice's own new production code): exactly one branch was found
+  genuinely both-directions-unbalanced there (`ProposeRestoreRefusal::SnapshotSensorContradiction`'s
+  Display separator, `position == 0`, whose `else` arm needs a sensor with
+  *two* simultaneous contradictions to reach) and was closed for real, not
+  documented away: a new `doubly_contradictory_config()` test fixture (two
+  simultaneous `SafetyContradiction`s on one sensor) was added and the
+  Display golden-string assertion updated to use it, exercising both
+  directions.
+- **Mutation testing**: the existing `make mutation-transaction` target
+  (unchanged; it already targets the whole `src/transaction.rs` file, so no
+  new target or Makefile row was needed) now also covers restore. The first
+  run after this slice's implementation tested 50 mutants in 17 seconds: 33
+  caught, 15 unviable `Default::default()` substitutions for deliberately
+  non-`Default` types, and 2 missed -- both `position == 0` separator-
+  comparison flips in `ProposeRestoreRefusal::SnapshotSensorContradiction`'s
+  and `RestoreSensorFailure::ReadbackVerificationFailed`'s `Display` impls,
+  the exact same class of mutant Slice 2.6's own completion evidence
+  already documents killing for `ApplyRefusal`/`AmbiguousApply`. Both were
+  addressed the identical way: two golden exact-string assertions were
+  added (using the new `doubly_contradictory_config()` fixture for the
+  first, and an existing two-discrepancy `ReadbackVerificationFailed`
+  fixture already present in the Display-coverage test for the second),
+  each distinguishing the real `position == 0` behavior from the mutated
+  `position != 0` one by its exact joined punctuation. The re-run tested 50
+  mutants in 17 seconds: 35 caught, 15 unviable, 0 missed, 0 timeouts. `make
+  mutation-transaction` needs no exclusions and stays reproducible as a
+  gate.
+- **No hardware access of any kind** was performed: no `/dev/cros_ec`, real
+  `/sys`/`/proc`/DMI path, ignored test, or `hardware_readonly`/
+  `hardware_write` target was touched; all filesystem activity reuses the
+  existing `RuntimeFixture`/`TelemetryFixture` fixture patterns already
+  established by Slice 2.6's own tests in this file. No Cargo dependency
+  (runtime or development) was added; the runtime dependency set remains
+  empty. No `unsafe` code was added. The only non-`transaction.rs`
+  production change is additive: `thermal.rs` gained one new `pub(crate)`
+  constructor, `CandidateDiff::for_restore`, documented above. No git write
+  command (`add`/`commit`/`reset`/etc.) was run; the working tree is left
+  dirty for review.
 
 ## Slice 2.8: apply/restore CLI surfaces
 

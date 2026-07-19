@@ -135,6 +135,139 @@
 //! exclusivity lock (whose entire purpose is serializing *mutations*) would
 //! only add contention with an actual in-progress apply, for no safety
 //! benefit.
+//!
+//! # Restore (design §12/§24), Slice 2.7
+//!
+//! [`propose_restore`]/[`restore`] mirror [`propose_apply`]/[`apply_profile`]'s
+//! entire shape -- a shared pre-flight evaluation
+//! ([`evaluate_restore`]/[`ProposeRestoreRefusal`]), a GET-only dry-run
+//! generic over [`crate::ec::ThermalReadEc`] that never acquires the lock, and
+//! a write-capable transaction generic over [`crate::ec::ThermalEc`] that
+//! acquires the lock as its first statement -- reusing, not duplicating,
+//! [`crate::lock::acquire_lock`], [`crate::snapshot::load_original_snapshot`]/
+//! [`crate::snapshot::OriginalSnapshot::require_matching_fingerprint`],
+//! [`readback_discrepancies`], [`safety_contradictions`], and (via a small
+//! new `pub(crate)` constructor) [`CandidateDiff`] itself.
+//!
+//! ## Restore-specific validation posture (the key judgment call)
+//!
+//! A restore candidate is not a [`crate::profile::Profile`]-shaped endpoint
+//! pair validated against [`ProfilePolicy`] bounds -- it is the *entire*
+//! captured [`crate::ec::protocol::ThermalConfig`] (all six safety fields
+//! plus both fan endpoints) from a snapshot this project already trusts as
+//! "exactly what this exact firmware, this exact boot, actually had." Design
+//! §5's invariants 3-6 (preserved safety group, endpoints-only replacement,
+//! live ordering, policy bounds) are apply-time constraints on a *new*
+//! profile candidate derived from live state; none of them describe what
+//! restore does, because restore's entire purpose is to overwrite whatever
+//! the live state currently is -- possibly drifted, possibly the exact
+//! disabled-sensor signature design §2 documents as ordinary, possibly
+//! anything else -- with the trusted snapshot. Re-running
+//! [`crate::thermal::validate_candidate`] (or any live-ordering/policy-bounds
+//! check) against restore's *target* values would therefore be wrong, not
+//! merely redundant: it would let a live-state contradiction that restore
+//! exists to fix instead block the very fix. Restore's validation is
+//! therefore built from four different gates, each independently justified:
+//!
+//! 1. The live platform identity must still match the supported allowlist
+//!    ([`crate::platform::SUPPORTED_PLATFORM`], design §5 invariant 1) --
+//!    restore never writes to an unrecognized platform, full stop.
+//! 2. The snapshot's own captured fingerprint must match that live identity
+//!    ([`crate::snapshot::OriginalSnapshot::require_matching_fingerprint`],
+//!    design §12/§24) -- catching a snapshot from a different (even if also
+//!    individually supported) BIOS/EC build, and, combined with gate 1,
+//!    defending against a corrupted snapshot file whose fabricated fields
+//!    happen to equal an *unsupported* live identity's own fields.
+//! 3. Live telemetry must be trustworthy and fresh (design §5 invariant 8
+//!    applies to every write, restore included) -- reused verbatim from
+//!    [`crate::hwmon::HwmonSample::require_epoch`].
+//! 4. The snapshot's own recorded per-sensor safety-threshold groups must
+//!    each pass the identical structural sanity check
+//!    [`validate_candidate`] and [`apply_profile`]'s "unexpected sensor
+//!    drift" check already apply
+//!    ([`snapshot_sensor_contradictions`]/[`safety_contradictions`]) --
+//!    trusting the snapshot as *source data* does not mean writing it back
+//!    blindly; a snapshot whose own recorded values are internally
+//!    inconsistent (host thresholds not strictly increasing, a release
+//!    threshold above its host threshold) is refused before any write,
+//!    exactly like [`ApplyRefusal::UnexpectedSensorDrift`]. Unlike
+//!    [`validate_candidate`]'s target-sensor check, the disabled-sensor
+//!    signature (`fan_off == fan_max`) is *not* flagged here for any
+//!    sensor, restore included, since it is design §2's ordinary, expected
+//!    stock DDR-sensor state, not a defect -- restore's job is to write it
+//!    back exactly as captured, not to second-guess it.
+//!
+//! Gates 1-3 happen immediately before the per-sensor restoration loop
+//! begins (design §12/§24's "revalidate immediately before restoration"),
+//! and, together with gate 4, complete entirely before any EC command --
+//! not even a GET -- is issued; every [`ProposeRestoreRefusal`] and
+//! [`RestoreRefusal`] therefore leaves the command journal completely
+//! empty, not merely free of `SET`.
+//!
+//! ## Restoration order (defined and recorded)
+//!
+//! Sensors are restored in ascending [`crate::platform::SUPPORTED_SENSORS`]
+//! index order (0, 1, 2, 3) -- the identical, already-established order
+//! [`crate::snapshot::OriginalSnapshot::sensors`] stores its array in and
+//! [`assemble_fresh_baseline`] populates it in. No new ordering concept was
+//! invented; this is recorded here and in
+//! `docs/impl-log/phase-2-safe-profile-transactions.md` because design.md
+//! itself does not specify a restoration order.
+//!
+//! ## Idempotency
+//!
+//! [`restore`] reads each sensor's live configuration immediately before
+//! deciding whether to write it (design §5 invariant 2, applied per
+//! sensor). When the live value already equals the captured baseline
+//! exactly, no `SET` is issued at all and the sensor is recorded as
+//! [`RestoreAction::AlreadyMatching`] -- proven by a zero-`SET` journal
+//! assertion, not merely by the returned outcome shape. This is the chosen
+//! reading of "already-restored configurations are idempotent": skip with
+//! journal-provable no-op, rather than writing the identical value again,
+//! mirroring [`apply_profile`]'s own idempotent [`ApplyCompletion::NoOp`]
+//! precedent at a per-sensor granularity.
+//!
+//! ## Partial/ambiguous failure: completed, failed, and unattempted
+//!
+//! The per-sensor loop attempts each sensor exactly once. The *first*
+//! failure of any kind -- a live-read failure, a trustworthy EC rejection,
+//! an uncertain `SET` transport failure, a failed readback, or a readback
+//! mismatch -- stops the loop immediately and returns
+//! [`RestoreOutcome::Ambiguous`] carrying every sensor already confirmed
+//! (`completed`), the exact failed sensor and reason (`failed_sensor`/
+//! `failure`), and every sensor never even reached (`unattempted`). This is
+//! a deliberately uniform policy -- even a *trustworthy* EC rejection
+//! (state for that one sensor is provably unchanged, not ambiguous in the
+//! literal sense) still halts the whole transaction, rather than pressing
+//! on to the next independent sensor. This is this slice's reading of "no
+//! blind retries": once any single sensor's outcome cannot be reported as a
+//! clean success, this module does not keep issuing further sensor writes
+//! whose own later failure could compound an already-imperfect picture of
+//! device state, and it never re-attempts the failed sensor within the same
+//! call. [`AmbiguousRestore`]'s `Display` gives precise recovery guidance:
+//! how many sensors are confirmed, which one failed and why, which remain
+//! unattempted, and that retrying `restore` (idempotent for
+//! already-matching sensors) or `apply`ing a known profile are the
+//! available next steps -- design §24's own documented recovery ordering.
+//!
+//! ## `AUTO_FAN_CTRL` after restore: always reasserted on full success
+//!
+//! Unlike [`apply_profile`]'s ordinary idempotent [`ApplyCompletion::NoOp`]
+//! (which never touches `AUTO_FAN_CTRL`), [`restore`] reasserts automatic
+//! fan control after *every* fully successful loop -- including the
+//! all-sensors-already-matching case where zero `SET` commands were issued
+//! at all. This is a deliberate, recorded divergence: design §24 step 3
+//! states "`framework-fanctl` reasserts automatic fan control during
+//! recovery" as an unconditional part of the recovery procedure `restore`
+//! itself is (design §24's numbered list), not something conditioned on
+//! whether a write happened to occur this particular call -- unlike an
+//! ordinary `apply`, which is not itself a recovery operation. As with
+//! [`apply_profile`], a failed reassertion after an otherwise fully
+//! confirmed restore does not retry blindly and does not downgrade the
+//! outcome to ambiguous; it is reported as
+//! [`RestoreCompletion::RestoredAutomaticControlNotConfirmed`]. Automatic
+//! control is never asserted before every sensor is confirmed, and never
+//! after a refusal or an ambiguous outcome.
 
 use std::error::Error;
 use std::fmt::{self, Write as _};
@@ -146,11 +279,11 @@ use crate::host::IdentityError;
 use crate::hwmon::{HwmonError, HwmonSample, SampleEpoch};
 use crate::lock::{self, LockError};
 use crate::platform::{
-    PlatformFingerprint, PlatformIdentity, ProfilePolicy, SUPPORTED_PLATFORM, SUPPORTED_SENSORS,
-    SensorDefinition,
+    PlatformFingerprint, PlatformIdentity, PlatformMismatch, ProfilePolicy, SUPPORTED_PLATFORM,
+    SUPPORTED_SENSORS, SensorDefinition,
 };
 use crate::profile::Profile;
-use crate::snapshot::{self, CaptureOutcome, SnapshotError};
+use crate::snapshot::{self, CaptureOutcome, OriginalSnapshot, SnapshotError};
 use crate::thermal::{
     CandidateDiff, CandidateOutcome, SafetyContradiction, SensorIndex, ThermalRefusal,
     ValidatedCandidate, safety_contradictions, validate_candidate,
@@ -772,6 +905,621 @@ fn sensor_index(definition: SensorDefinition) -> SensorIndex {
         .expect("SUPPORTED_SENSORS' fixed indexes are always within the checked range")
 }
 
+// ---------------------------------------------------------------------
+// Slice 2.7: verified restore transaction.
+// ---------------------------------------------------------------------
+
+/// Why [`propose_restore`] -- and, wrapped, [`restore`] -- refused before
+/// any EC command was even considered. Mirrors [`ProposeRefusal`]'s shape
+/// for the restore path; see this module's own doc comment ("Restore
+/// (design §12/§24)") for the full restore-specific validation posture
+/// each variant enforces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProposeRestoreRefusal {
+    /// The boot-scoped snapshot could not be loaded, decoded, or trusted --
+    /// covers every [`SnapshotError`] shape, including (reusing the
+    /// identical error type)
+    /// [`SnapshotError::FingerprintMismatch`] when the snapshot's captured
+    /// platform fingerprint disagrees with the current platform (design
+    /// §12/§24).
+    SnapshotRejected(SnapshotError),
+    /// The live platform identity could not be read at all.
+    IdentityUnreadable(IdentityError),
+    /// The live platform does not match the supported allowlist.
+    UnsupportedPlatform(PlatformMismatch),
+    /// Telemetry cannot be trusted: a read failure or a stale sampling
+    /// epoch (design §5 invariant 8).
+    UntrustedTelemetry(HwmonError),
+    /// One or more of the snapshot's own captured sensors fails the
+    /// identical structural sanity check [`validate_candidate`]'s and
+    /// [`apply_profile`]'s "unexpected sensor drift" check apply to a live
+    /// configuration.
+    SnapshotSensorContradiction(Vec<SensorDriftDetail>),
+    /// A live thermal-configuration read failed while building the dry-run
+    /// diff for every captured sensor.
+    LiveReadFailed {
+        /// The sensor whose read failed.
+        sensor: SensorIndex,
+        /// The exact transport/controller failure.
+        error: EcError,
+    },
+}
+
+impl fmt::Display for ProposeRestoreRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SnapshotRejected(error) => write!(formatter, "{error}"),
+            Self::IdentityUnreadable(error) => {
+                write!(formatter, "cannot read platform identity: {error}")
+            }
+            Self::UnsupportedPlatform(mismatch) => write!(formatter, "{mismatch}"),
+            Self::UntrustedTelemetry(error) => {
+                write!(formatter, "telemetry cannot be trusted: {error}")
+            }
+            Self::SnapshotSensorContradiction(details) => {
+                // Built into a plain `String` first for the same reason as
+                // `ApplyRefusal::UnexpectedSensorDrift`'s `Display` above.
+                let mut summary = String::from(
+                    "refusing to restore from a baseline snapshot containing an internally inconsistent sensor:",
+                );
+                for detail in details {
+                    write!(summary, " sensor {}:", detail.sensor.get()).expect("string write");
+                    for (position, contradiction) in detail.contradictions.iter().enumerate() {
+                        summary.push_str(if position == 0 { " " } else { ", " });
+                        write!(summary, "{contradiction}").expect("string write");
+                    }
+                }
+                formatter.write_str(&summary)
+            }
+            Self::LiveReadFailed { sensor, error } => write!(
+                formatter,
+                "cannot read the live thermal configuration for sensor {}: {error}",
+                sensor.get()
+            ),
+        }
+    }
+}
+
+impl Error for ProposeRestoreRefusal {}
+
+/// Why [`restore`] refused before any EC command at all. See
+/// [`ProposeRestoreRefusal`] for the shared pre-flight gate; this adds only
+/// the mutation lock, the one additional failure the dry-run path (which
+/// never acquires it) cannot itself experience.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreRefusal {
+    /// Another process (or this one, re-entrantly) already holds the
+    /// mutation lock.
+    LockContended(LockError),
+    /// The shared pre-flight evaluation refused; see
+    /// [`ProposeRestoreRefusal`].
+    Evaluation(ProposeRestoreRefusal),
+}
+
+impl fmt::Display for RestoreRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LockContended(error) => {
+                write!(formatter, "cannot acquire the mutation lock: {error}")
+            }
+            Self::Evaluation(refusal) => write!(formatter, "{refusal}"),
+        }
+    }
+}
+
+impl Error for RestoreRefusal {}
+
+/// Why one sensor's restoration inside [`restore`]'s per-sensor loop could
+/// not be confirmed as a clean success.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreSensorFailure {
+    /// The live read immediately before restoring this sensor failed, so
+    /// this module cannot even know whether a write is necessary.
+    LiveReadFailed {
+        /// The exact transport/controller failure.
+        error: EcError,
+    },
+    /// The EC's controller result field synchronously rejected the `SET`
+    /// command (a trustworthy negative acknowledgment; see
+    /// [`ApplyRefusal::SetRejected`]'s identical reasoning -- state for this
+    /// one sensor is provably unchanged, but the overall restore is still
+    /// incomplete).
+    SetRejected {
+        /// The complete captured configuration that was rejected.
+        candidate: ThermalConfig,
+        /// The EC's exact rejection.
+        failure: EcFailure,
+    },
+    /// The `SET` transport call itself failed in a way that leaves genuine
+    /// doubt about whether the EC received or processed it.
+    SetTransportFailure {
+        /// The complete captured configuration that was being sent.
+        expected: ThermalConfig,
+        /// The exact transport failure.
+        error: EcError,
+    },
+    /// `SET` was acknowledged, but the immediate verifying readback failed.
+    ReadbackFailed {
+        /// The complete captured configuration that was expected.
+        expected: ThermalConfig,
+        /// The exact transport/controller failure.
+        error: EcError,
+    },
+    /// `SET` was acknowledged and readback succeeded, but the observed
+    /// configuration disagrees with the captured value that was sent.
+    ReadbackVerificationFailed {
+        /// The complete captured configuration that was expected.
+        expected: ThermalConfig,
+        /// The complete configuration actually observed.
+        observed: ThermalConfig,
+        /// Every way the two disagreed.
+        discrepancies: Vec<ReadbackDiscrepancy>,
+    },
+}
+
+impl fmt::Display for RestoreSensorFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LiveReadFailed { error } => {
+                write!(
+                    formatter,
+                    "cannot read the live thermal configuration: {error}"
+                )
+            }
+            Self::SetRejected { candidate, failure } => write!(
+                formatter,
+                "the EC rejected restoring fan_off {} / fan_max {}: {failure}",
+                candidate.fan_off(),
+                candidate.fan_max()
+            ),
+            Self::SetTransportFailure { expected, error } => write!(
+                formatter,
+                "SET may or may not have reached the EC (expected fan_off {} / fan_max {}): {error}; \
+                 state is not confirmed",
+                expected.fan_off(),
+                expected.fan_max()
+            ),
+            Self::ReadbackFailed { expected, error } => write!(
+                formatter,
+                "SET was acknowledged but the verifying readback failed (expected fan_off {} / fan_max {}): {error}; \
+                 state is not confirmed",
+                expected.fan_off(),
+                expected.fan_max()
+            ),
+            Self::ReadbackVerificationFailed {
+                expected,
+                observed,
+                discrepancies,
+            } => {
+                // Built into a plain `String` first for the same reason as
+                // `AmbiguousApply::ReadbackVerificationFailed`'s `Display`
+                // above.
+                let mut summary = format!(
+                    "readback disagrees with the captured configuration (expected fan_off {} / fan_max {}, observed fan_off {} / fan_max {}):",
+                    expected.fan_off(),
+                    expected.fan_max(),
+                    observed.fan_off(),
+                    observed.fan_max(),
+                );
+                for (position, discrepancy) in discrepancies.iter().enumerate() {
+                    summary.push_str(if position == 0 { " " } else { "; " });
+                    write!(summary, "{discrepancy}").expect("string write");
+                }
+                formatter.write_str(&summary)
+            }
+        }
+    }
+}
+
+impl Error for RestoreSensorFailure {}
+
+/// A restore that could not complete as a single, wholly confirmed
+/// recovery: at least one sensor's outcome could not be honestly reported
+/// as successful. Design §11's no-blind-rollback rule applies exactly as it
+/// does to [`AmbiguousApply`]: [`restore`] never retries the failed sensor
+/// and never attempts to undo an already-confirmed earlier sensor in
+/// `completed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmbiguousRestore {
+    /// Every sensor, in restoration order, already confirmed at its
+    /// captured baseline value (whether by a verified `SET` or because it
+    /// already matched -- see [`RestoreAction`]) before the failure below.
+    pub completed: Vec<RestoredSensor>,
+    /// The sensor whose restoration could not be confirmed.
+    pub failed_sensor: SensorIndex,
+    /// Exactly what went wrong for `failed_sensor`.
+    pub failure: RestoreSensorFailure,
+    /// Every sensor, in restoration order, never attempted because the loop
+    /// stopped at `failed_sensor`.
+    pub unattempted: Vec<SensorIndex>,
+}
+
+impl fmt::Display for AmbiguousRestore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let total = self.completed.len() + 1 + self.unattempted.len();
+        let mut summary = format!(
+            "restore did not complete: {} of {total} sensor(s) confirmed at their captured baseline, \
+             sensor {} failed ({})",
+            self.completed.len(),
+            self.failed_sensor.get(),
+            self.failure,
+        );
+        if self.unattempted.is_empty() {
+            summary.push('.');
+        } else {
+            let remaining = self
+                .unattempted
+                .iter()
+                .map(|sensor| sensor.get().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            write!(
+                summary,
+                ", {} sensor(s) unattempted: {remaining}.",
+                self.unattempted.len(),
+            )
+            .expect("string write");
+        }
+        summary.push_str(
+            " No automatic rollback or retry was attempted; already-confirmed sensors are \
+             unchanged. Inspect status, then retry restore -- already-matching sensors are \
+             skipped idempotently -- or apply a known profile to reach a defined state.",
+        );
+        formatter.write_str(&summary)
+    }
+}
+
+impl Error for AmbiguousRestore {}
+
+/// Whether one sensor needed a `SET` during restoration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreAction {
+    /// The live configuration already matched the captured baseline; no
+    /// `SET` was issued (idempotent restore).
+    AlreadyMatching,
+    /// The live configuration differed; a `SET` was issued and verified by
+    /// readback.
+    Restored,
+}
+
+/// One sensor's confirmed final restoration outcome, in restoration order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoredSensor {
+    /// The sensor.
+    pub sensor: SensorIndex,
+    /// Whether it needed a `SET`.
+    pub action: RestoreAction,
+}
+
+/// A fully confirmed restore.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreCompletion {
+    /// Every captured sensor is confirmed at its baseline value, and
+    /// automatic fan control was reasserted successfully.
+    Restored {
+        /// Every sensor's final confirmed action, in restoration order.
+        sensors: Vec<RestoredSensor>,
+        /// The platform fingerprint the live identity was matched against.
+        fingerprint: PlatformFingerprint,
+    },
+    /// Every captured sensor is confirmed at its baseline value, but
+    /// reasserting automatic fan control afterward failed. This module
+    /// never retries `AUTO_FAN_CTRL` blindly (mirrors
+    /// [`ApplyCompletion::AppliedAutomaticControlNotConfirmed`]).
+    RestoredAutomaticControlNotConfirmed {
+        /// Every sensor's final confirmed action, in restoration order.
+        sensors: Vec<RestoredSensor>,
+        /// The platform fingerprint the live identity was matched against.
+        fingerprint: PlatformFingerprint,
+        /// The exact `AUTO_FAN_CTRL` failure.
+        error: EcError,
+    },
+}
+
+/// [`restore`]'s complete typed result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    /// The restoration completed; see [`RestoreCompletion`].
+    Completed(RestoreCompletion),
+    /// The restoration refused before any EC command; see [`RestoreRefusal`].
+    Refused(RestoreRefusal),
+    /// The restoration cannot honestly confirm every sensor's final state;
+    /// see [`AmbiguousRestore`].
+    Ambiguous(AmbiguousRestore),
+}
+
+/// [`propose_restore`]'s complete dry-run diff across every captured
+/// sensor, in restoration order. Reuses [`CandidateDiff`] per sensor rather
+/// than a second, near-identical diff type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreDiff {
+    sensors: Vec<CandidateDiff>,
+    fingerprint: PlatformFingerprint,
+}
+
+impl RestoreDiff {
+    /// Returns every sensor's dry-run diff, in restoration order.
+    #[must_use]
+    pub fn sensors(&self) -> &[CandidateDiff] {
+        &self.sensors
+    }
+
+    /// Returns the platform fingerprint the live identity was matched
+    /// against.
+    #[must_use]
+    pub const fn fingerprint(&self) -> &PlatformFingerprint {
+        &self.fingerprint
+    }
+}
+
+/// [`propose_restore`]'s complete typed result. Structurally never contains
+/// a written or ambiguous state, since `propose_restore` cannot write at
+/// all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProposeRestoreOutcome {
+    /// At least one sensor differs from its captured baseline and may be
+    /// restored.
+    Proposed(RestoreDiff),
+    /// Every sensor already matches its captured baseline.
+    NoOpAlreadyRestored(RestoreDiff),
+    /// The restoration was refused; see [`ProposeRestoreRefusal`].
+    Refused(ProposeRestoreRefusal),
+}
+
+/// Design §12/§24's restore pre-flight gate, shared by [`propose_restore`]
+/// and [`restore`]: load the boot-scoped snapshot, revalidate the live
+/// platform identity and require it to match the snapshot's own captured
+/// fingerprint, and require trustworthy telemetry. See this module's own
+/// doc comment ("Restore (design §12/§24)") for the full rationale.
+///
+/// This performs no EC command at all -- neither a GET nor a SET -- so
+/// every [`ProposeRestoreRefusal`] this can return leaves the fake's
+/// command journal completely untouched, not merely free of `SET`.
+fn evaluate_restore(
+    host: &mut impl TransactionHost,
+    runtime_dir: &Path,
+    epoch: SampleEpoch,
+) -> Result<(OriginalSnapshot, PlatformFingerprint), ProposeRestoreRefusal> {
+    let snapshot = snapshot::load_original_snapshot(runtime_dir)
+        .map_err(ProposeRestoreRefusal::SnapshotRejected)?;
+
+    let identity = host
+        .read_identity()
+        .map_err(ProposeRestoreRefusal::IdentityUnreadable)?;
+    let fingerprint = SUPPORTED_PLATFORM
+        .match_identity(&identity)
+        .map_err(ProposeRestoreRefusal::UnsupportedPlatform)?;
+    snapshot
+        .require_matching_fingerprint(&fingerprint)
+        .map_err(ProposeRestoreRefusal::SnapshotRejected)?;
+
+    let sample = host
+        .read_telemetry(epoch)
+        .map_err(ProposeRestoreRefusal::UntrustedTelemetry)?;
+    sample
+        .require_epoch(epoch)
+        .map_err(ProposeRestoreRefusal::UntrustedTelemetry)?;
+
+    Ok((snapshot, fingerprint))
+}
+
+/// Applies the identical structural sanity check
+/// [`safety_contradictions`] performs on a live configuration to every one
+/// of the snapshot's own captured sensors, in restoration order.
+fn snapshot_sensor_contradictions(snapshot: &OriginalSnapshot) -> Vec<SensorDriftDetail> {
+    SUPPORTED_SENSORS
+        .iter()
+        .filter_map(|definition| {
+            let config = snapshot.sensors()[usize::from(definition.index)];
+            let contradictions = safety_contradictions(config.safety_thresholds());
+            if contradictions.is_empty() {
+                None
+            } else {
+                Some(SensorDriftDetail {
+                    sensor: sensor_index(*definition),
+                    live: config,
+                    contradictions,
+                })
+            }
+        })
+        .collect()
+}
+
+/// Sensors strictly after `position` in [`SUPPORTED_SENSORS`]' restoration
+/// order, for [`restore`]'s `unattempted` reporting.
+fn unattempted_sensors(position: usize) -> Vec<SensorIndex> {
+    SUPPORTED_SENSORS[position + 1..]
+        .iter()
+        .copied()
+        .map(sensor_index)
+        .collect()
+}
+
+/// Computes design §12/§24's restore dry-run: loads the boot-scoped
+/// snapshot, revalidates the live platform and telemetry, and diffs every
+/// captured sensor's live value against its captured baseline -- without
+/// ever writing to the EC.
+///
+/// The `E: ThermalReadEc` bound makes this a structural, compile-time
+/// guarantee, exactly mirroring [`propose_apply`]'s own proof:
+///
+/// ```compile_fail
+/// use framework_fan::ec::{ThermalEc, ThermalReadEc};
+/// fn propose_restore_cannot_write<E: ThermalReadEc>(ec: &mut E) {
+///     ec.enable_automatic_fan_control();
+/// }
+/// ```
+pub fn propose_restore<E: ThermalReadEc>(
+    ec: &mut E,
+    host: &mut impl TransactionHost,
+    runtime_dir: &Path,
+    epoch: SampleEpoch,
+) -> ProposeRestoreOutcome {
+    let (snapshot, fingerprint) = match evaluate_restore(host, runtime_dir, epoch) {
+        Ok(result) => result,
+        Err(refusal) => return ProposeRestoreOutcome::Refused(refusal),
+    };
+
+    let contradictions = snapshot_sensor_contradictions(&snapshot);
+    if !contradictions.is_empty() {
+        return ProposeRestoreOutcome::Refused(ProposeRestoreRefusal::SnapshotSensorContradiction(
+            contradictions,
+        ));
+    }
+
+    let mut sensors = Vec::with_capacity(SUPPORTED_SENSORS.len());
+    let mut any_changed = false;
+    for definition in SUPPORTED_SENSORS {
+        let sensor = sensor_index(definition);
+        let target = snapshot.sensors()[usize::from(definition.index)];
+        let live = match ec.get_thermal_config(sensor) {
+            Ok(live) => live,
+            Err(error) => {
+                return ProposeRestoreOutcome::Refused(ProposeRestoreRefusal::LiveReadFailed {
+                    sensor,
+                    error,
+                });
+            }
+        };
+        any_changed |= live != target;
+        sensors.push(CandidateDiff::for_restore(sensor, live, target));
+    }
+
+    let diff = RestoreDiff {
+        sensors,
+        fingerprint,
+    };
+    if any_changed {
+        ProposeRestoreOutcome::Proposed(diff)
+    } else {
+        ProposeRestoreOutcome::NoOpAlreadyRestored(diff)
+    }
+}
+
+/// Performs design §12/§24's complete verified restore transaction. See
+/// this module's own doc comment ("Restore (design §12/§24)") for the full
+/// ordering, idempotency, partial-failure, and `AUTO_FAN_CTRL` rationale.
+///
+/// The mutation lock is held for the entire transaction as a single local
+/// binding; every return path releases it through
+/// [`crate::lock::LockGuard`]'s own `Drop`, exactly like [`apply_profile`].
+pub fn restore<E: ThermalEc>(
+    ec: &mut E,
+    host: &mut impl TransactionHost,
+    runtime_dir: &Path,
+    epoch: SampleEpoch,
+) -> RestoreOutcome {
+    let _guard = match lock::acquire_lock(runtime_dir) {
+        Ok(guard) => guard,
+        Err(error) => return RestoreOutcome::Refused(RestoreRefusal::LockContended(error)),
+    };
+
+    let (snapshot, fingerprint) = match evaluate_restore(host, runtime_dir, epoch) {
+        Ok(result) => result,
+        Err(refusal) => return RestoreOutcome::Refused(RestoreRefusal::Evaluation(refusal)),
+    };
+
+    let contradictions = snapshot_sensor_contradictions(&snapshot);
+    if !contradictions.is_empty() {
+        return RestoreOutcome::Refused(RestoreRefusal::Evaluation(
+            ProposeRestoreRefusal::SnapshotSensorContradiction(contradictions),
+        ));
+    }
+
+    let mut completed: Vec<RestoredSensor> = Vec::with_capacity(SUPPORTED_SENSORS.len());
+    for (position, definition) in SUPPORTED_SENSORS.iter().enumerate() {
+        let sensor = sensor_index(*definition);
+        let target = snapshot.sensors()[usize::from(definition.index)];
+
+        let live = match ec.get_thermal_config(sensor) {
+            Ok(live) => live,
+            Err(error) => {
+                return RestoreOutcome::Ambiguous(AmbiguousRestore {
+                    completed,
+                    failed_sensor: sensor,
+                    failure: RestoreSensorFailure::LiveReadFailed { error },
+                    unattempted: unattempted_sensors(position),
+                });
+            }
+        };
+
+        if live == target {
+            completed.push(RestoredSensor {
+                sensor,
+                action: RestoreAction::AlreadyMatching,
+            });
+            continue;
+        }
+
+        if let Err(error) = ec.set_thermal_config(sensor, &target) {
+            let failure = match error {
+                EcError::Controller(failure) => RestoreSensorFailure::SetRejected {
+                    candidate: target,
+                    failure,
+                },
+                other => RestoreSensorFailure::SetTransportFailure {
+                    expected: target,
+                    error: other,
+                },
+            };
+            return RestoreOutcome::Ambiguous(AmbiguousRestore {
+                completed,
+                failed_sensor: sensor,
+                failure,
+                unattempted: unattempted_sensors(position),
+            });
+        }
+
+        let observed = match ec.get_thermal_config(sensor) {
+            Ok(observed) => observed,
+            Err(error) => {
+                return RestoreOutcome::Ambiguous(AmbiguousRestore {
+                    completed,
+                    failed_sensor: sensor,
+                    failure: RestoreSensorFailure::ReadbackFailed {
+                        expected: target,
+                        error,
+                    },
+                    unattempted: unattempted_sensors(position),
+                });
+            }
+        };
+
+        let discrepancies = readback_discrepancies(&target, &observed);
+        if !discrepancies.is_empty() {
+            return RestoreOutcome::Ambiguous(AmbiguousRestore {
+                completed,
+                failed_sensor: sensor,
+                failure: RestoreSensorFailure::ReadbackVerificationFailed {
+                    expected: target,
+                    observed,
+                    discrepancies,
+                },
+                unattempted: unattempted_sensors(position),
+            });
+        }
+
+        completed.push(RestoredSensor {
+            sensor,
+            action: RestoreAction::Restored,
+        });
+    }
+
+    match ec.enable_automatic_fan_control() {
+        Ok(()) => RestoreOutcome::Completed(RestoreCompletion::Restored {
+            sensors: completed,
+            fingerprint,
+        }),
+        Err(error) => {
+            RestoreOutcome::Completed(RestoreCompletion::RestoredAutomaticControlNotConfirmed {
+                sensors: completed,
+                fingerprint,
+                error,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -955,6 +1703,21 @@ mod tests {
             kelvin_c(41),
         )
         .expect("fixture configuration decodes even though its thresholds are contradictory")
+    }
+
+    /// A sensor with *two* simultaneous contradictions (a non-strictly-
+    /// increasing host pair and a release-above-host pair), for exercising
+    /// the `position != 0` separator branch inside
+    /// [`ProposeRestoreRefusal::SnapshotSensorContradiction`]'s `Display`
+    /// (a single-contradiction sensor, like [`contradictory_config`], can
+    /// never reach it).
+    fn doubly_contradictory_config() -> ThermalConfig {
+        ThermalConfig::new(
+            safety([101, 101, 105], [102, 95, 100]),
+            kelvin_c(41),
+            kelvin_c(41),
+        )
+        .expect("fixture configuration decodes even though its thresholds are doubly contradictory")
     }
 
     fn identity() -> PlatformIdentity {
@@ -2244,6 +3007,1015 @@ mod tests {
              fan_max 353 K, observed fan_off 318 K / fan_max 352 K): \
              the observed fan endpoints do not match what was sent; \
              the six preserved safety fields drifted from the original configuration"
+        );
+    }
+
+    // =====================================================================
+    // Slice 2.7: verified restore transaction.
+    // =====================================================================
+
+    // -- restore-specific shared fixtures --
+
+    /// A fresh fake with every supported sensor at [`baseline_sensors`]'s
+    /// exact values.
+    fn fake_with_sensors(sensors: [ThermalConfig; 4]) -> FakeEcTransport {
+        FakeEcTransport::try_new([
+            (sensor(0), sensors[0]),
+            (sensor(1), sensors[1]),
+            (sensor(2), sensors[2]),
+            (sensor(3), sensors[3]),
+        ])
+        .expect("fixture sensors are unique")
+    }
+
+    /// Captures a boot-scoped baseline directly from an explicit sensor
+    /// array (rather than from a fake's current state, unlike
+    /// [`seed_baseline`]), so restore tests can independently control
+    /// "what was captured" versus "what is currently live."
+    fn seed_baseline_sensors(fixture: &RuntimeFixture, sensors: [ThermalConfig; 4]) {
+        let fingerprint = SUPPORTED_PLATFORM
+            .match_identity(&identity())
+            .expect("fixture identity is supported");
+        snapshot::capture_original_snapshot(fixture.root(), &fingerprint, sensors, || {
+            1_700_000_000
+        })
+        .expect("fixture baseline capture succeeds");
+    }
+
+    /// A fingerprint captured from a platform identity that differs from
+    /// [`identity`] (but is otherwise well-formed), for exercising design
+    /// §12/§24's "restore refuses a snapshot whose fingerprint differs from
+    /// the current platform" gate. Built via
+    /// [`crate::platform::PlatformFingerprint::from_identity`] directly
+    /// (crate-internal, not `SUPPORTED_PLATFORM::match_identity`, since no
+    /// *second* identity can both differ from [`identity`] and still match
+    /// the single allowlisted platform).
+    fn mismatched_fingerprint() -> PlatformFingerprint {
+        let mut other = identity();
+        other.bios_version = "99.99".into();
+        PlatformFingerprint::from_identity(other)
+    }
+
+    /// The captured baseline every restore test restores back to.
+    fn baseline_sensors() -> [ThermalConfig; 4] {
+        [
+            config(41, 90),
+            config(42, 91),
+            config(128, 128),
+            config(55, 85),
+        ]
+    }
+
+    /// A live state that has drifted from [`baseline_sensors`] on sensors 1
+    /// and 3 (sensors 0 and 2 unchanged), simulating an EC state some
+    /// earlier `apply` (or manual tampering) left behind.
+    fn drifted_sensors() -> [ThermalConfig; 4] {
+        [
+            config(41, 90),
+            config(45, 91),
+            config(128, 128),
+            config(50, 80),
+        ]
+    }
+
+    // -- propose_restore: dry-run --
+
+    #[test]
+    fn propose_restore_reports_a_proposed_diff_without_writing_when_sensors_differ() {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let mut fake = fake_with_sensors(drifted_sensors());
+        let mut ec = crate::ec::TransportThermalReadEc::new(&mut fake);
+        let mut host = FixtureHost::supported();
+
+        let outcome = propose_restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        let ProposeRestoreOutcome::Proposed(diff) = outcome else {
+            panic!("expected a proposed restore diff, got {outcome:?}");
+        };
+        assert_eq!(diff.sensors().len(), 4);
+        assert_eq!(diff.sensors()[1].original(), config(45, 91));
+        assert_eq!(diff.sensors()[1].candidate(), config(42, 91));
+        assert_eq!(diff.sensors()[3].original(), config(50, 80));
+        assert_eq!(diff.sensors()[3].candidate(), config(55, 85));
+        assert_eq!(
+            diff.fingerprint(),
+            &SUPPORTED_PLATFORM
+                .match_identity(&identity())
+                .expect("fixture identity is supported")
+        );
+        assert!(no_writes_recorded(&fake));
+        assert_eq!(fake.journal().len(), 4, "one GET per sensor, no SET");
+        assert_eq!(
+            fake.configuration(sensor(3)),
+            Some(config(50, 80)),
+            "dry-run never writes"
+        );
+    }
+
+    #[test]
+    fn propose_restore_reports_no_op_when_everything_already_matches() {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let mut fake = fake_with_sensors(baseline_sensors());
+        let mut ec = crate::ec::TransportThermalReadEc::new(&mut fake);
+        let mut host = FixtureHost::supported();
+
+        let outcome = propose_restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        assert!(matches!(
+            outcome,
+            ProposeRestoreOutcome::NoOpAlreadyRestored(_)
+        ));
+        assert!(no_writes_recorded(&fake));
+        assert_eq!(fake.journal().len(), 4);
+    }
+
+    #[test]
+    fn propose_restore_never_acquires_the_mutation_lock() {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let _held = lock::acquire_lock(fixture.root()).expect("acquire the lock in this test");
+
+        let mut fake = fake_with_sensors(drifted_sensors());
+        let mut ec = crate::ec::TransportThermalReadEc::new(&mut fake);
+        let mut host = FixtureHost::supported();
+
+        let outcome = propose_restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        assert!(matches!(outcome, ProposeRestoreOutcome::Proposed(_)));
+    }
+
+    #[test]
+    fn propose_restore_refuses_when_no_snapshot_has_been_captured() {
+        let fixture = RuntimeFixture::new();
+        let mut fake = fake_with_sensors(baseline_sensors());
+        let mut ec = crate::ec::TransportThermalReadEc::new(&mut fake);
+        let mut host = FixtureHost::supported();
+
+        let outcome = propose_restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        assert!(matches!(
+            outcome,
+            ProposeRestoreOutcome::Refused(ProposeRestoreRefusal::SnapshotRejected(
+                SnapshotError::SnapshotMissing
+            ))
+        ));
+        assert!(fake.journal().is_empty());
+    }
+
+    #[test]
+    fn propose_restore_refuses_on_fingerprint_mismatch() {
+        let fixture = RuntimeFixture::new();
+        snapshot::capture_original_snapshot(
+            fixture.root(),
+            &mismatched_fingerprint(),
+            baseline_sensors(),
+            || 1_700_000_000,
+        )
+        .expect("fixture baseline capture succeeds");
+        let mut fake = fake_with_sensors(baseline_sensors());
+        let mut ec = crate::ec::TransportThermalReadEc::new(&mut fake);
+        let mut host = FixtureHost::supported();
+
+        let outcome = propose_restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        assert!(matches!(
+            outcome,
+            ProposeRestoreOutcome::Refused(ProposeRestoreRefusal::SnapshotRejected(
+                SnapshotError::FingerprintMismatch(_)
+            ))
+        ));
+        assert!(fake.journal().is_empty());
+    }
+
+    #[test]
+    fn propose_restore_refuses_on_unsupported_platform() {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let mut fake = fake_with_sensors(baseline_sensors());
+        let mut ec = crate::ec::TransportThermalReadEc::new(&mut fake);
+        let mut unsupported_identity = identity();
+        unsupported_identity.sys_vendor = "Other".into();
+        let mut host = FixtureHost::with_identity(Ok(unsupported_identity));
+
+        let outcome = propose_restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        assert!(matches!(
+            outcome,
+            ProposeRestoreOutcome::Refused(ProposeRestoreRefusal::UnsupportedPlatform(_))
+        ));
+        assert!(fake.journal().is_empty());
+    }
+
+    #[test]
+    fn propose_restore_refuses_on_identity_read_failure() {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let mut fake = fake_with_sensors(baseline_sensors());
+        let mut ec = crate::ec::TransportThermalReadEc::new(&mut fake);
+        let mut host = FixtureHost::with_identity(Err(IdentityError::Read {
+            field: IdentityField::SysVendor,
+            kind: ReadFailureKind::Missing,
+        }));
+
+        let outcome = propose_restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        assert!(matches!(
+            outcome,
+            ProposeRestoreOutcome::Refused(ProposeRestoreRefusal::IdentityUnreadable(_))
+        ));
+        assert!(fake.journal().is_empty());
+    }
+
+    #[test]
+    fn propose_restore_refuses_on_untrusted_telemetry() {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let mut fake = fake_with_sensors(baseline_sensors());
+        let mut ec = crate::ec::TransportThermalReadEc::new(&mut fake);
+        let mut host = FixtureHost::with_identity(Ok(identity()))
+            .with_telemetry_override(Err(HwmonError::CrosEcNotFound));
+
+        let outcome = propose_restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        assert!(matches!(
+            outcome,
+            ProposeRestoreOutcome::Refused(ProposeRestoreRefusal::UntrustedTelemetry(_))
+        ));
+        assert!(fake.journal().is_empty());
+    }
+
+    #[test]
+    fn propose_restore_refuses_on_snapshot_sensor_contradiction() {
+        let fixture = RuntimeFixture::new();
+        let mut sensors = baseline_sensors();
+        sensors[0] = contradictory_config();
+        seed_baseline_sensors(&fixture, sensors);
+        let mut fake = fake_with_sensors(baseline_sensors());
+        let mut ec = crate::ec::TransportThermalReadEc::new(&mut fake);
+        let mut host = FixtureHost::supported();
+
+        let outcome = propose_restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        match outcome {
+            ProposeRestoreOutcome::Refused(ProposeRestoreRefusal::SnapshotSensorContradiction(
+                details,
+            )) => {
+                assert_eq!(details.len(), 1);
+                assert_eq!(details[0].sensor, sensor(0));
+            }
+            other => panic!("expected a snapshot sensor contradiction refusal, got {other:?}"),
+        }
+        assert!(fake.journal().is_empty());
+    }
+
+    #[test]
+    fn propose_restore_refuses_on_live_read_failure_partway_through() {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let mut fake = fake_with_sensors(baseline_sensors());
+        // GET(sensor 0) and GET(sensor 1) pass through; GET(sensor 2) fails.
+        fake.queue_response(baseline_sensors()[0].encode_get_response());
+        fake.queue_response(baseline_sensors()[1].encode_get_response());
+        fake.queue_syscall_failure(SyscallFailure {
+            operation: SyscallOperation::Command,
+            raw_os_error: Some(5),
+        });
+        let mut ec = crate::ec::TransportThermalReadEc::new(&mut fake);
+        let mut host = FixtureHost::supported();
+
+        let outcome = propose_restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        assert!(matches!(
+            outcome,
+            ProposeRestoreOutcome::Refused(ProposeRestoreRefusal::LiveReadFailed {
+                sensor: got_sensor,
+                ..
+            }) if got_sensor == sensor(2)
+        ));
+        assert_eq!(fake.journal().len(), 3, "no further sensors are attempted");
+    }
+
+    // -- restore: successful order, idempotence, AUTO_FAN_CTRL --
+
+    #[test]
+    fn restore_full_success_order_is_get_set_get_per_changed_sensor_then_auto() {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let mut fake = fake_with_sensors(drifted_sensors());
+        let mut host = FixtureHost::supported();
+
+        let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+        let outcome = restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        match &outcome {
+            RestoreOutcome::Completed(RestoreCompletion::Restored { sensors, .. }) => {
+                assert_eq!(
+                    sensors
+                        .iter()
+                        .map(|restored| (restored.sensor, restored.action))
+                        .collect::<Vec<_>>(),
+                    vec![
+                        (sensor(0), RestoreAction::AlreadyMatching),
+                        (sensor(1), RestoreAction::Restored),
+                        (sensor(2), RestoreAction::AlreadyMatching),
+                        (sensor(3), RestoreAction::Restored),
+                    ]
+                );
+            }
+            other => panic!("expected a completed restore, got {other:?}"),
+        }
+
+        let ids: Vec<u32> = fake
+            .journal()
+            .iter()
+            .map(crate::ec::CommandRecord::command_id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                0x0051, // sensor 0 GET (already matches)
+                0x0051, 0x0050, 0x0051, // sensor 1 GET/SET/GET
+                0x0051, // sensor 2 GET (already matches)
+                0x0051, 0x0050, 0x0051, // sensor 3 GET/SET/GET
+                0x0052, // AUTO_FAN_CTRL
+            ]
+        );
+        assert_eq!(set_count(&fake), 2);
+        assert_eq!(fake.configuration(sensor(1)), Some(config(42, 91)));
+        assert_eq!(fake.configuration(sensor(3)), Some(config(55, 85)));
+        assert!(!fixture.lock_file().exists());
+    }
+
+    #[test]
+    fn restore_is_idempotent_and_emits_no_set_when_everything_already_matches() {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let mut fake = fake_with_sensors(baseline_sensors());
+        let mut host = FixtureHost::supported();
+
+        let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+        let outcome = restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        match &outcome {
+            RestoreOutcome::Completed(RestoreCompletion::Restored { sensors, .. }) => {
+                assert!(
+                    sensors
+                        .iter()
+                        .all(|restored| restored.action == RestoreAction::AlreadyMatching)
+                );
+            }
+            other => panic!("expected a completed restore, got {other:?}"),
+        }
+        assert_eq!(set_count(&fake), 0);
+        let journal = fake.journal();
+        assert_eq!(
+            journal.len(),
+            5,
+            "4 GETs + AUTO_FAN_CTRL, even though zero SETs were issued"
+        );
+        assert_eq!(
+            journal.last().expect("non-empty journal").command_id(),
+            0x0052,
+            "restore is itself a recovery operation and always reasserts automatic control"
+        );
+        assert!(!fixture.lock_file().exists());
+    }
+
+    // -- restore: refusals (zero EC commands, not merely zero SET) --
+
+    #[test]
+    fn restore_refuses_when_lock_is_already_held_and_issues_no_ec_commands() {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let _held = lock::acquire_lock(fixture.root()).expect("acquire the lock in this test");
+        let mut fake = fake_with_sensors(drifted_sensors());
+        let mut host = FixtureHost::supported();
+
+        let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+        let outcome = restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        assert!(matches!(
+            outcome,
+            RestoreOutcome::Refused(RestoreRefusal::LockContended(_))
+        ));
+        assert!(fake.journal().is_empty());
+    }
+
+    #[test]
+    fn restore_refuses_when_no_snapshot_has_been_captured_with_zero_commands() {
+        let fixture = RuntimeFixture::new();
+        let mut fake = fake_with_sensors(baseline_sensors());
+        let mut host = FixtureHost::supported();
+
+        let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+        let outcome = restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        assert!(matches!(
+            outcome,
+            RestoreOutcome::Refused(RestoreRefusal::Evaluation(
+                ProposeRestoreRefusal::SnapshotRejected(SnapshotError::SnapshotMissing)
+            ))
+        ));
+        assert!(fake.journal().is_empty());
+        assert!(!fixture.lock_file().exists());
+    }
+
+    #[test]
+    fn restore_refuses_on_fingerprint_mismatch_with_zero_commands() {
+        let fixture = RuntimeFixture::new();
+        snapshot::capture_original_snapshot(
+            fixture.root(),
+            &mismatched_fingerprint(),
+            baseline_sensors(),
+            || 1_700_000_000,
+        )
+        .expect("fixture baseline capture succeeds");
+        let mut fake = fake_with_sensors(baseline_sensors());
+        let mut host = FixtureHost::supported();
+
+        let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+        let outcome = restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        assert!(matches!(
+            outcome,
+            RestoreOutcome::Refused(RestoreRefusal::Evaluation(
+                ProposeRestoreRefusal::SnapshotRejected(SnapshotError::FingerprintMismatch(_))
+            ))
+        ));
+        assert!(fake.journal().is_empty());
+    }
+
+    #[test]
+    fn restore_refuses_on_unsupported_platform_with_zero_commands() {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let mut fake = fake_with_sensors(baseline_sensors());
+        let mut unsupported_identity = identity();
+        unsupported_identity.sys_vendor = "Other".into();
+        let mut host = FixtureHost::with_identity(Ok(unsupported_identity));
+
+        let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+        let outcome = restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        assert!(matches!(
+            outcome,
+            RestoreOutcome::Refused(RestoreRefusal::Evaluation(
+                ProposeRestoreRefusal::UnsupportedPlatform(_)
+            ))
+        ));
+        assert!(fake.journal().is_empty());
+    }
+
+    #[test]
+    fn restore_refuses_on_untrusted_telemetry_with_zero_commands() {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let mut fake = fake_with_sensors(baseline_sensors());
+        let mut host = FixtureHost::with_identity(Ok(identity()))
+            .with_telemetry_override(Err(HwmonError::CrosEcNotFound));
+
+        let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+        let outcome = restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        assert!(matches!(
+            outcome,
+            RestoreOutcome::Refused(RestoreRefusal::Evaluation(
+                ProposeRestoreRefusal::UntrustedTelemetry(_)
+            ))
+        ));
+        assert!(fake.journal().is_empty());
+    }
+
+    #[test]
+    fn restore_refuses_on_snapshot_sensor_contradiction_with_zero_commands() {
+        let fixture = RuntimeFixture::new();
+        let mut sensors = baseline_sensors();
+        sensors[2] = contradictory_config();
+        seed_baseline_sensors(&fixture, sensors);
+        let mut fake = fake_with_sensors(baseline_sensors());
+        let mut host = FixtureHost::supported();
+
+        let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+        let outcome = restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        match outcome {
+            RestoreOutcome::Refused(RestoreRefusal::Evaluation(
+                ProposeRestoreRefusal::SnapshotSensorContradiction(details),
+            )) => {
+                assert_eq!(details.len(), 1);
+                assert_eq!(details[0].sensor, sensor(2));
+            }
+            other => panic!("expected a snapshot sensor contradiction refusal, got {other:?}"),
+        }
+        assert!(fake.journal().is_empty());
+        assert!(!fixture.lock_file().exists());
+    }
+
+    #[test]
+    fn restore_never_asserts_automatic_control_when_refused() {
+        let fixture = RuntimeFixture::new();
+        let mut fake = fake_with_sensors(baseline_sensors());
+        let mut host = FixtureHost::supported();
+
+        let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+        let outcome = restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        assert!(matches!(outcome, RestoreOutcome::Refused(_)));
+        assert!(
+            fake.journal()
+                .iter()
+                .all(|command| command.command_id() != 0x0052)
+        );
+    }
+
+    // -- restore: partial/ambiguous failure (completed, failed, unattempted) --
+
+    #[test]
+    fn restore_is_ambiguous_on_live_read_failure_and_reports_unattempted_sensors() {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let mut fake = fake_with_sensors(drifted_sensors());
+        // sensor 0's GET passes through (already matches); sensor 1's GET
+        // fails.
+        fake.queue_response(baseline_sensors()[0].encode_get_response());
+        fake.queue_syscall_failure(SyscallFailure {
+            operation: SyscallOperation::Command,
+            raw_os_error: Some(5),
+        });
+        let mut host = FixtureHost::supported();
+
+        let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+        let outcome = restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        match outcome {
+            RestoreOutcome::Ambiguous(AmbiguousRestore {
+                completed,
+                failed_sensor,
+                failure,
+                unattempted,
+            }) => {
+                assert_eq!(
+                    completed,
+                    vec![RestoredSensor {
+                        sensor: sensor(0),
+                        action: RestoreAction::AlreadyMatching,
+                    }]
+                );
+                assert_eq!(failed_sensor, sensor(1));
+                assert!(matches!(
+                    failure,
+                    RestoreSensorFailure::LiveReadFailed { .. }
+                ));
+                assert_eq!(unattempted, vec![sensor(2), sensor(3)]);
+            }
+            other => panic!("expected an ambiguous restore, got {other:?}"),
+        }
+        assert_eq!(fake.journal().len(), 2);
+        assert!(no_writes_recorded(&fake));
+    }
+
+    #[test]
+    fn restore_is_ambiguous_when_the_ec_rejects_a_set_and_stops_without_attempting_remaining_sensors()
+     {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let mut fake = fake_with_sensors(drifted_sensors());
+        // sensor 0's GET passes through (already matches); sensor 1's GET
+        // passes through with its real (drifted) bytes; its SET is
+        // rejected.
+        fake.queue_response(baseline_sensors()[0].encode_get_response());
+        fake.queue_response(drifted_sensors()[1].encode_get_response());
+        fake.queue_ec_failure(EcResult::Busy).unwrap();
+        let mut host = FixtureHost::supported();
+
+        let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+        let outcome = restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        match outcome {
+            RestoreOutcome::Ambiguous(AmbiguousRestore {
+                completed,
+                failed_sensor,
+                failure,
+                unattempted,
+            }) => {
+                assert_eq!(completed.len(), 1);
+                assert_eq!(failed_sensor, sensor(1));
+                match failure {
+                    RestoreSensorFailure::SetRejected { candidate, failure } => {
+                        assert_eq!(candidate, config(42, 91));
+                        assert_eq!(failure.result, EcResult::Busy);
+                    }
+                    other => panic!("expected SetRejected, got {other:?}"),
+                }
+                assert_eq!(unattempted, vec![sensor(2), sensor(3)]);
+            }
+            other => panic!("expected an ambiguous restore, got {other:?}"),
+        }
+        assert_eq!(set_count(&fake), 1);
+        assert_eq!(
+            fake.configuration(sensor(1)),
+            Some(config(45, 91)),
+            "the rejected SET provably did not change sensor 1"
+        );
+        assert_eq!(
+            fake.configuration(sensor(3)),
+            Some(config(50, 80)),
+            "sensor 3 was never attempted, so it stays drifted"
+        );
+        assert!(!fixture.lock_file().exists());
+    }
+
+    #[test]
+    fn restore_is_ambiguous_when_the_set_transport_call_fails() {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let mut fake = fake_with_sensors(drifted_sensors());
+        fake.queue_response(baseline_sensors()[0].encode_get_response());
+        fake.queue_response(drifted_sensors()[1].encode_get_response());
+        fake.queue_syscall_failure(SyscallFailure {
+            operation: SyscallOperation::Command,
+            raw_os_error: Some(5),
+        });
+        let mut host = FixtureHost::supported();
+
+        let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+        let outcome = restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        match outcome {
+            RestoreOutcome::Ambiguous(AmbiguousRestore {
+                failed_sensor,
+                failure,
+                ..
+            }) => {
+                assert_eq!(failed_sensor, sensor(1));
+                assert!(matches!(
+                    failure,
+                    RestoreSensorFailure::SetTransportFailure { .. }
+                ));
+            }
+            other => panic!("expected an ambiguous restore, got {other:?}"),
+        }
+        assert_eq!(set_count(&fake), 1);
+    }
+
+    #[test]
+    fn restore_is_ambiguous_when_the_readback_fails() {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let mut fake = fake_with_sensors(drifted_sensors());
+        fake.queue_response(baseline_sensors()[0].encode_get_response());
+        fake.queue_response(drifted_sensors()[1].encode_get_response());
+        fake.queue_response(Vec::new()); // SET passes through with real bytes
+        fake.queue_syscall_failure(SyscallFailure {
+            operation: SyscallOperation::Command,
+            raw_os_error: Some(5),
+        });
+        let mut host = FixtureHost::supported();
+
+        let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+        let outcome = restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        match outcome {
+            RestoreOutcome::Ambiguous(AmbiguousRestore {
+                failed_sensor,
+                failure,
+                ..
+            }) => {
+                assert_eq!(failed_sensor, sensor(1));
+                assert!(matches!(
+                    failure,
+                    RestoreSensorFailure::ReadbackFailed { .. }
+                ));
+            }
+            other => panic!("expected an ambiguous restore, got {other:?}"),
+        }
+        // The SET itself genuinely mutated state even though it could not
+        // be verified afterward -- exactly the ambiguous situation design
+        // §11 forbids blindly rolling back.
+        assert_eq!(fake.configuration(sensor(1)), Some(config(42, 91)));
+        assert_eq!(set_count(&fake), 1);
+    }
+
+    #[test]
+    fn restore_is_ambiguous_on_readback_verification_mismatch() {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let mut fake = fake_with_sensors(drifted_sensors());
+        fake.queue_response(baseline_sensors()[0].encode_get_response());
+        fake.queue_response(drifted_sensors()[1].encode_get_response());
+        fake.queue_response(Vec::new());
+        // Readback disagrees on the endpoints.
+        fake.queue_response(config(44, 91).encode_get_response());
+        let mut host = FixtureHost::supported();
+
+        let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+        let outcome = restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        match outcome {
+            RestoreOutcome::Ambiguous(AmbiguousRestore {
+                failed_sensor,
+                failure,
+                ..
+            }) => {
+                assert_eq!(failed_sensor, sensor(1));
+                match failure {
+                    RestoreSensorFailure::ReadbackVerificationFailed { discrepancies, .. } => {
+                        assert_eq!(discrepancies, vec![ReadbackDiscrepancy::EndpointMismatch]);
+                    }
+                    other => panic!("expected ReadbackVerificationFailed, got {other:?}"),
+                }
+            }
+            other => panic!("expected an ambiguous restore, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn restore_never_asserts_automatic_control_after_an_ambiguous_outcome() {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let mut fake = fake_with_sensors(drifted_sensors());
+        fake.queue_response(baseline_sensors()[0].encode_get_response());
+        fake.queue_syscall_failure(SyscallFailure {
+            operation: SyscallOperation::Command,
+            raw_os_error: Some(5),
+        });
+        let mut host = FixtureHost::supported();
+
+        let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+        let outcome = restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        assert!(matches!(outcome, RestoreOutcome::Ambiguous(_)));
+        assert!(
+            fake.journal()
+                .iter()
+                .all(|command| command.command_id() != 0x0052)
+        );
+    }
+
+    #[test]
+    fn restore_reports_automatic_control_not_confirmed_without_retrying_or_losing_the_verified_restore()
+     {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let mut fake = fake_with_sensors(drifted_sensors());
+        // sensor 0 GET (matches); sensor 1 GET/SET/GET; sensor 2 GET
+        // (matches); sensor 3 GET/SET/GET; AUTO_FAN_CTRL fails.
+        fake.queue_response(baseline_sensors()[0].encode_get_response());
+        fake.queue_response(drifted_sensors()[1].encode_get_response());
+        fake.queue_response(Vec::new());
+        fake.queue_response(config(42, 91).encode_get_response());
+        fake.queue_response(baseline_sensors()[2].encode_get_response());
+        fake.queue_response(drifted_sensors()[3].encode_get_response());
+        fake.queue_response(Vec::new());
+        fake.queue_response(config(55, 85).encode_get_response());
+        fake.queue_syscall_failure(SyscallFailure {
+            operation: SyscallOperation::Command,
+            raw_os_error: Some(5),
+        });
+        let mut host = FixtureHost::supported();
+
+        let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+        let outcome = restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+
+        match outcome {
+            RestoreOutcome::Completed(
+                RestoreCompletion::RestoredAutomaticControlNotConfirmed { sensors, .. },
+            ) => {
+                assert_eq!(sensors.len(), 4);
+            }
+            other => panic!("expected automatic control not confirmed, got {other:?}"),
+        }
+        // Exactly two SETs, and the values they verified stay exactly as
+        // verified: this outcome must never look like a retry or a loss of
+        // the already-proven restoration.
+        assert_eq!(set_count(&fake), 2);
+        assert_eq!(fake.configuration(sensor(1)), Some(config(42, 91)));
+        assert_eq!(fake.configuration(sensor(3)), Some(config(55, 85)));
+        assert_eq!(
+            fake.journal()
+                .iter()
+                .filter(|command| command.command_id() == 0x0052)
+                .count(),
+            1
+        );
+    }
+
+    // -- lock released on every return path --
+
+    #[test]
+    fn lock_is_released_after_every_distinct_restore_outcome_shape() {
+        type Scenario = Box<dyn Fn(&RuntimeFixture) -> RestoreOutcome>;
+        let scenarios: Vec<Scenario> = vec![
+            Box::new(|fixture| {
+                seed_baseline_sensors(fixture, baseline_sensors());
+                let mut fake = fake_with_sensors(drifted_sensors());
+                let mut host = FixtureHost::supported();
+                let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+                restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1))
+            }),
+            Box::new(|fixture| {
+                // No snapshot: refused after the lock is acquired.
+                let mut fake = fake_with_sensors(baseline_sensors());
+                let mut host = FixtureHost::supported();
+                let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+                restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1))
+            }),
+            Box::new(|fixture| {
+                seed_baseline_sensors(fixture, baseline_sensors());
+                let mut fake = fake_with_sensors(drifted_sensors());
+                fake.queue_syscall_failure(SyscallFailure {
+                    operation: SyscallOperation::Command,
+                    raw_os_error: Some(5),
+                });
+                let mut host = FixtureHost::supported();
+                let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+                restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1))
+            }),
+        ];
+
+        for scenario in scenarios {
+            let fixture = RuntimeFixture::new();
+            let _ = scenario(&fixture);
+            assert!(
+                !fixture.lock_file().exists(),
+                "lock file left behind after {:?}",
+                fixture.root()
+            );
+        }
+    }
+
+    // -- error Display coverage --
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercising every restore refusal/ambiguity Display variant is clearest in one function, matching refusal_and_ambiguity_errors_have_non_empty_display_messages's own precedent above"
+    )]
+    fn restore_refusal_and_ambiguity_errors_have_non_empty_display_messages() {
+        let lock_error = RestoreRefusal::LockContended(LockError::Contended {
+            holder_pid: Some(1),
+        });
+        assert!(!lock_error.to_string().is_empty());
+
+        let snapshot_rejected =
+            ProposeRestoreRefusal::SnapshotRejected(SnapshotError::SnapshotMissing);
+        assert!(!snapshot_rejected.to_string().is_empty());
+        assert!(
+            !RestoreRefusal::Evaluation(snapshot_rejected.clone())
+                .to_string()
+                .is_empty()
+        );
+
+        let identity_error = ProposeRestoreRefusal::IdentityUnreadable(IdentityError::Read {
+            field: IdentityField::SysVendor,
+            kind: ReadFailureKind::Missing,
+        });
+        assert!(!identity_error.to_string().is_empty());
+
+        let platform_error = ProposeRestoreRefusal::UnsupportedPlatform(
+            SUPPORTED_PLATFORM
+                .match_identity(&{
+                    let mut other = identity();
+                    other.sys_vendor = "Other".into();
+                    other
+                })
+                .expect_err("mismatched vendor is unsupported"),
+        );
+        assert!(!platform_error.to_string().is_empty());
+
+        let telemetry_error = ProposeRestoreRefusal::UntrustedTelemetry(HwmonError::CrosEcNotFound);
+        assert!(!telemetry_error.to_string().is_empty());
+
+        let contradiction =
+            ProposeRestoreRefusal::SnapshotSensorContradiction(vec![SensorDriftDetail {
+                sensor: sensor(0),
+                live: doubly_contradictory_config(),
+                contradictions: safety_contradictions(
+                    doubly_contradictory_config().safety_thresholds(),
+                ),
+            }]);
+        assert_eq!(
+            contradiction.to_string(),
+            "refusing to restore from a baseline snapshot containing an internally inconsistent sensor: \
+             sensor 0: HostWarning 374 K is not strictly below HostHigh 374 K, \
+             HostReleaseWarning 375 K is above HostWarning 374 K"
+        );
+
+        let live_read_failed = ProposeRestoreRefusal::LiveReadFailed {
+            sensor: sensor(3),
+            error: EcError::Syscall(SyscallFailure {
+                operation: SyscallOperation::Command,
+                raw_os_error: None,
+            }),
+        };
+        assert!(!live_read_failed.to_string().is_empty());
+
+        let sensor_failures = [
+            RestoreSensorFailure::LiveReadFailed {
+                error: EcError::Syscall(SyscallFailure {
+                    operation: SyscallOperation::Command,
+                    raw_os_error: None,
+                }),
+            },
+            RestoreSensorFailure::SetRejected {
+                candidate: config(50, 80),
+                failure: EcFailure {
+                    result: EcResult::Busy,
+                },
+            },
+            RestoreSensorFailure::SetTransportFailure {
+                expected: config(50, 80),
+                error: EcError::Syscall(SyscallFailure {
+                    operation: SyscallOperation::Command,
+                    raw_os_error: None,
+                }),
+            },
+            RestoreSensorFailure::ReadbackFailed {
+                expected: config(50, 80),
+                error: EcError::Syscall(SyscallFailure {
+                    operation: SyscallOperation::Command,
+                    raw_os_error: None,
+                }),
+            },
+            RestoreSensorFailure::ReadbackVerificationFailed {
+                expected: config(50, 80),
+                observed: config(45, 79),
+                discrepancies: vec![
+                    ReadbackDiscrepancy::EndpointMismatch,
+                    ReadbackDiscrepancy::SafetyFieldDrift,
+                ],
+            },
+        ];
+        for failure in sensor_failures {
+            assert!(!failure.to_string().is_empty());
+        }
+        let readback_verification_failed = RestoreSensorFailure::ReadbackVerificationFailed {
+            expected: config(50, 80),
+            observed: config(45, 79),
+            discrepancies: vec![
+                ReadbackDiscrepancy::EndpointMismatch,
+                ReadbackDiscrepancy::SafetyFieldDrift,
+            ],
+        };
+        assert_eq!(
+            readback_verification_failed.to_string(),
+            "readback disagrees with the captured configuration (expected fan_off 323 K / \
+             fan_max 353 K, observed fan_off 318 K / fan_max 352 K): \
+             the observed fan endpoints do not match what was sent; \
+             the six preserved safety fields drifted from the original configuration"
+        );
+
+        let ambiguous_with_unattempted = AmbiguousRestore {
+            completed: vec![RestoredSensor {
+                sensor: sensor(0),
+                action: RestoreAction::AlreadyMatching,
+            }],
+            failed_sensor: sensor(1),
+            failure: RestoreSensorFailure::SetRejected {
+                candidate: config(42, 91),
+                failure: EcFailure {
+                    result: EcResult::Busy,
+                },
+            },
+            unattempted: vec![sensor(2), sensor(3)],
+        };
+        assert!(!ambiguous_with_unattempted.to_string().is_empty());
+        assert!(
+            ambiguous_with_unattempted
+                .to_string()
+                .contains("1 of 4 sensor(s) confirmed")
+        );
+        assert!(
+            ambiguous_with_unattempted
+                .to_string()
+                .contains("2 sensor(s) unattempted: 2, 3.")
+        );
+
+        let ambiguous_no_unattempted = AmbiguousRestore {
+            completed: vec![],
+            failed_sensor: sensor(3),
+            failure: RestoreSensorFailure::ReadbackFailed {
+                expected: config(50, 80),
+                error: EcError::Syscall(SyscallFailure {
+                    operation: SyscallOperation::Command,
+                    raw_os_error: None,
+                }),
+            },
+            unattempted: vec![],
+        };
+        assert!(!ambiguous_no_unattempted.to_string().is_empty());
+        assert!(
+            ambiguous_no_unattempted
+                .to_string()
+                .contains("0 of 1 sensor(s) confirmed")
+        );
+        assert!(
+            !ambiguous_no_unattempted
+                .to_string()
+                .contains("unattempted:"),
+            "the empty-unattempted branch must not print the list punctuation"
         );
     }
 }
