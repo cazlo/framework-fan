@@ -11,12 +11,14 @@
 //! Slice 4.2 defined the reducer's state/decision/reason *shapes* and a
 //! no-I/O shell with no transition threshold logic. Slice 4.3 implemented
 //! the first real transition: `Responsive` -> `Boost` entry on measured CPU
-//! utilization and/or APU temperature rise (design §14). Slice 4.4 (this
-//! change) implements `Boost` -> `Responsive` dwell/exit. `Degraded`
-//! transitions (Slice 4.5) are still unimplemented: `Degraded` samples still
-//! return the unchanged "remaining" shell decision Slice 4.2 established,
-//! carrying an explicit [`Reason::RemainingDegraded`] variant -- never a
-//! placeholder "not yet implemented" value.
+//! utilization and/or APU temperature rise (design §14). Slice 4.4
+//! implemented `Boost` -> `Responsive` dwell/exit. Slice 4.5 (this change)
+//! implements every remaining `Degraded` transition: entry from either
+//! `Responsive` or `Boost` on an invalid sample, remain-degraded
+//! progress/reset while degraded, and `Degraded` -> `Responsive` recovery --
+//! see this module's "Degraded transitions" doc section below for the
+//! decided rules. Every state now has a fully implemented transition set;
+//! no shell/placeholder behavior remains anywhere in [`step`].
 //!
 //! # Boost dwell/exit (Slice 4.4, design §14)
 //!
@@ -55,30 +57,34 @@
 //!   increments the dwell counter with [`u32::saturating_add`] (tested at
 //!   `u32::MAX`, `dwell_counter_saturates_at_u32_max_without_panicking`);
 //!   every other case (high load, at/above-ceiling temperature, missing
-//!   CPU, missing temperature, or an invalid sample --
-//!   [`BoostDwellResetReason`]'s five variants) resets it to zero. The
-//!   missing-CPU/missing-temperature resets are defensive: a *valid* sample
-//!   with either field absent should not normally occur --
-//!   `crate::sampler::convert_observation` marks a sample invalid whenever
-//!   any component read fails or its epoch is stale
+//!   CPU, or missing temperature -- [`BoostDwellResetReason`]'s four
+//!   variants) resets it to zero. The missing-CPU/missing-temperature
+//!   resets are defensive: a *valid* sample with either field absent should
+//!   not normally occur -- `crate::sampler::convert_observation` marks a
+//!   sample invalid whenever any component read fails or its epoch is stale
 //!   (`sampler.rs::tests::classifies_invalid_components_and_never_combines_epochs`/
 //!   `conversion_classifies_interval_cpu_and_power_failure_paths`) -- but
 //!   [`PolicyInput`] itself carries no such guarantee, so both are handled
-//!   explicitly rather than assumed impossible. **Interim, honest gap
-//!   (unchanged from Slice 4.3):** an invalid sample resets dwell but the
-//!   state stays in `Boost` rather than moving to `Degraded`
-//!   (`dwell_resets_on_invalid_sample_but_stays_in_boost`) -- Slice 4.5 will
-//!   redirect invalid samples there instead.
+//!   explicitly rather than assumed impossible. **`BoostDwellResetReason`
+//!   has no `InvalidSample` variant (Slice 4.5 change):** an invalid sample
+//!   no longer resets dwell and stays in `Boost` -- [`step`] now intercepts
+//!   it before `step_boost`/`evaluate_boost_dwell_sample` are ever called
+//!   and transitions straight to `Degraded` instead (see "Degraded
+//!   transitions" below), abandoning the dwell/duration progress entirely
+//!   rather than merely resetting one counter. This *replaces* Slice
+//!   4.3/4.4's interim behavior
+//!   (`boost_invalid_sample_enters_degraded_preserving_started_at_and_dwell`).
 //! - **Discontinuity decision (adjudicated):** no separate
 //!   configured-discontinuity rule is added at this reducer level. Stale
 //!   telemetry already surfaces as sample invalidity upstream (the same
-//!   `convert_observation` classification cited above), which resets dwell
-//!   via `BoostDwellResetReason::InvalidSample` -- that *is* the
-//!   discontinuity mechanism. A large forward time jump only affects the
-//!   elapsed-duration check (it can satisfy minimum duration early); this
-//!   is acceptable since exit still separately requires
-//!   `exit_valid_samples` *consecutive* qualifying samples, which a single
-//!   jumped sample can never satisfy alone
+//!   `convert_observation` classification cited above), which now (Slice
+//!   4.5) transitions `Boost` straight to `Degraded` -- an even stronger
+//!   discontinuity mechanism than Slice 4.4's dwell reset, since duration
+//!   progress is abandoned too, not just dwell. A large forward time jump
+//!   only affects the elapsed-duration check (it can satisfy minimum
+//!   duration early); this is acceptable since exit still separately
+//!   requires `exit_valid_samples` *consecutive* qualifying samples, which a
+//!   single jumped sample can never satisfy alone
 //!   (`large_forward_time_jump_satisfies_duration_early_but_exit_still_requires_dwell`).
 //!   Repeated timestamps leave `elapsed` unchanged (zero, relative to the
 //!   still-current `boost_started_at`) but do not block dwell from
@@ -148,10 +154,11 @@
 //! interval, which `crate::sampler::apu_rise`/`elapsed_interval` already
 //! refuse) simply does not satisfy that criterion; it is not an error and
 //! never panics. An *invalid* sample ([`PolicyValidity::Invalid`]) never
-//! enters `Boost` regardless of measured values -- for now it remains
-//! `Responsive` with the unchanged [`Reason::RemainingResponsive`] shell
-//! reason, an honest interim behavior Slice 4.5 will replace by redirecting
-//! invalid samples to `Degraded` instead.
+//! enters `Boost` regardless of measured values -- **Slice 4.5 change:**
+//! [`step`] now intercepts an invalid sample before entry criteria are ever
+//! evaluated and transitions straight to `Degraded` instead (see "Degraded
+//! transitions" below); this replaces the Slice 4.3/4.4 interim behavior of
+//! remaining `Responsive` with [`Reason::RemainingResponsive`].
 //!
 //! The APU-rise comparison is exact integer arithmetic
 //! ([`PolicyApuRise::is_at_least_millidegrees_per_second`], mirroring
@@ -173,8 +180,64 @@
 //! reducer-level "what profile should be active" fact, independent of the
 //! separate, later, runtime-level idempotency concern of not re-issuing an
 //! identical EC write every tick (design §14). [`WriteDisposition::NoWrite`]
-//! remains reserved for `Degraded` (Slice 4.5); this slice does not touch
-//! `Degraded`'s shell, which still always returns `NoWrite`.
+//! is used unconditionally for every `Degraded` decision (Slice 4.5's
+//! write-suppression property test,
+//! `property_every_degraded_decision_suppresses_writes`, pins this across a
+//! bounded grid of every state and every invalid-sample shape).
+//!
+//! # Degraded transitions and write suppression (Slice 4.5, design §14)
+//!
+//! **Enter degraded:** from *either* `Responsive` or `Boost`, any sample
+//! with [`PolicyValidity::Invalid`] transitions immediately to `Degraded`
+//! with `consecutive_valid_samples: 0` and `previous` set to the exact
+//! prior state (including `Boost`'s own `boost_started_at`/
+//! `low_load_dwell_samples`, so a later slice or presentation layer can
+//! explain degradation without having lost that context). The disposition
+//! is [`WriteDisposition::NoWrite`] and the reason is
+//! [`Reason::EnteringDegraded`], carrying the sample's `issue_count` and the
+//! preserved previous-state data
+//! (`responsive_invalid_sample_enters_degraded`/
+//! `boost_invalid_sample_enters_degraded_preserving_started_at_and_dwell`).
+//! This *replaces* the Slice 4.3/4.4 interim behavior of remaining in place
+//! on an invalid sample.
+//!
+//! **Remain degraded:** while `Degraded`, a fully valid sample increments
+//! `consecutive_valid_samples` with [`u32::saturating_add`] (tested at
+//! `u32::MAX`); an invalid sample resets it to zero. Below
+//! [`crate::config::PolicyConfig::recovery_valid_samples`], the decision is
+//! [`Reason::RemainingDegraded`], carrying a [`RecoveryProgress`] (the
+//! post-evolution count/required/satisfied, mirroring [`DwellProgress`]'s
+//! Slice 4.4 precedent) and a [`DegradedRecoveryOutcome`] that distinguishes
+//! *why* -- `Progressed` (this sample was valid, counter incremented) or
+//! `Reset { issue_count }` (this sample was invalid, counter reset) --
+//! rather than collapsing both into one opaque count. The disposition is
+//! always [`WriteDisposition::NoWrite`].
+//!
+//! **Recover:** when the incremented count reaches
+//! `recovery_valid_samples` (**decided rule: INCLUSIVE**, `count >=
+//! required`, mirroring every other threshold comparison in this module),
+//! the next state is unconditionally `Responsive` -- **never `Boost`, even
+//! when the recovering sample's own measured values would have triggered
+//! `Boost` entry** (`recovery_lands_in_responsive_even_on_a_hot_high_load_sample`
+//! proves this directly; design §14 already specifies recovery goes to
+//! `Responsive`, so no amendment was needed there). A later, separate
+//! sample can then legitimately enter `Boost` from `Responsive` through the
+//! ordinary Slice 4.3 entry path on the very next `step` call
+//! (`recovery_followed_by_boost_entry_on_the_next_sample_is_a_correct_two_step_sequence`).
+//! The disposition is
+//! [`WriteDisposition::DesiredProfile`]`(`[`crate::config::PolicyConfig::baseline_profile_name`]`)`
+//! and the reason is [`Reason::RecoveringFromDegraded`].
+//!
+//! **Config field decision (adjudicated):** recovery uses a new, dedicated
+//! `[policy]` field, [`crate::config::PolicyConfig::recovery_valid_samples`]
+//! (design §15 amendment, `docs/impl-log/phase-4-policy-daemon.md`'s Slice
+//! 4.5 completion evidence) -- it deliberately does **not** reuse
+//! `exit_valid_samples` (`Boost`'s low-load dwell requirement). The two
+//! numbers govern unrelated transitions with unrelated evaluation criteria
+//! (dwell counts low-load-and-cool samples while boosting; recovery counts
+//! *any* fully valid sample while degraded, regardless of load or
+//! temperature), so collapsing them onto one config number would make
+//! either untunable without also retuning the other.
 //!
 //! # Input-type decision (design §14 amendment)
 //!
@@ -446,10 +509,11 @@ impl PolicyInput {
 }
 
 /// State retained across [`step`] calls before this sample was degraded,
-/// preserved so a future [`Reason::RemainingDegraded`]-successor slice can
-/// explain degradation without inventing lost context. Deliberately not
-/// recursive (it excludes its own `Degraded` variant): design §14 only ever
-/// degrades from `Responsive` or `Boost`.
+/// preserved so [`Reason::EnteringDegraded`]/[`Reason::RemainingDegraded`]/
+/// [`Reason::RecoveringFromDegraded`] (Phase 4 Slice 4.5) can explain
+/// degradation without inventing lost context. Deliberately not recursive
+/// (it excludes its own `Degraded` variant): design §14 only ever degrades
+/// from `Responsive` or `Boost`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviousPolicyState {
     Responsive,
@@ -709,23 +773,19 @@ impl fmt::Display for ExitTemperatureStatus {
 /// than incremented (design §14, Phase 4 Slice 4.4). Evaluated in this
 /// declared precedence order when more than one condition holds at once
 /// (`evaluate_boost_dwell_sample`'s own doc comment repeats this order):
-/// [`InvalidSample`] first (an invalid sample's other fields are
-/// untrustworthy, so no more specific reason is derived from them), then
 /// [`MissingCpu`], then [`HighLoad`], then [`MissingTemperature`], then
-/// [`TemperatureAtOrAboveCeiling`].
+/// [`TemperatureAtOrAboveCeiling`]. **No `InvalidSample` variant (Slice 4.5
+/// change):** [`step`] now intercepts an invalid sample before this type is
+/// ever constructed and transitions straight to `Degraded` instead (see
+/// this module's "Degraded transitions" doc section) -- every remaining
+/// variant here is reachable only from a *valid* sample.
 ///
-/// [`InvalidSample`]: Self::InvalidSample
 /// [`MissingCpu`]: Self::MissingCpu
 /// [`HighLoad`]: Self::HighLoad
 /// [`MissingTemperature`]: Self::MissingTemperature
 /// [`TemperatureAtOrAboveCeiling`]: Self::TemperatureAtOrAboveCeiling
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BoostDwellResetReason {
-    /// The sample itself was invalid ([`PolicyValidity::Invalid`]). This is
-    /// an honest interim behavior (Slice 4.4): the dwell counter resets but
-    /// the state stays in `Boost` rather than moving to `Degraded` --
-    /// Slice 4.5 will redirect invalid samples there instead.
-    InvalidSample,
     /// The sample had no aggregate CPU utilization measurement. Defensive:
     /// `crate::sampler::convert_observation` normally marks a sample with a
     /// missing source invalid anyway (see this module's completion log for
@@ -753,7 +813,6 @@ pub enum BoostDwellResetReason {
 impl fmt::Display for BoostDwellResetReason {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidSample => formatter.write_str("sample invalid"),
             Self::MissingCpu => formatter.write_str("cpu measurement missing"),
             Self::HighLoad {
                 measured,
@@ -790,6 +849,51 @@ impl fmt::Display for DwellOutcome {
     }
 }
 
+/// Whether `Degraded`'s consecutive-valid-sample recovery criterion is
+/// satisfied (design §14, Phase 4 Slice 4.5). `consecutive_valid_samples`
+/// is the counter's value *after* this sample's evolution (see
+/// [`DegradedRecoveryOutcome`]) has already been applied, mirroring
+/// [`DwellProgress`]'s Slice 4.4 precedent. **Decided rule: INCLUSIVE** --
+/// `consecutive_valid_samples >= required` satisfies the criterion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryProgress {
+    pub consecutive_valid_samples: u32,
+    pub required: u32,
+    pub satisfied: bool,
+}
+
+impl fmt::Display for RecoveryProgress {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{}/{} consecutive valid samples: {}",
+            self.consecutive_valid_samples, self.required, self.satisfied
+        )
+    }
+}
+
+/// What happened to `Degraded`'s consecutive-valid-sample counter on this
+/// sample (design §14, Phase 4 Slice 4.5), mirroring [`DwellOutcome`]'s
+/// Slice 4.4 precedent: either it was incremented (this sample was fully
+/// valid) or reset to zero (this sample was invalid, carrying that sample's
+/// own issue count).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DegradedRecoveryOutcome {
+    Progressed,
+    Reset { issue_count: u32 },
+}
+
+impl fmt::Display for DegradedRecoveryOutcome {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Progressed => formatter.write_str("counter incremented"),
+            Self::Reset { issue_count } => {
+                write!(formatter, "counter reset ({issue_count} issues)")
+            }
+        }
+    }
+}
+
 /// A structured reason [`step`] reached its [`Decision`], carrying the exact
 /// values it was decided on. Every variant carries only already-typed data
 /// -- never a re-derived string -- and (Slice 4.3 onward) [`EnteringBoost`]
@@ -799,11 +903,11 @@ impl fmt::Display for DwellOutcome {
 /// [`EnteringBoost`]: Reason::EnteringBoost
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Reason {
-    /// `Responsive` remains `Responsive`: on a valid sample, neither entry
-    /// criterion was satisfied (each measurement was below its threshold,
-    /// or missing); on an invalid sample, entry is refused outright
-    /// regardless of measured values (Slice 4.3 -- Slice 4.5 will redirect
-    /// invalid samples to `Degraded` instead of this variant).
+    /// `Responsive` remains `Responsive`: the sample was valid but neither
+    /// entry criterion was satisfied (each measurement was below its
+    /// threshold, or missing). An invalid sample never produces this
+    /// variant (Slice 4.5 change): [`Reason::EnteringDegraded`] is used
+    /// instead.
     RemainingResponsive,
     /// `Responsive` -> `Boost`: at least one entry criterion was satisfied
     /// on a valid sample (design §14's OR of either signal alone or both
@@ -848,9 +952,43 @@ pub enum Reason {
         measured_temperature_millidegrees: i64,
         ceiling_millidegrees: i64,
     },
-    /// Slice 4.2's shell: `Degraded` has no recovery criteria implemented
-    /// yet (Slice 4.5).
-    RemainingDegraded { consecutive_valid_samples: u32 },
+    /// `Responsive` -> `Degraded` or `Boost` -> `Degraded` (Phase 4 Slice
+    /// 4.5): the sample was [`PolicyValidity::Invalid`]. `issue_count` is
+    /// the sample's own issue count and `previous` is the exact prior state
+    /// (preserved on [`PolicyState::Degraded::previous`] too), so this
+    /// reason alone explains degradation without needing the prior
+    /// `Decision`.
+    EnteringDegraded {
+        issue_count: u32,
+        previous: PreviousPolicyState,
+    },
+    /// `Degraded` remains `Degraded` (Phase 4 Slice 4.5): recovery was not
+    /// yet reached on this sample. `progress` carries the post-evolution
+    /// count/required/satisfied (always `satisfied: false` here -- once
+    /// satisfied, [`Reason::RecoveringFromDegraded`] is used instead), and
+    /// `outcome` distinguishes *why* the counter has this value: this
+    /// sample was fully valid and progressed it
+    /// ([`DegradedRecoveryOutcome::Progressed`]), or this sample was
+    /// invalid and reset it to zero
+    /// ([`DegradedRecoveryOutcome::Reset`], carrying that sample's own
+    /// `issue_count`).
+    RemainingDegraded {
+        previous: PreviousPolicyState,
+        progress: RecoveryProgress,
+        outcome: DegradedRecoveryOutcome,
+    },
+    /// `Degraded` -> `Responsive` (Phase 4 Slice 4.5): the incremented
+    /// consecutive-valid-sample count reached
+    /// [`crate::config::PolicyConfig::recovery_valid_samples`] (**decided
+    /// rule: INCLUSIVE**, `consecutive_valid_samples >= required`).
+    /// Recovery always lands in `Responsive`, never `Boost`, even when this
+    /// sample's own measured values would have triggered `Boost` entry --
+    /// design §14 already specifies recovery goes to `Responsive`.
+    RecoveringFromDegraded {
+        consecutive_valid_samples: u32,
+        required: u32,
+        previous: PreviousPolicyState,
+    },
 }
 
 impl fmt::Display for Reason {
@@ -895,11 +1033,28 @@ impl fmt::Display for Reason {
                 formatter,
                 "exiting boost ({duration}, {dwell}, temperature {measured_temperature_millidegrees}m\u{b0}C < ceiling {ceiling_millidegrees}m\u{b0}C)"
             ),
-            Self::RemainingDegraded {
-                consecutive_valid_samples,
+            Self::EnteringDegraded {
+                issue_count,
+                previous,
             } => write!(
                 formatter,
-                "remaining degraded ({consecutive_valid_samples} consecutive valid samples): no recovery criteria implemented until slice 4.5"
+                "entering degraded (from {previous}, {issue_count} issues)"
+            ),
+            Self::RemainingDegraded {
+                previous,
+                progress,
+                outcome,
+            } => write!(
+                formatter,
+                "remaining degraded (previously {previous}, {progress}, {outcome})"
+            ),
+            Self::RecoveringFromDegraded {
+                consecutive_valid_samples,
+                required,
+                previous,
+            } => write!(
+                formatter,
+                "recovering from degraded (previously {previous}, {consecutive_valid_samples}/{required} consecutive valid samples)"
             ),
         }
     }
@@ -951,20 +1106,24 @@ fn evaluate_entry_criteria(
 /// dwell counter should be incremented or reset, and why) and this sample's
 /// own [`ExitTemperatureStatus`].
 ///
+/// **Precondition (Slice 4.5 change):** `sample.validity()` is always
+/// [`PolicyValidity::Valid`] -- [`step`] intercepts an invalid sample before
+/// ever calling `step_boost`/this function and transitions straight to
+/// `Degraded` instead (see this module's "Degraded transitions" doc
+/// section), so this function no longer branches on validity at all and
+/// [`BoostDwellResetReason`] has no `InvalidSample` variant to report.
+///
 /// **Precedence order when disqualifying** (matches
-/// [`BoostDwellResetReason`]'s own doc comment): an invalid sample is
-/// reported as [`BoostDwellResetReason::InvalidSample`] outright -- its
-/// other fields are not trusted enough to derive a more specific reason
-/// from. Otherwise, a missing CPU measurement, then high load, then a
-/// missing temperature, then an at/above-ceiling temperature are checked in
-/// that order. **Defensive note:** a *valid* sample with a missing CPU or
-/// temperature measurement should not normally occur --
-/// `crate::sampler::convert_observation` marks a sample invalid whenever any
-/// of its component reads fails or its epoch is stale (see this module's
-/// completion log for the exact citation) -- but `PolicyInput` itself makes
-/// no such guarantee (a recorded/crafted trace can report `valid: true`
-/// with an absent field), so both are handled explicitly rather than
-/// assumed impossible.
+/// [`BoostDwellResetReason`]'s own doc comment): a missing CPU measurement,
+/// then high load, then a missing temperature, then an at/above-ceiling
+/// temperature are checked in that order. **Defensive note:** a *valid*
+/// sample with a missing CPU or temperature measurement should not normally
+/// occur -- `crate::sampler::convert_observation` marks a sample invalid
+/// whenever any of its component reads fails or its epoch is stale (see
+/// this module's completion log for the exact citation) -- but
+/// `PolicyInput` itself makes no such guarantee (a recorded/crafted trace
+/// can report `valid: true` with an absent field), so both are handled
+/// explicitly rather than assumed impossible.
 ///
 /// **Low-load rule (inclusive):** a sample is low-load when
 /// `aggregate_cpu_percent` is present and `measured <= exit_cpu_percent`;
@@ -1000,48 +1159,44 @@ fn evaluate_boost_dwell_sample(
         }
     };
 
-    let outcome = if sample.validity() == PolicyValidity::Valid {
-        match sample.aggregate_cpu_percent() {
-            None => DwellOutcome::Reset(BoostDwellResetReason::MissingCpu),
-            Some(measured) => {
-                let threshold = config.exit_cpu_percent();
-                if measured > threshold {
-                    DwellOutcome::Reset(BoostDwellResetReason::HighLoad {
-                        measured,
-                        threshold,
-                    })
-                } else {
-                    match temperature {
-                        ExitTemperatureStatus::Missing { .. } => {
-                            DwellOutcome::Reset(BoostDwellResetReason::MissingTemperature)
-                        }
-                        ExitTemperatureStatus::AtOrAboveCeiling {
-                            measured_millidegrees,
-                            ceiling_millidegrees,
-                        } => DwellOutcome::Reset(
-                            BoostDwellResetReason::TemperatureAtOrAboveCeiling {
-                                measured_millidegrees,
-                                ceiling_millidegrees,
-                            },
-                        ),
-                        ExitTemperatureStatus::BelowCeiling { .. } => DwellOutcome::Incremented,
+    let outcome = match sample.aggregate_cpu_percent() {
+        None => DwellOutcome::Reset(BoostDwellResetReason::MissingCpu),
+        Some(measured) => {
+            let threshold = config.exit_cpu_percent();
+            if measured > threshold {
+                DwellOutcome::Reset(BoostDwellResetReason::HighLoad {
+                    measured,
+                    threshold,
+                })
+            } else {
+                match temperature {
+                    ExitTemperatureStatus::Missing { .. } => {
+                        DwellOutcome::Reset(BoostDwellResetReason::MissingTemperature)
                     }
+                    ExitTemperatureStatus::AtOrAboveCeiling {
+                        measured_millidegrees,
+                        ceiling_millidegrees,
+                    } => DwellOutcome::Reset(BoostDwellResetReason::TemperatureAtOrAboveCeiling {
+                        measured_millidegrees,
+                        ceiling_millidegrees,
+                    }),
+                    ExitTemperatureStatus::BelowCeiling { .. } => DwellOutcome::Incremented,
                 }
             }
         }
-    } else {
-        DwellOutcome::Reset(BoostDwellResetReason::InvalidSample)
     };
 
     (outcome, temperature)
 }
 
-/// `Boost`'s dwell/exit evaluation for one sample (design §14, Phase 4
-/// Slice 4.4), factored out of [`step`] only to keep that function short;
-/// see this module's top-of-file "Boost dwell/exit" doc section for the
-/// decided rules this implements (minimum duration, low-load/temperature
-/// dwell evolution, the discontinuity decision, and the exit/no-exit
-/// conditions).
+/// `Boost`'s dwell/exit evaluation for one **valid** sample (design §14,
+/// Phase 4 Slice 4.4; the validity precondition is Slice 4.5's change --
+/// see [`step`]'s own `PolicyState::Boost` match arm, which now intercepts
+/// an invalid sample before ever calling this function), factored out of
+/// [`step`] only to keep that function short; see this module's top-of-file
+/// "Boost dwell/exit" doc section for the decided rules this implements
+/// (minimum duration, low-load/temperature dwell evolution, the
+/// discontinuity decision, and the exit/no-exit conditions).
 ///
 /// # Panics
 ///
@@ -1055,22 +1210,23 @@ fn step_boost(
     low_load_dwell_samples: u32,
     sample: &PolicyInput,
 ) -> Decision {
-    // Discontinuity decision (Phase 4 Slice 4.4, adjudicated): no separate
-    // configured-discontinuity rule is added at this reducer level. Stale
-    // telemetry already surfaces as sample invalidity upstream
-    // (`crate::sampler::convert_observation`'s epoch-mismatch/interval
-    // classification, proven by `sampler.rs`'s own staleness tests
-    // `classifies_invalid_components_and_never_combines_epochs`/
+    // Discontinuity decision (Phase 4 Slice 4.4, adjudicated; strengthened
+    // by Slice 4.5): no separate configured-discontinuity rule is added at
+    // this reducer level. Stale telemetry already surfaces as sample
+    // invalidity upstream (`crate::sampler::convert_observation`'s
+    // epoch-mismatch/interval classification, proven by `sampler.rs`'s own
+    // staleness tests `classifies_invalid_components_and_never_combines_epochs`/
     // `conversion_classifies_interval_cpu_and_power_failure_paths`), which
-    // resets dwell here via `BoostDwellResetReason::InvalidSample` -- that
-    // *is* the discontinuity mechanism. A large forward time jump only
-    // affects `duration` (it can satisfy the minimum-duration check early);
-    // this is acceptable because exit still separately requires
-    // `exit_valid_samples` consecutive qualifying samples, which a single
-    // jumped sample can never satisfy alone. Repeated timestamps leave
-    // `duration.elapsed` at zero but do not block dwell from still
-    // incrementing on a qualifying sample -- both are exercised directly in
-    // this module's test suite.
+    // (Slice 4.5) now transitions `Boost` straight to `Degraded` before this
+    // function is ever called -- an even stronger discontinuity mechanism
+    // than Slice 4.4's dwell-only reset, since duration progress is
+    // abandoned too. A large forward time jump only affects `duration` (it
+    // can satisfy the minimum-duration check early); this is acceptable
+    // because exit still separately requires `exit_valid_samples`
+    // consecutive qualifying samples, which a single jumped sample can
+    // never satisfy alone. Repeated timestamps leave `duration.elapsed` at
+    // zero but do not block dwell from still incrementing on a qualifying
+    // sample -- both are exercised directly in this module's test suite.
     let elapsed = sample
         .timestamp()
         .get()
@@ -1145,65 +1301,171 @@ fn step_boost(
     }
 }
 
-/// The pure policy reducer (design §14).
+/// Builds the shared `Degraded`-entry [`Decision`] (Phase 4 Slice 4.5): any
+/// invalid sample from `Responsive` or `Boost` produces this same shape --
+/// `consecutive_valid_samples: 0`, [`WriteDisposition::NoWrite`], and
+/// [`Reason::EnteringDegraded`] carrying the sample's `issue_count` and the
+/// exact `previous` state being interrupted. Factored out so `step`'s two
+/// call sites (`Responsive`, `Boost`) cannot drift apart.
+fn enter_degraded(previous: PreviousPolicyState, issue_count: u32) -> Decision {
+    Decision {
+        next_state: PolicyState::Degraded {
+            consecutive_valid_samples: 0,
+            previous,
+        },
+        disposition: WriteDisposition::NoWrite,
+        reason: Reason::EnteringDegraded {
+            issue_count,
+            previous,
+        },
+    }
+}
+
+/// `Degraded`'s remain/recover evaluation for one sample (design §14, Phase
+/// 4 Slice 4.5), factored out of [`step`] only to keep that function short;
+/// see this module's top-of-file "Degraded transitions" doc section for the
+/// decided rules this implements.
 ///
-/// `Responsive` -> `Boost` entry (Phase 4 Slice 4.3) and `Boost` dwell/exit
-/// (Phase 4 Slice 4.4) are implemented -- see this module's top-of-file doc
-/// comment for the decided rules. `Degraded`'s recovery criteria (Slice 4.5)
-/// remain unimplemented: that state still returns its Slice-4.2-era
-/// "remaining" shell decision. This function never reads a clock or file,
-/// sleeps, logs, or executes an action -- its signature (only shared
-/// references in, one owned value out) is the proof.
-#[must_use]
-pub fn step(config: &PolicyConfig, state: &PolicyState, sample: &PolicyInput) -> Decision {
-    match *state {
-        PolicyState::Responsive => {
-            let (cpu_triggered, rise_triggered) = if sample.validity() == PolicyValidity::Valid {
-                evaluate_entry_criteria(config, sample)
-            } else {
-                (None, None)
-            };
-            if cpu_triggered.is_some() || rise_triggered.is_some() {
-                Decision {
-                    next_state: PolicyState::Boost {
-                        boost_started_at: sample.timestamp(),
-                        low_load_dwell_samples: 0,
-                    },
-                    disposition: WriteDisposition::DesiredProfile(
-                        config.boost_profile_name().to_owned(),
-                    ),
-                    reason: Reason::EnteringBoost {
-                        cpu_triggered,
-                        rise_triggered,
-                    },
-                }
-            } else {
+/// An invalid sample resets `consecutive_valid_samples` to zero
+/// ([`DegradedRecoveryOutcome::Reset`]) and always remains `Degraded`
+/// (recovery can never happen on an invalid sample by construction -- a
+/// reset count of zero can only satisfy `recovery_valid_samples` if that
+/// configured threshold were zero, which
+/// [`crate::config::SemanticViolation::PolicyNonPositiveValue`] already
+/// rejects at parse time, so `Degraded` never recovers and produces a write
+/// on the very sample that proved it untrustworthy). A fully valid sample
+/// increments the counter with [`u32::saturating_add`] and either remains
+/// `Degraded` ([`Reason::RemainingDegraded`], `outcome:`
+/// [`DegradedRecoveryOutcome::Progressed`]) or recovers to `Responsive`
+/// ([`Reason::RecoveringFromDegraded`]) once the incremented count reaches
+/// `recovery_valid_samples` (**decided rule: INCLUSIVE**). Recovery always
+/// lands in `Responsive`, never `Boost` -- this function never calls
+/// [`evaluate_entry_criteria`], so a hot/high-load recovering sample cannot
+/// influence the next state; a later, separate `step` call from
+/// `Responsive` can legitimately enter `Boost` on its own merits.
+fn step_degraded(
+    config: &PolicyConfig,
+    consecutive_valid_samples: u32,
+    previous: PreviousPolicyState,
+    sample: &PolicyInput,
+) -> Decision {
+    let required = config.recovery_valid_samples();
+    match sample.validity() {
+        PolicyValidity::Invalid { issue_count } => Decision {
+            next_state: PolicyState::Degraded {
+                consecutive_valid_samples: 0,
+                previous,
+            },
+            disposition: WriteDisposition::NoWrite,
+            reason: Reason::RemainingDegraded {
+                previous,
+                progress: RecoveryProgress {
+                    consecutive_valid_samples: 0,
+                    required,
+                    satisfied: false,
+                },
+                outcome: DegradedRecoveryOutcome::Reset { issue_count },
+            },
+        },
+        PolicyValidity::Valid => {
+            let incremented = consecutive_valid_samples.saturating_add(1);
+            let satisfied = incremented >= required;
+            if satisfied {
                 Decision {
                     next_state: PolicyState::Responsive,
                     disposition: WriteDisposition::DesiredProfile(
                         config.baseline_profile_name().to_owned(),
                     ),
-                    reason: Reason::RemainingResponsive,
+                    reason: Reason::RecoveringFromDegraded {
+                        consecutive_valid_samples: incremented,
+                        required,
+                        previous,
+                    },
+                }
+            } else {
+                Decision {
+                    next_state: PolicyState::Degraded {
+                        consecutive_valid_samples: incremented,
+                        previous,
+                    },
+                    disposition: WriteDisposition::NoWrite,
+                    reason: Reason::RemainingDegraded {
+                        previous,
+                        progress: RecoveryProgress {
+                            consecutive_valid_samples: incremented,
+                            required,
+                            satisfied,
+                        },
+                        outcome: DegradedRecoveryOutcome::Progressed,
+                    },
                 }
             }
         }
+    }
+}
+
+/// The pure policy reducer (design §14).
+///
+/// `Responsive` -> `Boost` entry (Phase 4 Slice 4.3), `Boost` dwell/exit
+/// (Phase 4 Slice 4.4), and every `Degraded` transition (Phase 4 Slice 4.5:
+/// entry from `Responsive`/`Boost`, remain/reset while degraded, and
+/// recovery to `Responsive`) are implemented -- see this module's
+/// top-of-file doc comment for the decided rules. This function never reads
+/// a clock or file, sleeps, logs, or executes an action -- its signature
+/// (only shared references in, one owned value out) is the proof.
+#[must_use]
+pub fn step(config: &PolicyConfig, state: &PolicyState, sample: &PolicyInput) -> Decision {
+    match *state {
+        PolicyState::Responsive => match sample.validity() {
+            PolicyValidity::Invalid { issue_count } => {
+                enter_degraded(PreviousPolicyState::Responsive, issue_count)
+            }
+            PolicyValidity::Valid => {
+                let (cpu_triggered, rise_triggered) = evaluate_entry_criteria(config, sample);
+                if cpu_triggered.is_some() || rise_triggered.is_some() {
+                    Decision {
+                        next_state: PolicyState::Boost {
+                            boost_started_at: sample.timestamp(),
+                            low_load_dwell_samples: 0,
+                        },
+                        disposition: WriteDisposition::DesiredProfile(
+                            config.boost_profile_name().to_owned(),
+                        ),
+                        reason: Reason::EnteringBoost {
+                            cpu_triggered,
+                            rise_triggered,
+                        },
+                    }
+                } else {
+                    Decision {
+                        next_state: PolicyState::Responsive,
+                        disposition: WriteDisposition::DesiredProfile(
+                            config.baseline_profile_name().to_owned(),
+                        ),
+                        reason: Reason::RemainingResponsive,
+                    }
+                }
+            }
+        },
         PolicyState::Boost {
             boost_started_at,
             low_load_dwell_samples,
-        } => step_boost(config, boost_started_at, low_load_dwell_samples, sample),
+        } => match sample.validity() {
+            PolicyValidity::Invalid { issue_count } => enter_degraded(
+                PreviousPolicyState::Boost {
+                    boost_started_at,
+                    low_load_dwell_samples,
+                },
+                issue_count,
+            ),
+            PolicyValidity::Valid => {
+                step_boost(config, boost_started_at, low_load_dwell_samples, sample)
+            }
+        },
         PolicyState::Degraded {
             consecutive_valid_samples,
             previous,
-        } => Decision {
-            next_state: PolicyState::Degraded {
-                consecutive_valid_samples,
-                previous,
-            },
-            disposition: WriteDisposition::NoWrite,
-            reason: Reason::RemainingDegraded {
-                consecutive_valid_samples,
-            },
-        },
+        } => step_degraded(config, consecutive_valid_samples, previous, sample),
     }
 }
 
@@ -1248,6 +1510,7 @@ mod tests {
              exit_cpu_percent = 10.0\n\
              exit_apu_below_c = 65\n\
              exit_valid_samples = 3\n\
+             recovery_valid_samples = 2\n\
              boost_profile = \"boost\"\n";
         let document = config::parse(source).expect("valid syntax");
         let configuration: Configuration =
@@ -1471,20 +1734,15 @@ mod tests {
 
     #[test]
     fn reason_golden_encoding_for_every_variant() {
-        // `RemainingBoost`/`ExitingBoost`'s (Slice 4.4) golden encodings live
-        // in their own dedicated tests below, alongside the sub-structures
-        // they carry (`DurationRequirement`/`DwellProgress`/
-        // `ExitTemperatureStatus`/`DwellOutcome`).
+        // `RemainingBoost`/`ExitingBoost`'s (Slice 4.4) and
+        // `EnteringDegraded`/`RemainingDegraded`/`RecoveringFromDegraded`'s
+        // (Slice 4.5) golden encodings live in their own dedicated tests
+        // below, alongside the sub-structures they carry
+        // (`DurationRequirement`/`DwellProgress`/`ExitTemperatureStatus`/
+        // `DwellOutcome`/`RecoveryProgress`/`DegradedRecoveryOutcome`).
         assert_eq!(
             Reason::RemainingResponsive.to_string(),
             "remaining responsive: no entry criteria satisfied"
-        );
-        assert_eq!(
-            Reason::RemainingDegraded {
-                consecutive_valid_samples: 3,
-            }
-            .to_string(),
-            "remaining degraded (3 consecutive valid samples): no recovery criteria implemented until slice 4.5"
         );
     }
 
@@ -1583,12 +1841,60 @@ mod tests {
         };
         assert_ne!(a, b);
         assert_ne!(Reason::RemainingResponsive, a);
+
+        let base_progress = RecoveryProgress {
+            consecutive_valid_samples: 1,
+            required: 2,
+            satisfied: false,
+        };
         assert_ne!(
             Reason::RemainingDegraded {
-                consecutive_valid_samples: 1
+                previous: PreviousPolicyState::Responsive,
+                progress: base_progress,
+                outcome: DegradedRecoveryOutcome::Progressed,
             },
             Reason::RemainingDegraded {
-                consecutive_valid_samples: 2
+                previous: PreviousPolicyState::Responsive,
+                progress: RecoveryProgress {
+                    consecutive_valid_samples: 2,
+                    required: 2,
+                    satisfied: true,
+                },
+                outcome: DegradedRecoveryOutcome::Progressed,
+            }
+        );
+        assert_ne!(
+            Reason::RemainingDegraded {
+                previous: PreviousPolicyState::Responsive,
+                progress: base_progress,
+                outcome: DegradedRecoveryOutcome::Progressed,
+            },
+            Reason::RemainingDegraded {
+                previous: PreviousPolicyState::Responsive,
+                progress: base_progress,
+                outcome: DegradedRecoveryOutcome::Reset { issue_count: 1 },
+            }
+        );
+        assert_ne!(
+            Reason::EnteringDegraded {
+                issue_count: 1,
+                previous: PreviousPolicyState::Responsive,
+            },
+            Reason::EnteringDegraded {
+                issue_count: 2,
+                previous: PreviousPolicyState::Responsive,
+            }
+        );
+        assert_ne!(
+            Reason::RecoveringFromDegraded {
+                consecutive_valid_samples: 2,
+                required: 2,
+                previous: PreviousPolicyState::Responsive,
+            },
+            Reason::RecoveringFromDegraded {
+                consecutive_valid_samples: 3,
+                required: 2,
+                previous: PreviousPolicyState::Responsive,
             }
         );
     }
@@ -1885,26 +2191,289 @@ mod tests {
         );
     }
 
-    #[test]
-    fn step_from_degraded_stays_degraded_and_preserves_previous_context() {
-        // Unchanged by this slice: `NoWrite` remains reserved for
-        // `Degraded` until Slice 4.5.
-        let state = PolicyState::Degraded {
-            consecutive_valid_samples: 1,
-            previous: PreviousPolicyState::Boost {
-                boost_started_at: seconds(3),
-                low_load_dwell_samples: 1,
-            },
+    /// Builds a `PolicyInput` with full, independent control over validity
+    /// (including its issue count), aggregate CPU percent, and raw APU
+    /// millidegree temperature -- used by Slice 4.5's `Degraded`-transition
+    /// tests and property tests, which (unlike `trace_input`/`boost_input`)
+    /// need to vary the invalid-sample issue count.
+    fn custom_input(
+        monotonic_ns: u64,
+        valid: bool,
+        issue_count: usize,
+        cpu_percent: Option<f64>,
+        temperature_millidegrees: Option<i64>,
+    ) -> PolicyInput {
+        let mut sample = valid_trace_sample();
+        sample.monotonic_ns = monotonic_ns;
+        sample.validity = if valid {
+            TraceValidity {
+                valid: true,
+                issues: Vec::new(),
+            }
+        } else {
+            TraceValidity {
+                valid: false,
+                issues: (0..issue_count.max(1))
+                    .map(|index| TraceIssue {
+                        category: "hwmon".into(),
+                        detail: format!("issue {index}"),
+                        context: "test".into(),
+                    })
+                    .collect(),
+            }
         };
-        let decision = step(&policy_config(), &state, &arbitrary_input());
-        assert_eq!(decision.next_state, state);
+        sample.cpu_utilization = cpu_percent.map(|percent| TraceCpuUtilization {
+            aggregate_percent: Some(percent),
+            cores: Vec::new(),
+        });
+        sample.temperatures_millicelsius =
+            temperature_millidegrees.map(|apu| [40_000, 50_000, 51_000, apu]);
+        sample.apu_rise = None;
+        PolicyInput::from_trace_sample(&sample).expect("test fixture is a valid recorded sample")
+    }
+
+    // ---- step: Degraded transitions (Slice 4.5) --------------------------
+
+    // -- enter degraded: any invalid sample, from Responsive or Boost --
+
+    #[test]
+    fn responsive_invalid_sample_enters_degraded() {
+        // Replaces the Slice 4.3/4.4 interim behavior of remaining
+        // Responsive on an invalid sample.
+        let input = custom_input(1_000_000_000, false, 2, Some(100.0), Some(90_000));
+        let decision = step(&policy_config(), &PolicyState::Responsive, &input);
+        assert_eq!(
+            decision.next_state,
+            PolicyState::Degraded {
+                consecutive_valid_samples: 0,
+                previous: PreviousPolicyState::Responsive,
+            }
+        );
+        assert_eq!(decision.disposition, WriteDisposition::NoWrite);
+        assert_eq!(
+            decision.reason,
+            Reason::EnteringDegraded {
+                issue_count: 2,
+                previous: PreviousPolicyState::Responsive,
+            }
+        );
+    }
+
+    #[test]
+    fn boost_invalid_sample_enters_degraded_preserving_started_at_and_dwell() {
+        // Replaces the Slice 4.4 interim behavior
+        // (`dwell_resets_on_invalid_sample_but_stays_in_boost`): the exact
+        // prior `boost_started_at`/`low_load_dwell_samples` are preserved on
+        // `PreviousPolicyState::Boost`, not lost.
+        let state = boost_state(5, 2);
+        let input = custom_input(1_000_000_000, false, 3, Some(0.0), Some(0));
+        let decision = step(&policy_config(), &state, &input);
+        let expected_previous = PreviousPolicyState::Boost {
+            boost_started_at: seconds(5),
+            low_load_dwell_samples: 2,
+        };
+        assert_eq!(
+            decision.next_state,
+            PolicyState::Degraded {
+                consecutive_valid_samples: 0,
+                previous: expected_previous,
+            }
+        );
+        assert_eq!(decision.disposition, WriteDisposition::NoWrite);
+        assert_eq!(
+            decision.reason,
+            Reason::EnteringDegraded {
+                issue_count: 3,
+                previous: expected_previous,
+            }
+        );
+    }
+
+    // -- remain degraded: progress below threshold, reset on invalid --
+
+    #[test]
+    fn degraded_valid_sample_below_threshold_increments_and_remains_degraded() {
+        // `policy_config()`'s `recovery_valid_samples` is 2; incrementing
+        // from 0 reaches 1, still strictly below.
+        let state = PolicyState::Degraded {
+            consecutive_valid_samples: 0,
+            previous: PreviousPolicyState::Responsive,
+        };
+        let input = custom_input(1_000_000_000, true, 0, Some(40.0), Some(50_000));
+        let decision = step(&policy_config(), &state, &input);
+        assert_eq!(
+            decision.next_state,
+            PolicyState::Degraded {
+                consecutive_valid_samples: 1,
+                previous: PreviousPolicyState::Responsive,
+            }
+        );
         assert_eq!(decision.disposition, WriteDisposition::NoWrite);
         assert_eq!(
             decision.reason,
             Reason::RemainingDegraded {
-                consecutive_valid_samples: 1,
+                previous: PreviousPolicyState::Responsive,
+                progress: RecoveryProgress {
+                    consecutive_valid_samples: 1,
+                    required: 2,
+                    satisfied: false,
+                },
+                outcome: DegradedRecoveryOutcome::Progressed,
             }
         );
+    }
+
+    #[test]
+    fn degraded_invalid_sample_resets_counter_to_zero_and_remains_degraded() {
+        let state = PolicyState::Degraded {
+            consecutive_valid_samples: 1,
+            previous: PreviousPolicyState::Responsive,
+        };
+        let input = custom_input(1_000_000_000, false, 4, None, None);
+        let decision = step(&policy_config(), &state, &input);
+        assert_eq!(
+            decision.next_state,
+            PolicyState::Degraded {
+                consecutive_valid_samples: 0,
+                previous: PreviousPolicyState::Responsive,
+            }
+        );
+        assert_eq!(decision.disposition, WriteDisposition::NoWrite);
+        assert_eq!(
+            decision.reason,
+            Reason::RemainingDegraded {
+                previous: PreviousPolicyState::Responsive,
+                progress: RecoveryProgress {
+                    consecutive_valid_samples: 0,
+                    required: 2,
+                    satisfied: false,
+                },
+                outcome: DegradedRecoveryOutcome::Reset { issue_count: 4 },
+            }
+        );
+    }
+
+    #[test]
+    fn degraded_recovery_counter_saturates_at_u32_max_without_panicking() {
+        // Mirrors `dwell_counter_saturates_at_u32_max_without_panicking`'s
+        // Slice 4.4 precedent: a state already at `u32::MAX` receiving
+        // another valid sample must not panic on overflow. Unlike Boost's
+        // dwell counter (which has no ceiling), any `recovery_valid_samples`
+        // value is a `u32` and therefore always `<= u32::MAX`, so this
+        // necessarily also recovers -- there is no way to be "at u32::MAX"
+        // and "still below threshold" simultaneously.
+        let state = PolicyState::Degraded {
+            consecutive_valid_samples: u32::MAX,
+            previous: PreviousPolicyState::Responsive,
+        };
+        let input = custom_input(1_000_000_000, true, 0, Some(5.0), Some(50_000));
+        let decision = step(&policy_config(), &state, &input);
+        assert_eq!(decision.next_state, PolicyState::Responsive);
+        assert_eq!(
+            decision.reason,
+            Reason::RecoveringFromDegraded {
+                consecutive_valid_samples: u32::MAX,
+                required: 2,
+                previous: PreviousPolicyState::Responsive,
+            }
+        );
+    }
+
+    // -- recover: inclusive threshold, always lands in Responsive --
+
+    #[test]
+    fn degraded_valid_sample_reaching_required_exactly_recovers_inclusive() {
+        // Decided rule: recovery is INCLUSIVE -- incremented ==
+        // recovery_valid_samples (2) satisfies it, mirroring every other
+        // threshold comparison in this module.
+        let state = PolicyState::Degraded {
+            consecutive_valid_samples: 1,
+            previous: PreviousPolicyState::Responsive,
+        };
+        let input = custom_input(1_000_000_000, true, 0, Some(5.0), Some(50_000));
+        let decision = step(&policy_config(), &state, &input);
+        assert_eq!(decision.next_state, PolicyState::Responsive);
+        assert_eq!(
+            decision.disposition,
+            WriteDisposition::DesiredProfile("responsive".to_owned())
+        );
+        assert_eq!(
+            decision.reason,
+            Reason::RecoveringFromDegraded {
+                consecutive_valid_samples: 2,
+                required: 2,
+                previous: PreviousPolicyState::Responsive,
+            }
+        );
+    }
+
+    #[test]
+    fn recovery_lands_in_responsive_even_on_a_hot_high_load_sample() {
+        // Decided rule: recovery ALWAYS lands in `Responsive`, never
+        // `Boost`, even when the recovering sample's own measured values
+        // (25% CPU >= policy_config()'s 20% enter threshold, 84C APU --
+        // valid_trace_sample()'s default, well above the 65C exit ceiling)
+        // would have triggered Boost entry had this been evaluated from
+        // Responsive. `step_degraded` never calls
+        // `evaluate_entry_criteria`, so this is true by construction, not
+        // by coincidence.
+        let state = PolicyState::Degraded {
+            consecutive_valid_samples: 1,
+            previous: PreviousPolicyState::Responsive,
+        };
+        let hot_high_load_input = trace_input(
+            1_000_000_000,
+            true,
+            Some(25.0),
+            Some((4_001, 1_000_000_000)),
+        );
+        let decision = step(&policy_config(), &state, &hot_high_load_input);
+        assert_eq!(decision.next_state, PolicyState::Responsive);
+        assert_eq!(
+            decision.disposition,
+            WriteDisposition::DesiredProfile("responsive".to_owned())
+        );
+        assert!(matches!(
+            decision.reason,
+            Reason::RecoveringFromDegraded { .. }
+        ));
+    }
+
+    #[test]
+    fn recovery_followed_by_boost_entry_on_the_next_sample_is_a_correct_two_step_sequence() {
+        // A DIFFERENT, later sample legitimately enters Boost from
+        // Responsive on its own merits through the ordinary Slice 4.3 entry
+        // path -- this is correct, expected behavior, not oscillation
+        // prevention working around a bug.
+        let config = policy_config();
+        let state = PolicyState::Degraded {
+            consecutive_valid_samples: 1,
+            previous: PreviousPolicyState::Responsive,
+        };
+        let recovering_input = trace_input(
+            1_000_000_000,
+            true,
+            Some(25.0),
+            Some((4_001, 1_000_000_000)),
+        );
+        let recovered = step(&config, &state, &recovering_input);
+        assert_eq!(recovered.next_state, PolicyState::Responsive);
+
+        let next_input = trace_input(
+            2_000_000_000,
+            true,
+            Some(25.0),
+            Some((4_001, 1_000_000_000)),
+        );
+        let entered = step(&config, &recovered.next_state, &next_input);
+        assert!(matches!(entered.next_state, PolicyState::Boost { .. }));
+        assert!(matches!(
+            entered.reason,
+            Reason::EnteringBoost {
+                cpu_triggered: Some(_),
+                rise_triggered: Some(_),
+            }
+        ));
     }
 
     #[test]
@@ -1945,6 +2514,7 @@ mod tests {
              exit_cpu_percent = 5.0\n\
              exit_apu_below_c = 60\n\
              exit_valid_samples = 5\n\
+             recovery_valid_samples = 4\n\
              boost_profile = \"boost\"\n";
         let document = config::parse(source).expect("valid syntax");
         let configuration: Configuration =
@@ -2216,22 +2786,33 @@ mod tests {
         ));
     }
 
-    // -- invalid samples never enter boost --
+    // -- invalid samples never enter boost: Slice 4.5 redirects them to
+    // Degraded instead (see `responsive_invalid_sample_enters_degraded`
+    // above for the dedicated Degraded-shape test) --
 
     #[test]
     fn invalid_sample_does_not_enter_boost_even_when_measurements_exceed_thresholds() {
-        // Slice 4.5 will redirect invalid samples to `Degraded` instead;
-        // until then this is an honest interim behavior, not a hidden gap:
-        // an invalid sample simply cannot enter `Boost`, even when its
-        // (untrustworthy) measured values would have triggered entry.
+        // An invalid sample simply cannot enter `Boost`, even when its
+        // (untrustworthy) measured values would have triggered entry -- it
+        // is redirected to `Degraded` instead (Slice 4.5 change; this test
+        // previously proved it stayed `Responsive`).
         let input = trace_input(1, false, Some(100.0), Some((50_000, 1_000_000_000)));
         let decision = enter_boost(&policy_config(), &input);
-        assert_eq!(decision.next_state, PolicyState::Responsive);
-        assert_eq!(decision.reason, Reason::RemainingResponsive);
         assert_eq!(
-            decision.disposition,
-            WriteDisposition::DesiredProfile("responsive".to_owned())
+            decision.next_state,
+            PolicyState::Degraded {
+                consecutive_valid_samples: 0,
+                previous: PreviousPolicyState::Responsive,
+            }
         );
+        assert_eq!(decision.disposition, WriteDisposition::NoWrite);
+        assert!(matches!(
+            decision.reason,
+            Reason::EnteringDegraded {
+                previous: PreviousPolicyState::Responsive,
+                ..
+            }
+        ));
     }
 
     // -- entry sets exact boost_started_at/dwell --
@@ -2299,6 +2880,7 @@ mod tests {
              exit_cpu_percent = 10.0\n\
              exit_apu_below_c = 65\n\
              exit_valid_samples = 3\n\
+             recovery_valid_samples = 2\n\
              boost_profile = \"boost\"\n";
         let document = config::parse(source).expect("valid syntax");
         let configuration: Configuration =
@@ -2533,29 +3115,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dwell_resets_on_invalid_sample_but_stays_in_boost() {
-        // Defensive: the sampler normally marks a sample invalid whenever
-        // any component read fails or its epoch is stale
-        // (`crate::sampler::convert_observation`,
-        // `sampler.rs::tests::classifies_invalid_components_and_never_combines_epochs`),
-        // so an invalid-but-otherwise-qualifying sample is not expected from
-        // live telemetry -- only from a crafted/recorded trace. Interim
-        // behavior (Slice 4.4): dwell resets but the state stays in `Boost`
-        // rather than moving to `Degraded`; Slice 4.5 will redirect invalid
-        // samples there instead.
-        let state = boost_state(0, 2);
-        let input = boost_input(1_000_000_000, false, Some(0.0), Some(0));
-        let decision = step(&policy_config(), &state, &input);
-        assert_eq!(decision.next_state, boost_state(0, 0));
-        let Reason::RemainingBoost { dwell_outcome, .. } = decision.reason else {
-            panic!("expected RemainingBoost, got {:?}", decision.reason);
-        };
-        assert_eq!(
-            dwell_outcome,
-            DwellOutcome::Reset(BoostDwellResetReason::InvalidSample)
-        );
-    }
+    // Slice 4.4's `dwell_resets_on_invalid_sample_but_stays_in_boost` is
+    // superseded by
+    // `boost_invalid_sample_enters_degraded_preserving_started_at_and_dwell`
+    // above (Slice 4.5): an invalid sample no longer resets dwell and stays
+    // in `Boost` -- it now transitions straight to `Degraded`.
 
     #[test]
     fn dwell_counter_saturates_at_u32_max_without_panicking() {
@@ -2775,10 +3339,8 @@ mod tests {
 
     #[test]
     fn boost_dwell_reset_reason_golden_encoding_for_every_variant() {
-        assert_eq!(
-            BoostDwellResetReason::InvalidSample.to_string(),
-            "sample invalid"
-        );
+        // No `InvalidSample` variant (Slice 4.5 change): see this module's
+        // "Degraded transitions" doc section.
         assert_eq!(
             BoostDwellResetReason::MissingCpu.to_string(),
             "cpu measurement missing"
@@ -2914,5 +3476,279 @@ mod tests {
         // samples, not rose; this must never compare as "at least" any
         // non-negative threshold, however small.
         assert!(!policy_apu_rise(-1, 1_000_000_000).is_at_least_millidegrees_per_second(0));
+    }
+
+    // ---- golden encodings: RecoveryProgress/DegradedRecoveryOutcome and
+    // the composed EnteringDegraded/RemainingDegraded/RecoveringFromDegraded
+    // Reason variants (Slice 4.5) --------------------------------------
+
+    #[test]
+    fn recovery_progress_golden_encoding() {
+        assert_eq!(
+            RecoveryProgress {
+                consecutive_valid_samples: 1,
+                required: 2,
+                satisfied: false,
+            }
+            .to_string(),
+            "1/2 consecutive valid samples: false"
+        );
+        assert_eq!(
+            RecoveryProgress {
+                consecutive_valid_samples: 2,
+                required: 2,
+                satisfied: true,
+            }
+            .to_string(),
+            "2/2 consecutive valid samples: true"
+        );
+    }
+
+    #[test]
+    fn degraded_recovery_outcome_golden_encoding_for_every_variant() {
+        assert_eq!(
+            DegradedRecoveryOutcome::Progressed.to_string(),
+            "counter incremented"
+        );
+        assert_eq!(
+            DegradedRecoveryOutcome::Reset { issue_count: 3 }.to_string(),
+            "counter reset (3 issues)"
+        );
+    }
+
+    #[test]
+    fn entering_degraded_reason_golden_encoding() {
+        assert_eq!(
+            Reason::EnteringDegraded {
+                issue_count: 2,
+                previous: PreviousPolicyState::Responsive,
+            }
+            .to_string(),
+            "entering degraded (from responsive, 2 issues)"
+        );
+        assert_eq!(
+            Reason::EnteringDegraded {
+                issue_count: 1,
+                previous: PreviousPolicyState::Boost {
+                    boost_started_at: seconds(3),
+                    low_load_dwell_samples: 2,
+                },
+            }
+            .to_string(),
+            "entering degraded (from boost, 1 issues)"
+        );
+    }
+
+    #[test]
+    fn remaining_degraded_reason_golden_encoding_for_every_outcome() {
+        assert_eq!(
+            Reason::RemainingDegraded {
+                previous: PreviousPolicyState::Responsive,
+                progress: RecoveryProgress {
+                    consecutive_valid_samples: 1,
+                    required: 2,
+                    satisfied: false,
+                },
+                outcome: DegradedRecoveryOutcome::Progressed,
+            }
+            .to_string(),
+            "remaining degraded (previously responsive, 1/2 consecutive valid samples: false, counter incremented)"
+        );
+        assert_eq!(
+            Reason::RemainingDegraded {
+                previous: PreviousPolicyState::Responsive,
+                progress: RecoveryProgress {
+                    consecutive_valid_samples: 0,
+                    required: 2,
+                    satisfied: false,
+                },
+                outcome: DegradedRecoveryOutcome::Reset { issue_count: 4 },
+            }
+            .to_string(),
+            "remaining degraded (previously responsive, 0/2 consecutive valid samples: false, counter reset (4 issues))"
+        );
+    }
+
+    #[test]
+    fn recovering_from_degraded_reason_golden_encoding() {
+        assert_eq!(
+            Reason::RecoveringFromDegraded {
+                consecutive_valid_samples: 2,
+                required: 2,
+                previous: PreviousPolicyState::Boost {
+                    boost_started_at: seconds(3),
+                    low_load_dwell_samples: 2,
+                },
+            }
+            .to_string(),
+            "recovering from degraded (previously boost, 2/2 consecutive valid samples)"
+        );
+    }
+
+    // ---- property tests (Slice 4.5): bounded, deterministic exhaustion
+    // over every state, mirroring cpu.rs's
+    // `property_every_accepted_monotonic_counter_pair_is_finite_and_in_range`
+    // bounded-nested-loop precedent -------------------------------------
+
+    /// Every `PolicyState` this module's property tests exercise: plain
+    /// `Responsive`, a small bounded set of `Boost` shapes, and a small
+    /// bounded set of `Degraded` shapes (covering both `previous` variants).
+    /// Kept as a `Vec` (not an iterator chain) so both property tests below
+    /// share the exact same bounded grid.
+    fn property_test_states() -> Vec<PolicyState> {
+        let mut states = vec![PolicyState::Responsive];
+        for boost_started_at_seconds in [0_u64, 5, 100] {
+            for low_load_dwell_samples in [0_u32, 2, 5] {
+                states.push(boost_state(
+                    boost_started_at_seconds,
+                    low_load_dwell_samples,
+                ));
+            }
+        }
+        for consecutive_valid_samples in [0_u32, 1, 5] {
+            for previous in [
+                PreviousPolicyState::Responsive,
+                PreviousPolicyState::Boost {
+                    boost_started_at: seconds(2),
+                    low_load_dwell_samples: 1,
+                },
+            ] {
+                states.push(PolicyState::Degraded {
+                    consecutive_valid_samples,
+                    previous,
+                });
+            }
+        }
+        states
+    }
+
+    #[test]
+    fn property_every_degraded_decision_suppresses_writes() {
+        // For a bounded grid of every state x every invalid-sample shape
+        // (varying issue count, timestamp, and which measurements are
+        // present/missing), `step` always yields `WriteDisposition::NoWrite`
+        // and a `Degraded` next_state -- pinning design §14's "no writes are
+        // permitted" invariant against future regressions, not just the
+        // specific cases the other tests above happen to cover.
+        let config = policy_config();
+        let states = property_test_states();
+        let mut cases = 0;
+        for state in &states {
+            for monotonic_ns in [0_u64, 1_000_000_000, 5_000_000_000] {
+                for issue_count in [1_usize, 2, 3] {
+                    for cpu_percent in [None, Some(50.0)] {
+                        for temperature_millidegrees in [None, Some(90_000)] {
+                            let input = custom_input(
+                                monotonic_ns,
+                                false,
+                                issue_count,
+                                cpu_percent,
+                                temperature_millidegrees,
+                            );
+                            let decision = step(&config, state, &input);
+                            assert_eq!(
+                                decision.disposition,
+                                WriteDisposition::NoWrite,
+                                "state {state:?} sample {input:?} unexpectedly requested a write"
+                            );
+                            assert!(
+                                matches!(decision.next_state, PolicyState::Degraded { .. }),
+                                "state {state:?} sample {input:?} unexpectedly did not degrade: {:?}",
+                                decision.next_state
+                            );
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, states.len() * 3 * 3 * 2 * 2);
+    }
+
+    #[test]
+    fn property_every_desired_profile_is_at_least_as_aggressive_as_baseline() {
+        // For a bounded grid of every state x every sample (valid, spanning
+        // the entry/exit threshold boundaries, and invalid), whenever the
+        // decision's disposition names a desired profile, resolving that
+        // name against the validated test `Configuration` yields a profile
+        // at least as aggressive as the baseline. Trivially true today
+        // (only baseline/boost names are ever emitted, and `config::validate`
+        // already proves `boost_profile` satisfies this), but this pins the
+        // invariant against a future regression that emits a
+        // less-aggressive name.
+        let config = policy_config();
+        let document = config::parse(
+            "version = 1\n\
+             baseline_profile = \"responsive\"\n\
+             \n\
+             [profiles.responsive.apu]\n\
+             fan_off_c = 55\n\
+             fan_max_c = 85\n\
+             \n\
+             [profiles.boost.apu]\n\
+             fan_off_c = 50\n\
+             fan_max_c = 80\n\
+             \n\
+             [policy]\n\
+             sample_interval_ms = 1000\n\
+             enter_cpu_percent = 20.0\n\
+             enter_apu_rise_c_per_second = 4.0\n\
+             minimum_boost_seconds = 5\n\
+             exit_cpu_percent = 10.0\n\
+             exit_apu_below_c = 65\n\
+             exit_valid_samples = 3\n\
+             recovery_valid_samples = 2\n\
+             boost_profile = \"boost\"\n",
+        )
+        .expect("valid syntax");
+        let configuration: Configuration =
+            config::validate(&document, &direct_apu_profile_policy()).expect("valid semantics");
+        let baseline = configuration.baseline_profile();
+
+        let states = property_test_states();
+        let mut desired_profile_cases = 0;
+        for state in &states {
+            for cpu_percent in [
+                None,
+                Some(9.999),
+                Some(10.0),
+                Some(19.999),
+                Some(20.0),
+                Some(25.0),
+            ] {
+                for temperature_millidegrees in [None, Some(64_999), Some(65_000), Some(90_000)] {
+                    for valid in [true, false] {
+                        let input = custom_input(
+                            1_000_000_000,
+                            valid,
+                            1,
+                            cpu_percent,
+                            temperature_millidegrees,
+                        );
+                        let decision = step(&config, state, &input);
+                        if let WriteDisposition::DesiredProfile(name) = &decision.disposition {
+                            let (_, profile) = configuration
+                                .profiles()
+                                .iter()
+                                .find(|(profile_name, _)| profile_name == name)
+                                .unwrap_or_else(|| {
+                                    panic!("desired profile `{name}` does not resolve against the validated configuration")
+                                });
+                            assert!(
+                                profile.is_at_least_as_aggressive_as(baseline),
+                                "state {state:?} sample {input:?} desired profile `{name}` is not at least as aggressive as the baseline"
+                            );
+                            desired_profile_cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // At least one case per state actually exercised a desired-profile
+        // disposition (every state does, since Responsive/Boost are always
+        // declarative and Degraded recovers on some of the valid samples
+        // above) -- guards against the grid vacuously passing because no
+        // branch of the `if let` was ever taken.
+        assert!(desired_profile_cases > 0);
     }
 }

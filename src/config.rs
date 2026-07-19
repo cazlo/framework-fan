@@ -61,20 +61,29 @@
 //! `None`. When present, both are fully validated: `stop_behavior` must be
 //! the single supported string `"baseline"`
 //! ([`SemanticViolation::UnsupportedStopBehavior`] otherwise), and every one
-//! of `[policy]`'s eight fields (`sample_interval_ms`, `enter_cpu_percent`,
+//! of `[policy]`'s nine fields (`sample_interval_ms`, `enter_cpu_percent`,
 //! `enter_apu_rise_c_per_second`, `minimum_boost_seconds`,
-//! `exit_cpu_percent`, `exit_apu_below_c`, `exit_valid_samples`, and
-//! `boost_profile`) is required and independently validated -- there is no
-//! compiled-in fallback for design §15's candidate default numbers. Cross-
-//! field checks additionally require `exit_cpu_percent` strictly below
-//! `enter_cpu_percent`, and `exit_apu_below_c` strictly below the resolved
-//! `boost_profile`'s `fan_max_c`. `boost_profile` (a design §15 amendment
-//! this slice adds; see `docs/design.md` §15 and
+//! `exit_cpu_percent`, `exit_apu_below_c`, `exit_valid_samples`,
+//! `recovery_valid_samples`, and `boost_profile`) is required and
+//! independently validated -- there is no compiled-in fallback for design
+//! §15's candidate default numbers. Cross-field checks additionally require
+//! `exit_cpu_percent` strictly below `enter_cpu_percent`, and
+//! `exit_apu_below_c` strictly below the resolved `boost_profile`'s
+//! `fan_max_c`. `boost_profile` (a design §15 amendment this slice adds; see
+//! `docs/design.md` §15 and
 //! `docs/impl-log/phase-4-policy-daemon.md`'s Slice 4.1 completion evidence)
 //! names the profile applied while boosting, resolved against `profiles`
 //! exactly like `baseline_profile`, and is subject to the same
 //! [`Profile::is_at_least_as_aggressive_as`] baseline invariant every
-//! non-baseline profile already satisfies.
+//! non-baseline profile already satisfies. `recovery_valid_samples` (a
+//! design §15 amendment made during Phase 4 Slice 4.5's implementation, see
+//! `docs/impl-log/phase-4-policy-daemon.md`'s Slice 4.5 completion evidence)
+//! is the number of consecutive fully valid samples the reducer requires
+//! before `Degraded` recovers to `Responsive`; it is deliberately a
+//! separate field from `exit_valid_samples` (`Boost`'s low-load dwell
+//! count) rather than reusing it, since the two numbers govern unrelated
+//! transitions and conflating them would make either untunable
+//! independently of the other.
 //!
 //! # Reuse of the profile domain
 //!
@@ -741,8 +750,8 @@ pub enum SemanticViolation {
         value: i64,
     },
     /// A `[policy]` integer field did not fit the narrower integer range it
-    /// requires (`u32` for `exit_valid_samples`, `i32` for
-    /// `exit_apu_below_c`'s [`Celsius`] representation).
+    /// requires (`u32` for `exit_valid_samples`/`recovery_valid_samples`,
+    /// `i32` for `exit_apu_below_c`'s [`Celsius`] representation).
     PolicyIntegerOverflow {
         /// The policy field name.
         field: &'static str,
@@ -1039,6 +1048,7 @@ pub struct PolicyConfig {
     exit_cpu_percent: CpuUtilization,
     exit_apu_below_c: Celsius,
     exit_valid_samples: u32,
+    recovery_valid_samples: u32,
     boost_profile: String,
     baseline_profile: String,
 }
@@ -1095,6 +1105,15 @@ impl PolicyConfig {
     #[must_use]
     pub const fn exit_valid_samples(&self) -> u32 {
         self.exit_valid_samples
+    }
+
+    /// Returns the configured number of consecutive fully valid samples
+    /// required for `Degraded` to recover to `Responsive` (Phase 4 Slice
+    /// 4.5). Deliberately a distinct field from [`Self::exit_valid_samples`]
+    /// (see this type's own doc comment).
+    #[must_use]
+    pub const fn recovery_valid_samples(&self) -> u32 {
+        self.recovery_valid_samples
     }
 
     /// Returns the name of the profile applied while boosting.
@@ -1181,7 +1200,7 @@ const TOP_LEVEL_KEYS: [&str; 5] = [
     "policy",
 ];
 const APU_KEYS: [&str; 2] = ["fan_off_c", "fan_max_c"];
-const POLICY_KEYS: [&str; 8] = [
+const POLICY_KEYS: [&str; 9] = [
     "sample_interval_ms",
     "enter_cpu_percent",
     "enter_apu_rise_c_per_second",
@@ -1189,6 +1208,7 @@ const POLICY_KEYS: [&str; 8] = [
     "exit_cpu_percent",
     "exit_apu_below_c",
     "exit_valid_samples",
+    "recovery_valid_samples",
     "boost_profile",
 ];
 
@@ -1481,6 +1501,8 @@ fn validate_policy_fields(
     let exit_cpu_percent = read_policy_percent("exit_cpu_percent", table, violations);
     let exit_apu_below_c = read_policy_celsius("exit_apu_below_c", table, violations);
     let exit_valid_samples = read_policy_positive_count("exit_valid_samples", table, violations);
+    let recovery_valid_samples =
+        read_policy_positive_count("recovery_valid_samples", table, violations);
     let boost_profile = read_boost_profile(table, profiles, violations);
     let baseline_profile_name = baseline_name.and_then(|name| {
         profiles
@@ -1522,6 +1544,7 @@ fn validate_policy_fields(
         exit_cpu_percent: exit_cpu_percent?,
         exit_apu_below_c: exit_apu_below_c?,
         exit_valid_samples: exit_valid_samples?,
+        recovery_valid_samples: recovery_valid_samples?,
         boost_profile: boost_profile?.0,
         baseline_profile: baseline_profile_name?,
     })
@@ -2493,6 +2516,7 @@ enter_cpu_percent = 20.0
          exit_cpu_percent = 10.0\n\
          exit_apu_below_c = 65\n\
          exit_valid_samples = 3\n\
+         recovery_valid_samples = 2\n\
          boost_profile = \"boost\"\n"
     }
 
@@ -2531,6 +2555,7 @@ enter_cpu_percent = 20.0
         );
         assert_eq!(policy_config.exit_apu_below_c(), celsius(65));
         assert_eq!(policy_config.exit_valid_samples(), 3);
+        assert_eq!(policy_config.recovery_valid_samples(), 2);
         assert_eq!(policy_config.boost_profile_name(), "boost");
         assert_eq!(policy_config.baseline_profile_name(), "responsive");
         assert_eq!(
@@ -3097,11 +3122,12 @@ enter_cpu_percent = 20.0
 
     // ---- Policy tests ----------------------------------------------------
 
-    /// The eight `[policy]` fields (design §15, plus this slice's
-    /// `boost_profile` amendment) as literal `key = value` lines, in the
-    /// documented order, so per-field missing/wrong-type/boundary cases can
-    /// swap one line at a time instead of restating the whole table.
-    fn policy_field_lines() -> [(&'static str, &'static str); 8] {
+    /// The nine `[policy]` fields (design §15, plus this slice's
+    /// `boost_profile`/`recovery_valid_samples` amendments) as literal
+    /// `key = value` lines, in the documented order, so per-field
+    /// missing/wrong-type/boundary cases can swap one line at a time
+    /// instead of restating the whole table.
+    fn policy_field_lines() -> [(&'static str, &'static str); 9] {
         [
             ("sample_interval_ms", "sample_interval_ms = 1000"),
             ("enter_cpu_percent", "enter_cpu_percent = 20.0"),
@@ -3113,6 +3139,7 @@ enter_cpu_percent = 20.0
             ("exit_cpu_percent", "exit_cpu_percent = 10.0"),
             ("exit_apu_below_c", "exit_apu_below_c = 65"),
             ("exit_valid_samples", "exit_valid_samples = 3"),
+            ("recovery_valid_samples", "recovery_valid_samples = 2"),
             ("boost_profile", "boost_profile = \"boost\""),
         ]
     }
@@ -3231,7 +3258,7 @@ enter_cpu_percent = 20.0
 
     #[test]
     fn wrong_type_is_reported_for_every_policy_field() {
-        let cases: [(&str, &str, ValueKind); 8] = [
+        let cases: [(&str, &str, ValueKind); 9] = [
             (
                 "sample_interval_ms",
                 "sample_interval_ms = \"soon\"",
@@ -3265,6 +3292,11 @@ enter_cpu_percent = 20.0
             (
                 "exit_valid_samples",
                 "exit_valid_samples = \"three\"",
+                ValueKind::Integer,
+            ),
+            (
+                "recovery_valid_samples",
+                "recovery_valid_samples = \"two\"",
                 ValueKind::Integer,
             ),
             ("boost_profile", "boost_profile = 1", ValueKind::String),
@@ -3376,6 +3408,39 @@ enter_cpu_percent = 20.0
         assert!(
             violations.contains(&SemanticViolation::PolicyIntegerOverflow {
                 field: "exit_valid_samples",
+                value: 4_294_967_296,
+            })
+        );
+    }
+
+    #[test]
+    fn recovery_valid_samples_zero_is_rejected() {
+        let violations = policy_violations_with_field_line("recovery_valid_samples = 0");
+        assert!(
+            violations.contains(&SemanticViolation::PolicyNonPositiveValue {
+                field: "recovery_valid_samples",
+                value: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn recovery_valid_samples_negative_is_rejected() {
+        let violations = policy_violations_with_field_line("recovery_valid_samples = -2");
+        assert!(
+            violations.contains(&SemanticViolation::PolicyNonPositiveValue {
+                field: "recovery_valid_samples",
+                value: -2,
+            })
+        );
+    }
+
+    #[test]
+    fn recovery_valid_samples_overflowing_u32_is_rejected() {
+        let violations = policy_violations_with_field_line("recovery_valid_samples = 4294967296");
+        assert!(
+            violations.contains(&SemanticViolation::PolicyIntegerOverflow {
+                field: "recovery_valid_samples",
                 value: 4_294_967_296,
             })
         );
@@ -3591,6 +3656,7 @@ enter_cpu_percent = 20.0
                        exit_cpu_percent = 10.0\n\
                        exit_apu_below_c = 65\n\
                        exit_valid_samples = 3\n\
+                       recovery_valid_samples = 2\n\
                        boost_profile = \"gentle\"\n";
         let document = parse(source).unwrap();
         let violations = validate(&document, &policy()).unwrap_err();
@@ -3616,6 +3682,7 @@ enter_cpu_percent = 20.0
                        exit_cpu_percent = 10.0\n\
                        exit_apu_below_c = 65\n\
                        exit_valid_samples = 3\n\
+                       recovery_valid_samples = 2\n\
                        boost_profile = \"responsive\"\n";
         let document = parse(source).unwrap();
         let configuration = validate(&document, &policy()).unwrap();

@@ -519,6 +519,7 @@ minimum_boost_seconds = 5
 exit_cpu_percent = 10.0
 exit_apu_below_c = 65
 exit_valid_samples = 3
+recovery_valid_samples = 2
 boost_profile = "boost"
 ```
 
@@ -556,6 +557,17 @@ type already uses, never a float-rounded degrees-per-second ratio, so the
 configured threshold itself must already be an exact integer number of
 millidegrees per second (e.g. `4.0` is accepted; `0.0001` and `4.001` are
 rejected).
+
+`policy.recovery_valid_samples` (an amendment made during Slice 4.5's
+implementation, recorded in `docs/impl-log/phase-4-policy-daemon.md`'s
+Slice 4.5 completion evidence) is the number of consecutive fully valid
+samples the reducer (§14) requires before `Degraded` recovers to
+`Responsive`. It is a field distinct from `policy.exit_valid_samples`
+(`Boost`'s low-load dwell requirement): the two counters govern different
+transitions under different criteria -- dwell counts low-load-and-cool
+samples while boosting, recovery counts any fully valid sample while
+degraded, regardless of load or temperature -- so reusing one number for
+both would make either untunable without also retuning the other.
 
 The initial implementation supports only the direct APU sensor. Other sensor
 curves require an explicit design amendment and dedicated measurements.

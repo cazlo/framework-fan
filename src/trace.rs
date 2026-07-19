@@ -141,6 +141,10 @@ impl ConfigurationDigest {
                 &policy.exit_apu_below_c().get().to_le_bytes(),
             );
             put_field(&mut canonical, &policy.exit_valid_samples().to_le_bytes());
+            put_field(
+                &mut canonical,
+                &policy.recovery_valid_samples().to_le_bytes(),
+            );
             put_field(&mut canonical, policy.boost_profile_name().as_bytes());
         }
         Self(format!("fnv1a64:{:016x}", fnv1a64(&canonical)))
@@ -2004,6 +2008,7 @@ mod tests {
          exit_cpu_percent = 10.0\n\
          exit_apu_below_c = 65\n\
          exit_valid_samples = 3\n\
+         recovery_valid_samples = 2\n\
          boost_profile = \"boost\"\n"
             .to_owned()
     }
@@ -2065,6 +2070,7 @@ mod tests {
             ("exit_cpu_percent = 10.0", "exit_cpu_percent = 9.0"),
             ("exit_apu_below_c = 65", "exit_apu_below_c = 64"),
             ("exit_valid_samples = 3", "exit_valid_samples = 4"),
+            ("recovery_valid_samples = 2", "recovery_valid_samples = 3"),
             // `boost_profile` must still resolve to a declared profile at
             // least as aggressive as the baseline; `responsive` (the
             // baseline itself) qualifies trivially.
@@ -2106,6 +2112,7 @@ mod tests {
              \n\
              [policy]\n\
              boost_profile = \"boost\"\n\
+             recovery_valid_samples = 2\n\
              exit_valid_samples = 3\n\
              exit_apu_below_c = 65\n\
              exit_cpu_percent = 10.0\n\

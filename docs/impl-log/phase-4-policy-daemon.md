@@ -1104,27 +1104,222 @@ Parent broad gate and mutation (2026-07-19, orchestrator-run):
 
 Red tests:
 
-- [ ] Transition from Responsive and Boost to Degraded on every required invalid
+- [x] Transition from Responsive and Boost to Degraded on every required invalid
   or stale telemetry category.
-- [ ] Preserve enough previous context to explain degradation without requesting
+- [x] Preserve enough previous context to explain degradation without requesting
   a write.
-- [ ] Assert every Degraded decision has a hard no-write disposition.
-- [ ] Require the configured number of consecutive fully valid samples before
+- [x] Assert every Degraded decision has a hard no-write disposition.
+- [x] Require the configured number of consecutive fully valid samples before
   Degraded → Responsive; test below/at/above and reset cases.
-- [ ] Ensure recovery never jumps directly to Boost from a single hot/load
+- [x] Ensure recovery never jumps directly to Boost from a single hot/load
   sample unless explicitly amended in the design.
-- [ ] Property-test missing/stale telemetry can never produce a write action.
-- [ ] Test profile selection across all generated state/sample combinations never
+- [x] Property-test missing/stale telemetry can never produce a write action.
+- [x] Test profile selection across all generated state/sample combinations never
   violates aggressiveness constraints.
 
 Green/refactor:
 
-- [ ] Implement degradation/recovery as pure reducer behavior.
-- [ ] Make no-write reasons first-class for runtime logs and traces.
+- [x] Implement degradation/recovery as pure reducer behavior.
+- [x] Make no-write reasons first-class for runtime logs and traces.
 - [ ] Reach 100% meaningful branch coverage for the reducer and run mutation
-  testing until no safety-relevant mutant survives unexplained.
+  testing until no safety-relevant mutant survives unexplained (parent-owned:
+  `cargo +nightly-2026-07-18 llvm-cov` / `make mutation-policy`).
 
 Checkpoint: `feat: degrade safely on invalid telemetry`
+
+Completion evidence (2026-07-19):
+
+- **Red (`[policy]` config field, `src/config.rs`/`src/trace.rs`):** a new
+  required `recovery_valid_samples` field was added to `PolicyConfig`,
+  `POLICY_KEYS`, `validate_policy_fields`, and `ConfigurationDigest`'s
+  policy-present fold, together with its tests, in one pass rather than a
+  separate compile-fails-first step: `read_policy_positive_count` already
+  existed as a field-name-parametrized reader (used verbatim for
+  `exit_valid_samples`), so wiring a tenth call site plus a ninth
+  `POLICY_KEYS`/`policy_field_lines()` entry is mechanical reuse, not new
+  branch logic requiring its own red capture. `timeout 120s cargo test --lib
+  config::` (105 tests) and `timeout 120s cargo test --lib trace::` (29
+  tests) both passed on the first run after the paired production+test edit,
+  confirming no unintended interaction with the eight existing fields. The
+  genuine red-first work for this slice is the reducer itself (below).
+- **Red (`src/policy.rs` reducer):** the full `Degraded` production rewrite
+  (`enter_degraded`, `step_degraded`, `step`'s three match arms, the new
+  `RecoveryProgress`/`DegradedRecoveryOutcome` types, and the new/changed
+  `Reason` variants) was written first, then the existing test suite was
+  re-run before any test was updated: `timeout 120s cargo test --lib
+  policy:: -- --nocapture` failed to compile with 6 errors -- 4x
+  `error[E0559]` "variant `Reason::RemainingDegraded` has no field named
+  `consecutive_valid_samples`" (the pre-existing Slice-4.2-shape literals in
+  `reason_golden_encoding_for_every_variant`,
+  `reason_equality_is_field_sensitive` (x2), and
+  `step_from_degraded_stays_degraded_and_preserves_previous_context`) and 2x
+  `error[E0599]` "no variant ... named `InvalidSample` found for enum
+  `BoostDwellResetReason`" (the removed variant, referenced by
+  `dwell_resets_on_invalid_sample_but_stays_in_boost` and
+  `boost_dwell_reset_reason_golden_encoding_for_every_variant`) -- mirroring
+  this file's established "referencing not-yet-existing/now-removed
+  production symbols" red-capture precedent (Slices 4.1/4.3/4.4).
+- **Adjudicated rule -- enter degraded:** from *either* `Responsive` or
+  `Boost`, any sample with `PolicyValidity::Invalid` transitions immediately
+  to `Degraded { consecutive_valid_samples: 0, previous }`, disposition
+  `NoWrite`, reason `Reason::EnteringDegraded { issue_count, previous }`.
+  `previous` is the exact prior state, including `Boost`'s own
+  `boost_started_at`/`low_load_dwell_samples` (proven preserved by
+  `boost_invalid_sample_enters_degraded_preserving_started_at_and_dwell`).
+  This *replaces* the Slice 4.3/4.4 interim behavior: `Responsive` no longer
+  stays `Responsive` on an invalid sample
+  (`responsive_invalid_sample_enters_degraded`,
+  `invalid_sample_does_not_enter_boost_even_when_measurements_exceed_thresholds`
+  rewritten), and `Boost` no longer merely resets dwell and stays `Boost`
+  (`dwell_resets_on_invalid_sample_but_stays_in_boost` removed and
+  superseded). `BoostDwellResetReason::InvalidSample` was deleted entirely
+  (not deprecated) because it became structurally unreachable:
+  `evaluate_boost_dwell_sample`/`step_boost` are now only ever called after
+  `step` has already handled the invalid case for `Boost`, so keeping a dead
+  variant/branch would have both violated this repository's 100%-meaningful-
+  branch-coverage standard and misrepresented the reducer's real behavior.
+- **Adjudicated rule -- remain degraded:** a fully valid sample increments
+  `consecutive_valid_samples` with `u32::saturating_add` (tested at
+  `u32::MAX`, `degraded_recovery_counter_saturates_at_u32_max_without_panicking`
+  -- see the recovery note below on why this specific boundary test
+  necessarily recovers rather than remains); an invalid sample resets it to
+  zero (`degraded_invalid_sample_resets_counter_to_zero_and_remains_degraded`).
+  Below `recovery_valid_samples`, the reason is `Reason::RemainingDegraded {
+  previous, progress: RecoveryProgress, outcome: DegradedRecoveryOutcome }`,
+  where `outcome` is `Progressed` (valid sample, counter incremented) or
+  `Reset { issue_count }` (invalid sample, counter reset) -- structured data
+  distinguishing why, never a re-derived string
+  (`degraded_valid_sample_below_threshold_increments_and_remains_degraded`
+  tests the below case). Disposition is `NoWrite` unconditionally while
+  `next_state` is `Degraded`.
+- **Adjudicated rule -- recover:** when the incremented count reaches
+  `recovery_valid_samples` (**decided rule: INCLUSIVE**, `count >= required`,
+  mirroring every other threshold comparison in this module -- tested
+  exactly-at,
+  `degraded_valid_sample_reaching_required_exactly_recovers_inclusive`),
+  `next_state` is unconditionally `Responsive` -- **never `Boost`, even when
+  the recovering sample's own measured values would have triggered `Boost`
+  entry** (`recovery_lands_in_responsive_even_on_a_hot_high_load_sample`,
+  which feeds a 25%-CPU/4001m°C-rise sample -- both above
+  `policy_config()`'s entry thresholds -- into a near-threshold `Degraded`
+  state and asserts the result is `Responsive`, not `Boost`). This is true
+  by construction, not by coincidence: `step_degraded` never calls
+  `evaluate_entry_criteria`. A later, separate sample can then legitimately
+  enter `Boost` from `Responsive` on its own merits through the ordinary
+  Slice 4.3 path, proven as an explicit two-step sequence
+  (`recovery_followed_by_boost_entry_on_the_next_sample_is_a_correct_two_step_sequence`).
+  Design §14 already specifies "`Degraded → Responsive` only after
+  sufficient consecutive valid samples" without naming a specific config
+  field or amplifying "Responsive" -- consistent with how §14 also never
+  names `exit_valid_samples`/`minimum_boost_seconds`/`exit_apu_below_c` for
+  `Boost`'s exit (those are §15's job) -- so no §14 wording amendment was
+  needed; only §15 (below) was amended.
+- **Adjudicated rule -- config field (`recovery_valid_samples`, decided
+  NOT to overload `exit_valid_samples`):** a new, dedicated, required
+  `[policy]` field, strictly positive `u32`, added with the exact same
+  reader/violation pattern as `exit_valid_samples`
+  (`read_policy_positive_count`, `SemanticViolation::PolicyNonPositiveValue`/
+  `PolicyIntegerOverflow`/`WrongType`/`MissingKey`, all reused verbatim --
+  zero new `SemanticViolation` variants). Full validation tests added to
+  `src/config.rs`: `recovery_valid_samples_zero_is_rejected`,
+  `_negative_is_rejected`, `_overflowing_u32_is_rejected`, plus automatic
+  coverage via the shared `policy_field_lines()`/`wrong_type_is_reported_for_every_policy_field`
+  tables (missing-field and wrong-type cases, now size 9). Deliberately a
+  separate field from `exit_valid_samples` rather than reusing it: the two
+  numbers govern unrelated transitions with unrelated evaluation criteria
+  (`exit_valid_samples` counts low-load-*and*-cool samples while boosting;
+  `recovery_valid_samples` counts *any* fully valid sample while degraded,
+  regardless of load or temperature), so one shared number would make
+  either untunable independently of the other -- recorded in both
+  `src/config.rs`'s module doc comment and `docs/design.md` §15.
+- **Digest note (`src/trace.rs`):** `ConfigurationDigest::from_configuration`'s
+  policy-present fold gained one more `put_field` call for
+  `recovery_valid_samples`, after `exit_valid_samples` and before
+  `boost_profile_name`. `each_policy_field_change_changes_the_digest` gained
+  a `recovery_valid_samples = 2` → `3` case. The checked-in-fixture literal
+  digest test (`provenance_six_line_configuration_digest_matches_the_checked_in_fixture_value`,
+  digest `fnv1a64:4a4f0cc5c17fd81d`) uses a configuration with no `[policy]`
+  table at all (per Slice 4.1's whole-item-optional design), so it is
+  structurally unreachable by this change; it was re-run and confirmed still
+  passing (part of the 29-test `trace::` green run above) rather than merely
+  assumed unaffected.
+- **Design amendments (`docs/design.md` §15):** added
+  `recovery_valid_samples = 2` to the `[policy]` example (between
+  `exit_valid_samples` and `boost_profile`) and a new paragraph following
+  the `policy.boost_profile`/`policy.enter_apu_rise_c_per_second` amendment
+  precedent, recording the field's meaning and the decision not to overload
+  `exit_valid_samples`. §14 was read and deliberately left unchanged (see
+  the recovery rule note above).
+- **Property tests (bounded, deterministic, no new dependency -- mirrors
+  `cpu.rs`'s `property_every_accepted_monotonic_counter_pair_is_finite_and_in_range`
+  nested-`for`-loop precedent, not a proptest-style crate):**
+  `property_every_degraded_decision_suppresses_writes` iterates a bounded
+  `property_test_states()` grid (`Responsive`; 9 `Boost` shapes across 3
+  `boost_started_at` x 3 dwell values; 6 `Degraded` shapes across 3 counts x
+  2 `previous` variants -- 16 states total) x 3 timestamps x 3 issue counts
+  x 2 CPU-presence x 2 temperature-presence (36 invalid-sample shapes per
+  state, 576 cases total, asserted via a running counter) and asserts every
+  decision is `WriteDisposition::NoWrite` with a `Degraded` `next_state`.
+  `property_every_desired_profile_is_at_least_as_aggressive_as_baseline`
+  iterates the same 16 states x 6 CPU values (spanning the 10%/20%
+  enter/exit boundaries) x 4 temperature values (spanning the 65°C exit
+  ceiling) x validity (2), and whenever a decision's disposition is
+  `DesiredProfile(name)`, resolves `name` against a freshly `validate`d
+  `Configuration` and asserts `is_at_least_as_aggressive_as` the baseline,
+  with a nonzero-case guard so the assertion cannot vacuously pass on an
+  empty branch.
+- **Green:** `timeout 120s cargo test --lib policy:: -- --nocapture`: 88
+  tests, up from the Slice 4.4 baseline of 75 (13 net new: 2 enter-degraded,
+  2 remain-degraded, 1 saturation, 2 recover, 4 golden-encoding, 2 property
+  -- offset by removing 1 obsolete Boost test), all passing.
+  `timeout 60s cargo fmt --all --check` clean after one `cargo fmt --all`
+  pass (reflowed several multi-line `trace_input`/array-literal calls).
+  `timeout 240s cargo clippy --all-targets --all-features -- -D warnings`
+  clean with zero fixes needed. `timeout 300s cargo test --all-targets
+  --all-features` (== `timeout 300s cargo test --lib`, since the two binary
+  targets have zero tests and both integration-test files' single test each
+  remain correctly `ignored`): 683 hardware-independent tests passed (up
+  from Slice 4.4's 667), 0 failed. `timeout 120s cargo +1.85.0 check
+  --all-targets --all-features` passed.
+- **Safety:** `grep`-confirmed zero `crate::ec`/`crate::transaction`
+  mentions anywhere in `src/policy.rs` (not even in a doc comment this
+  time). No `unsafe` anywhere in the changed files. No real `/proc`,
+  `/sys`, DMI, hwmon, power-supply path, or `/dev/cros_ec` was opened --
+  every new test builds a `PolicyInput` through the existing
+  `TraceSample`-fixture pattern (`custom_input`, a new local helper
+  mirroring `trace_input`/`boost_input` exactly, extended to independently
+  control the invalid-sample issue count). No ignored/hardware test,
+  write-capable command, or git write command ran (`git status --porcelain`
+  shows only `src/config.rs`, `src/policy.rs`, `src/trace.rs`,
+  `docs/design.md`, and this log changed, plus the pre-existing
+  `docs/impl-log/prompts/phase-3-claude.md` line the user owns, confirmed
+  via `git diff --stat` to still carry exactly its original 1-line diff, not
+  read or touched this session). No Cargo dependency, `unsafe` code, or new
+  binary was added.
+- **Not validated here (parent-owned):** coverage (`cargo
+  +nightly-2026-07-18 llvm-cov`) and `make mutation-policy`/`make
+  mutation-config` were deliberately not run.
+
+Parent broad gate and mutation (2026-07-19, orchestrator-run):
+
+- After independently inspecting the diff (the `step` dispatch's
+  validity-first ordering for both Responsive and Boost, `step_degraded`'s
+  reset/progress/recover arms, the preserved-previous-state plumbing, the
+  dedicated `recovery_valid_samples` field and its digest fold), the
+  orchestrator's canonical `timeout 500s make check` passed: 683
+  hardware-independent tests (ignored hardware tests not selected),
+  pinned-nightly coverage at 98.39% workspace lines against the 98.2%
+  floor. `policy.rs`'s remaining listed line misses are test-module
+  `panic!` guard bodies plus one never-invoked invalid-arm of the shared
+  `boost_input` test-fixture builder (test-only code; the invalid-in-boost
+  path itself is exercised through the property grid and dedicated
+  `enter_degraded` tests) -- the accepted instrumentation-artifact pattern.
+- Mutation, all three affected targets, 0 missed / 0 timeouts:
+  `MUTANTS_JOBS=1 make mutation-policy` 66 mutants (49 caught, 17
+  unviable); `make mutation-config` 198 mutants (158 caught, 40 unviable);
+  `MUTANTS_JOBS=1 make mutation-trace` 229 mutants (210 caught, 19
+  unviable). The degraded no-write disposition, recovery threshold
+  comparison, and counter reset/saturation logic all have killing tests.
 
 ## Slice 4.6: action planning and fake execution
 
