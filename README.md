@@ -6,7 +6,10 @@ embedded controller in automatic fan-control mode.
 
 The repository is currently at the design/scaffolding stage. See
 [docs/design.md](docs/design.md) for the architecture, safety model, testing
-strategy, and implementation plan.
+strategy, and implementation plan, and
+[docs/operations.md](docs/operations.md) for the operator-facing summary of
+what the mutating daemon writes, how to review its intent before enabling
+it, and how to recover.
 
 Planned executables:
 

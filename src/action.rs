@@ -709,6 +709,7 @@ pub mod mutating {
         executor: X,
         last_confirmed_profile: Option<String>,
         suppressed_profile: Option<String>,
+        pending_drift_verification: bool,
     }
 
     impl<X: ActionExecutor> MutatingPlanner<X> {
@@ -731,6 +732,7 @@ pub mod mutating {
                 executor,
                 last_confirmed_profile: None,
                 suppressed_profile: None,
+                pending_drift_verification: true,
             })
         }
 
@@ -771,13 +773,74 @@ pub mod mutating {
             self.configuration = configuration.clone();
             self.last_confirmed_profile = None;
             self.suppressed_profile = None;
+            self.pending_drift_verification = true;
             Ok(())
+        }
+
+        /// Phase 4 Slice 4.9's daemon-loop drift-verification cadence
+        /// decision (adjudicated; [`Self::plan`]'s own doc comment left "how
+        /// often, and under what runtime condition" to this slice, and
+        /// Phase 4 Slice 4.7 punted entirely -- `crate::daemon::run_loop`
+        /// called [`Self::plan`] with `verify_drift: false` unconditionally,
+        /// forever). Verifying every tick was rejected as too chatty (design
+        /// §11's live `GET` on every steady-state tick, for no expected
+        /// benefit); a fixed periodic interval was rejected as an invented
+        /// tunable design §15 does not specify (`AGENTS.md`'s testing
+        /// discipline warns against exactly this shape of magic constant --
+        /// the same reasoning Slice 4.7 itself already recorded). This
+        /// method's rule instead forces exactly one verifying [`Self::plan`]
+        /// call -- the first tick after construction or [`Self::reload`]
+        /// whose decision actually resolves to a desired profile -- then
+        /// never again until the next [`Self::reload`]. A
+        /// [`crate::policy::WriteDisposition::NoWrite`] tick cannot verify
+        /// anything ([`Self::plan`]'s own `verify_drift` parameter is
+        /// already unconditionally ignored for that disposition), so this
+        /// method does not spend the one-shot check on a tick that could not
+        /// have used it -- the flag stays pending until a tick that can.
+        ///
+        /// This rule is honestly recorded as *currently* a no-op in terms of
+        /// observable `apply`/EC behavior: this planner's own tracked
+        /// `last_confirmed_profile` starts (and, on [`Self::reload`], resets
+        /// to) `None`, so the very
+        /// first [`Self::plan`] call after either event already has
+        /// `unchanged == false` and therefore already calls the executor
+        /// regardless of `verify_drift`'s value -- `verify_drift` only
+        /// changes behavior when `unchanged == true`, which cannot be true
+        /// on that first call. This method still closes Slice 4.7's honest
+        /// gap with a concrete, tested, forward-compatible seam (a real
+        /// `verify_drift: true` value is now genuinely computed and passed,
+        /// not permanently hardcoded `false`) rather than leaving the
+        /// decision undecided; a future slice adding a genuinely periodic or
+        /// event-triggered re-verification (for a *steady-state*,
+        /// `unchanged == true` tick, which is the case this rule does not
+        /// yet cover) can extend this same one-shot flag into a resettable
+        /// one without changing this method's signature.
+        /// [`tests::plan_tick_with_pending_drift_check_consumes_its_one_shot_flag_exactly_once`]
+        /// proves the one property genuinely observable through `plan`'s own
+        /// output (the flag does not stay permanently set); the underlying
+        /// repair mechanism itself (`verify_drift: true` discovering and
+        /// repairing genuine drift on an `unchanged` tick) is [`Self::plan`]'s
+        /// own already-tested behavior
+        /// (`tests::readback_drift_then_repair_is_an_ordinary_apply_outcome_on_a_verifying_call`),
+        /// called directly here, not re-implemented.
+        pub fn plan_tick_with_pending_drift_check(
+            &mut self,
+            decision: &Decision,
+            epoch: SampleEpoch,
+        ) -> (PlannedAction, Option<ExecutorOutcome>) {
+            let verify_drift =
+                self.pending_drift_verification && desired_profile_name(decision).is_some();
+            if verify_drift {
+                self.pending_drift_verification = false;
+            }
+            self.plan(decision, epoch, verify_drift)
         }
 
         /// Converts one decision into a [`PlannedAction`], calling the
         /// executor at most once. `verify_drift` forces a call even when the
         /// desired profile is unchanged (a Slice 4.7 runtime-loop decision
-        /// about cadence, not made here); it is ignored for
+        /// about cadence, resolved by [`Self::plan_tick_with_pending_drift_check`]
+        /// in Phase 4 Slice 4.9); it is ignored for
         /// [`crate::policy::WriteDisposition::NoWrite`].
         pub fn plan(
             &mut self,
@@ -894,19 +957,42 @@ pub mod mutating {
         }
     }
 
-    /// Narrow production [`ActionExecutor`]: requires a write-capable
-    /// [`crate::ec::ThermalEc`] and a [`crate::transaction::TransactionHost`]
-    /// to build at all, and maps every call to
-    /// [`crate::transaction::apply_profile`] without re-validating or
-    /// skipping any of its prerequisites -- reusing, never duplicating or
-    /// weakening, Phase 2's complete verified apply path (lock, baseline
-    /// snapshot, platform/telemetry verification, `SET`, readback,
-    /// `AUTO_FAN_CTRL`). `#[cfg(not(test))]` exactly like
-    /// [`crate::transaction::LinuxTransactionHost`], so the ordinary test
-    /// suite can never build or call this type. Not wired into any binary
-    /// by this slice (Slice 4.7/4.8's scope).
-    #[cfg(not(test))]
-    pub struct LinuxActionExecutor<E, H>
+    /// Shared proof of an already-held [`crate::lock::LockGuard`] (Phase 4
+    /// Slice 4.9's daemon-lock design): [`LinuxActionExecutor`] and its
+    /// companion `crate::daemon::mutating::MutationLock` production
+    /// implementation both need to reference the *same* held guard rather
+    /// than each attempting its own acquisition
+    /// (`crate::lock::acquire_lock` is not reentrant within one process --
+    /// see that function's own module doc comment). A single-threaded
+    /// `Rc<RefCell<..>>` is sufficient and adds no dependency: design §21's
+    /// runtime is "a blocking one-second loop," never multi-threaded.
+    pub type SharedLockGuard = std::rc::Rc<std::cell::RefCell<Option<crate::lock::LockGuard>>>;
+
+    /// Always-compiled core of [`LinuxActionExecutor`]'s mapping logic:
+    /// resolves `profile_name` against the validated configuration and maps
+    /// [`crate::transaction::apply_profile_with_lock`]'s result into
+    /// [`ExecutorOutcome`] -- identical logic [`LinuxActionExecutor::apply`]
+    /// delegates to.
+    ///
+    /// This exists as a *separate*, deliberately not `#[cfg(not(test))]`
+    /// type (Phase 4 Slice 4.9's own recorded decision) so this real mapping
+    /// logic is directly testable against
+    /// [`crate::ec::fake::FakeEcTransport`] without weakening
+    /// [`LinuxActionExecutor`]'s own production-only gate: before this
+    /// slice, every line of the mapping now in [`Self::apply_with_lock`]
+    /// lived directly inside `LinuxActionExecutor::apply`, which is
+    /// `#[cfg(not(test))]` and therefore compiled (via clippy/MSRV) but
+    /// never executed by the ordinary test suite -- `make mutation-action`'s
+    /// own `--exclude-re 'LinuxActionExecutor'` entry documents exactly this
+    /// gap. `LinuxActionExecutor` itself stays `#[cfg(not(test))]`
+    /// (unchanged reasoning: a concrete production type gated exactly like
+    /// [`crate::transaction::LinuxTransactionHost`]), but the *generic
+    /// mapping logic* is pulled out into this always-compiled core so a
+    /// fake-backed test can drive it directly -- see
+    /// `tests::action_executor_core_apply_with_lock_maps_a_successful_apply`
+    /// and its siblings in `src/daemon.rs`'s own test module for the
+    /// fake-EC-driven proof.
+    pub(crate) struct ActionExecutorCore<E, H>
     where
         E: crate::ec::ThermalEc,
         H: crate::transaction::TransactionHost,
@@ -918,14 +1004,12 @@ pub mod mutating {
         policy: crate::platform::ProfilePolicy,
     }
 
-    #[cfg(not(test))]
-    impl<E, H> LinuxActionExecutor<E, H>
+    impl<E, H> ActionExecutorCore<E, H>
     where
         E: crate::ec::ThermalEc,
         H: crate::transaction::TransactionHost,
     {
-        /// Builds an executor bound to an already-validated configuration.
-        pub const fn new(
+        pub(crate) const fn new(
             ec: E,
             host: H,
             runtime_dir: std::path::PathBuf,
@@ -940,15 +1024,16 @@ pub mod mutating {
                 policy,
             }
         }
-    }
 
-    #[cfg(not(test))]
-    impl<E, H> ActionExecutor for LinuxActionExecutor<E, H>
-    where
-        E: crate::ec::ThermalEc,
-        H: crate::transaction::TransactionHost,
-    {
-        fn apply(&mut self, profile_name: &str, epoch: SampleEpoch) -> ExecutorOutcome {
+        /// Maps one `apply` call through
+        /// [`crate::transaction::apply_profile_with_lock`], given proof of
+        /// an already-held mutation lock. See this type's own doc comment.
+        pub(crate) fn apply_with_lock(
+            &mut self,
+            lock: &crate::lock::LockGuard,
+            profile_name: &str,
+            epoch: SampleEpoch,
+        ) -> ExecutorOutcome {
             use crate::transaction::{ApplyCompletion, ApplyOutcome};
 
             let Some(profile) = super::resolve_profile(&self.configuration, profile_name) else {
@@ -964,7 +1049,8 @@ pub mod mutating {
                     .map_or(0, |duration| duration.as_secs())
             };
 
-            match crate::transaction::apply_profile(
+            match crate::transaction::apply_profile_with_lock(
+                lock,
                 &mut self.ec,
                 &mut self.host,
                 &self.runtime_dir,
@@ -991,6 +1077,76 @@ pub mod mutating {
                     ExecutorOutcome::Ambiguous(ambiguous.to_string())
                 }
             }
+        }
+    }
+
+    /// Narrow production [`ActionExecutor`]: requires a write-capable
+    /// [`crate::ec::ThermalEc`] and a [`crate::transaction::TransactionHost`]
+    /// to build at all, and maps every call through [`ActionExecutorCore`]
+    /// (this module's own always-compiled, directly-tested mapping logic) to
+    /// [`crate::transaction::apply_profile_with_lock`] without
+    /// re-validating or skipping any of its prerequisites -- reusing, never
+    /// duplicating or weakening, Phase 2's complete verified apply path
+    /// (lock, baseline snapshot, platform/telemetry verification, `SET`,
+    /// readback, `AUTO_FAN_CTRL`). `#[cfg(not(test))]` exactly like
+    /// [`crate::transaction::LinuxTransactionHost`], so the ordinary test
+    /// suite can never build or call this type.
+    ///
+    /// `lock` is a [`SharedLockGuard`] populated by the daemon's own startup
+    /// sequence *before* this executor is constructed (see
+    /// `crate::daemon::mutating`'s production wiring): the real, once-only
+    /// `crate::lock::acquire_lock` call happens there, strictly before the
+    /// write-capable EC transport is ever opened, and this type only ever
+    /// borrows the already-held guard through the shared cell.
+    #[cfg(not(test))]
+    pub struct LinuxActionExecutor<E, H>
+    where
+        E: crate::ec::ThermalEc,
+        H: crate::transaction::TransactionHost,
+    {
+        core: ActionExecutorCore<E, H>,
+        lock: SharedLockGuard,
+    }
+
+    #[cfg(not(test))]
+    impl<E, H> LinuxActionExecutor<E, H>
+    where
+        E: crate::ec::ThermalEc,
+        H: crate::transaction::TransactionHost,
+    {
+        /// Builds an executor bound to an already-validated configuration
+        /// and a [`SharedLockGuard`] the daemon's startup sequence has
+        /// already populated (or will populate before the first `apply`
+        /// call -- see this type's own doc comment).
+        pub fn new(
+            ec: E,
+            host: H,
+            runtime_dir: std::path::PathBuf,
+            configuration: Configuration,
+            policy: crate::platform::ProfilePolicy,
+            lock: SharedLockGuard,
+        ) -> Self {
+            Self {
+                core: ActionExecutorCore::new(ec, host, runtime_dir, configuration, policy),
+                lock,
+            }
+        }
+    }
+
+    #[cfg(not(test))]
+    impl<E, H> ActionExecutor for LinuxActionExecutor<E, H>
+    where
+        E: crate::ec::ThermalEc,
+        H: crate::transaction::TransactionHost,
+    {
+        fn apply(&mut self, profile_name: &str, epoch: SampleEpoch) -> ExecutorOutcome {
+            let borrowed = self.lock.borrow();
+            let guard = borrowed.as_ref().expect(
+                "crate::daemon::mutating's production wiring always populates the shared lock \
+                 guard before constructing LinuxActionExecutor, and the daemon holds the \
+                 mutation lock for its entire lifetime -- see that module's own doc comment",
+            );
+            self.core.apply_with_lock(guard, profile_name, epoch)
         }
     }
 
@@ -1379,6 +1535,48 @@ pub mod mutating {
         }
 
         #[test]
+        fn plan_tick_with_pending_drift_check_consumes_its_one_shot_flag_exactly_once() {
+            // The only property of `plan_tick_with_pending_drift_check`'s
+            // pending flag genuinely observable through `plan`'s own output
+            // (see that method's doc comment's honest scope note: the flag
+            // can only ever change behavior when `unchanged == true`, which
+            // is never true on the very first post-construction/-reload
+            // call, since `last_confirmed_profile` resets to `None` at
+            // exactly those same moments) is that it does not stay
+            // permanently set: a *second* identical tick must not also
+            // verify. A regression that left the flag permanently `true`
+            // would make tick 2 call the executor again here.
+            let mut executor = FakeActionExecutor::new();
+            executor.queue(ExecutorOutcome::Applied(diff(3, (55, 85), (50, 80))));
+            let mut planner = MutatingPlanner::new(&configuration(), executor).unwrap();
+
+            let (_, first) = planner.plan_tick_with_pending_drift_check(&desired("boost"), epoch());
+            assert!(matches!(first, Some(ExecutorOutcome::Applied(_))));
+            assert_eq!(planner.executor().call_count(), 1);
+
+            let (second_taken, second_outcome) =
+                planner.plan_tick_with_pending_drift_check(&desired("boost"), epoch());
+            assert_eq!(second_taken, PlannedAction::NoAction);
+            assert_eq!(second_outcome, None);
+            assert_eq!(
+                planner.executor().call_count(),
+                1,
+                "the pending drift-check flag must be consumed by the first call, not \
+                 permanently set"
+            );
+
+            // A degraded (`NoWrite`) tick never calls the executor at all,
+            // flag or not -- `plan`'s own established, unrelated behavior,
+            // reconfirmed here so this method's own forwarding is proven not
+            // to accidentally bypass it.
+            let (degraded_taken, degraded_outcome) = planner
+                .plan_tick_with_pending_drift_check(&decision(WriteDisposition::NoWrite), epoch());
+            assert_eq!(degraded_taken, PlannedAction::NoAction);
+            assert_eq!(degraded_outcome, None);
+            assert_eq!(planner.executor().call_count(), 1);
+        }
+
+        #[test]
         fn classify_refusal_marks_lock_contended_as_suppressing() {
             let refusal = crate::transaction::ApplyRefusal::LockContended(
                 crate::lock::LockError::Contended {
@@ -1454,6 +1652,335 @@ pub mod mutating {
                 ),
             );
             assert_eq!(classify_refusal(&refusal), RefusalCategory::Transient);
+        }
+
+        // ---- ActionExecutorCore::apply_with_lock (Phase 4 Slice 4.9) ----
+        //
+        // Drives the real EC-mapping logic `LinuxActionExecutor` delegates
+        // to against `crate::ec::fake::FakeEcTransport`, proving the mapping
+        // itself is correct without needing the `#[cfg(not(test))]`-gated
+        // production type -- see `ActionExecutorCore`'s own doc comment.
+
+        struct LockRuntimeFixture(std::path::PathBuf);
+
+        impl LockRuntimeFixture {
+            fn new() -> Self {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "framework-fan-action-lock-{}-{sequence}",
+                    std::process::id()
+                ));
+                std::fs::create_dir(&path).expect("unique temp directory");
+                Self(path)
+            }
+
+            fn root(&self) -> &std::path::Path {
+                &self.0
+            }
+        }
+
+        impl Drop for LockRuntimeFixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        /// A minimal real hwmon fixture tree. This module has no access to
+        /// `crate::transaction::tests::TelemetryFixture` (private to that
+        /// module), so this is its own small copy -- the same duplication
+        /// precedent `crate::daemon`'s production adapters already
+        /// establish repeatedly for a fixture/adapter this small.
+        struct TelemetryFixture(std::path::PathBuf);
+
+        impl TelemetryFixture {
+            fn new() -> Self {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "framework-fan-action-hwmon-{}-{sequence}",
+                    std::process::id()
+                ));
+                std::fs::create_dir(&path).expect("unique temp directory");
+                let tree = Self(path);
+                tree.write("hwmon19/name", "cros_ec\n");
+                for (slot, label, input) in [
+                    (1, "local_f75303@4d", "41000\n"),
+                    (2, "cpu_f75303@4d", "52000\n"),
+                    (3, "ddr_f75303@4d", "43000\n"),
+                    (4, "cpu@4c", "65000\n"),
+                ] {
+                    tree.write(&format!("hwmon19/temp{slot}_label"), label);
+                    tree.write(&format!("hwmon19/temp{slot}_input"), input);
+                }
+                tree.write("hwmon19/fan1_input", "3210\n");
+                tree.write("hwmon19/fan1_target", "4426\n");
+                tree
+            }
+
+            fn root(&self) -> &std::path::Path {
+                &self.0
+            }
+
+            fn write(&self, relative: &str, value: &str) {
+                let path = self.0.join(relative);
+                std::fs::create_dir_all(path.parent().expect("relative path has a parent"))
+                    .expect("create fixture parent directories");
+                std::fs::write(path, value).expect("write fixture file");
+            }
+        }
+
+        impl Drop for TelemetryFixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn supported_identity() -> crate::platform::PlatformIdentity {
+            crate::platform::PlatformIdentity {
+                sys_vendor: "Framework".into(),
+                product_name: "Laptop 13 (AMD Ryzen 7040Series)".into(),
+                product_version: "A7".into(),
+                board_vendor: "Framework".into(),
+                board_name: "FRANMDCP07".into(),
+                board_version: "A7".into(),
+                bios_vendor: "INSYDE Corp.".into(),
+                bios_version: "03.20".into(),
+                ec_version: crate::platform::EcVersion::new(
+                    "e0a4f2".into(),
+                    10,
+                    "test report".into(),
+                ),
+            }
+        }
+
+        struct FakeTransactionHost {
+            telemetry_tree: TelemetryFixture,
+        }
+
+        impl FakeTransactionHost {
+            fn new() -> Self {
+                Self {
+                    telemetry_tree: TelemetryFixture::new(),
+                }
+            }
+        }
+
+        impl crate::transaction::TransactionHost for FakeTransactionHost {
+            fn read_identity(
+                &mut self,
+            ) -> Result<crate::platform::PlatformIdentity, crate::host::IdentityError> {
+                Ok(supported_identity())
+            }
+
+            fn read_telemetry(
+                &mut self,
+                epoch: SampleEpoch,
+            ) -> Result<crate::hwmon::HwmonSample, crate::hwmon::HwmonError> {
+                let root = crate::host::SecureRoot::open(self.telemetry_tree.root())
+                    .expect("canonicalize fixture root");
+                let device =
+                    crate::hwmon::discover_cros_ec(&root).expect("fixture tree exposes cros_ec");
+                crate::hwmon::read_sample(&root, &device, epoch)
+            }
+        }
+
+        fn ec_sensor(value: u32) -> crate::thermal::SensorIndex {
+            crate::thermal::SensorIndex::new(value).expect("fixture sensor")
+        }
+
+        fn ec_safety() -> crate::ec::protocol::ThermalSafetyThresholds {
+            crate::ec::protocol::ThermalSafetyThresholds::new(
+                [kelvin_c(96), kelvin_c(101), kelvin_c(105)],
+                [kelvin_c(90), kelvin_c(95), kelvin_c(100)],
+            )
+            .expect("fixture safety thresholds are valid")
+        }
+
+        fn ec_thermal_config(fan_off: i32, fan_max: i32) -> crate::ec::protocol::ThermalConfig {
+            crate::ec::protocol::ThermalConfig::new(
+                ec_safety(),
+                kelvin_c(fan_off),
+                kelvin_c(fan_max),
+            )
+            .expect("fixture configuration is valid")
+        }
+
+        fn fake_with_apu(apu_fan_off: i32, apu_fan_max: i32) -> crate::ec::fake::FakeEcTransport {
+            crate::ec::fake::FakeEcTransport::try_new([
+                (ec_sensor(0), ec_thermal_config(41, 90)),
+                (ec_sensor(1), ec_thermal_config(42, 91)),
+                (ec_sensor(2), ec_thermal_config(128, 128)),
+                (ec_sensor(3), ec_thermal_config(apu_fan_off, apu_fan_max)),
+            ])
+            .expect("fixture sensors are unique")
+        }
+
+        fn seed_baseline(runtime_dir: &std::path::Path, fake: &crate::ec::fake::FakeEcTransport) {
+            let sensors = [
+                fake.configuration(ec_sensor(0)).unwrap(),
+                fake.configuration(ec_sensor(1)).unwrap(),
+                fake.configuration(ec_sensor(2)).unwrap(),
+                fake.configuration(ec_sensor(3)).unwrap(),
+            ];
+            let fingerprint = crate::platform::SUPPORTED_PLATFORM
+                .match_identity(&supported_identity())
+                .expect("fixture identity is supported");
+            crate::snapshot::capture_original_snapshot(runtime_dir, &fingerprint, sensors, || {
+                1_700_000_000
+            })
+            .expect("fixture baseline capture succeeds");
+        }
+
+        fn core_over(
+            fake: &mut crate::ec::fake::FakeEcTransport,
+            runtime_dir: std::path::PathBuf,
+        ) -> ActionExecutorCore<
+            crate::ec::TransportThermalEc<'_, crate::ec::fake::FakeEcTransport>,
+            FakeTransactionHost,
+        > {
+            ActionExecutorCore::new(
+                crate::ec::TransportThermalEc::new(fake),
+                FakeTransactionHost::new(),
+                runtime_dir,
+                configuration(),
+                crate::platform::direct_apu_profile_policy(),
+            )
+        }
+
+        #[test]
+        fn action_executor_core_apply_with_lock_maps_a_successful_apply() {
+            let lock_fixture = LockRuntimeFixture::new();
+            let guard =
+                crate::lock::acquire_lock(lock_fixture.root()).expect("acquire lock fixture");
+            let mut fake = fake_with_apu(55, 85);
+            seed_baseline(lock_fixture.root(), &fake);
+            let mut core = core_over(&mut fake, lock_fixture.root().to_path_buf());
+
+            let outcome = core.apply_with_lock(&guard, "boost", epoch());
+            match outcome {
+                ExecutorOutcome::Applied(diff) => {
+                    assert_eq!(diff.candidate(), ec_thermal_config(50, 80));
+                }
+                other => panic!("expected Applied, got {other:?}"),
+            }
+            assert_eq!(
+                fake.configuration(ec_sensor(3)),
+                Some(ec_thermal_config(50, 80))
+            );
+        }
+
+        #[test]
+        fn action_executor_core_apply_with_lock_maps_a_no_op_when_already_active() {
+            let lock_fixture = LockRuntimeFixture::new();
+            let guard =
+                crate::lock::acquire_lock(lock_fixture.root()).expect("acquire lock fixture");
+            let mut fake = fake_with_apu(50, 80);
+            seed_baseline(lock_fixture.root(), &fake);
+            let mut core = core_over(&mut fake, lock_fixture.root().to_path_buf());
+
+            let outcome = core.apply_with_lock(&guard, "boost", epoch());
+            assert!(matches!(outcome, ExecutorOutcome::NoOpAlreadyMatching(_)));
+            assert_eq!(
+                fake.journal().len(),
+                1,
+                "only the live GET read should occur"
+            );
+        }
+
+        #[test]
+        fn action_executor_core_apply_with_lock_refuses_an_unknown_profile_transiently_without_touching_the_ec()
+         {
+            let lock_fixture = LockRuntimeFixture::new();
+            let guard =
+                crate::lock::acquire_lock(lock_fixture.root()).expect("acquire lock fixture");
+            let mut fake = fake_with_apu(55, 85);
+            let mut core = core_over(&mut fake, lock_fixture.root().to_path_buf());
+
+            let outcome = core.apply_with_lock(&guard, "nonexistent", epoch());
+            assert_eq!(
+                outcome,
+                ExecutorOutcome::Refused(RefusalKind {
+                    category: RefusalCategory::Transient,
+                    detail: "\"nonexistent\" does not name a configured profile".to_owned(),
+                })
+            );
+            assert!(fake.journal().is_empty());
+        }
+
+        #[test]
+        fn action_executor_core_apply_with_lock_maps_a_readback_failure_to_ambiguous_with_exactly_one_set()
+         {
+            let lock_fixture = LockRuntimeFixture::new();
+            let guard =
+                crate::lock::acquire_lock(lock_fixture.root()).expect("acquire lock fixture");
+            let mut fake = fake_with_apu(55, 85);
+            seed_baseline(lock_fixture.root(), &fake);
+            // GET(target) and SET both pass through with their real bytes
+            // (steady-state, already-baselined); the verifying readback GET
+            // fails -- mirroring `transaction::tests::apply_is_ambiguous_when_the_readback_fails`.
+            fake.queue_response(ec_thermal_config(55, 85).encode_get_response());
+            fake.queue_response(Vec::new());
+            fake.queue_syscall_failure(crate::ec::SyscallFailure {
+                operation: crate::ec::SyscallOperation::Command,
+                raw_os_error: Some(5),
+            });
+            let mut core = core_over(&mut fake, lock_fixture.root().to_path_buf());
+
+            let outcome = core.apply_with_lock(&guard, "boost", epoch());
+            assert!(
+                matches!(outcome, ExecutorOutcome::Ambiguous(_)),
+                "expected Ambiguous, got {outcome:?}"
+            );
+            let set_count = fake
+                .journal()
+                .iter()
+                .filter(|command| command.command_id() == 0x0050)
+                .count();
+            assert_eq!(set_count, 1, "no blind retry after an ambiguous outcome");
+            assert_eq!(fake.journal().len(), 3, "GET, SET, failed readback GET");
+        }
+
+        #[test]
+        fn action_executor_core_apply_with_lock_maps_an_automatic_control_not_confirmed_outcome() {
+            // Mirrors `transaction::tests::apply_reports_automatic_control_not_confirmed_without_retrying_or_losing_the_verified_set`'s
+            // own fixture shape: the live GET, the SET acknowledgement, and
+            // the verifying readback GET all succeed, but the trailing
+            // automatic-fan-control reassertion command fails. Closes a
+            // coverage gap distinct from every other test in this
+            // submodule: `Self::apply_with_lock`'s own
+            // `ApplyCompletion::AppliedAutomaticControlNotConfirmed` mapping
+            // arm was previously exercised only indirectly, through
+            // `FakeActionExecutor`-queued outcomes in `src/daemon.rs`'s own
+            // test suite, which never drives this real EC-mapping logic at
+            // all.
+            let lock_fixture = LockRuntimeFixture::new();
+            let guard =
+                crate::lock::acquire_lock(lock_fixture.root()).expect("acquire lock fixture");
+            let mut fake = fake_with_apu(55, 85);
+            seed_baseline(lock_fixture.root(), &fake);
+            fake.queue_response(ec_thermal_config(55, 85).encode_get_response());
+            fake.queue_response(Vec::new());
+            fake.queue_response(ec_thermal_config(50, 80).encode_get_response());
+            fake.queue_syscall_failure(crate::ec::SyscallFailure {
+                operation: crate::ec::SyscallOperation::Command,
+                raw_os_error: Some(5),
+            });
+            let mut core = core_over(&mut fake, lock_fixture.root().to_path_buf());
+
+            let outcome = core.apply_with_lock(&guard, "boost", epoch());
+            match outcome {
+                ExecutorOutcome::AppliedAutomaticControlNotConfirmed(diff) => {
+                    assert_eq!(diff.candidate(), ec_thermal_config(50, 80));
+                }
+                other => panic!("expected AppliedAutomaticControlNotConfirmed, got {other:?}"),
+            }
+            let set_count = fake
+                .journal()
+                .iter()
+                .filter(|command| command.command_id() == 0x0050)
+                .count();
+            assert_eq!(set_count, 1, "no retry after this outcome either");
         }
     }
 }

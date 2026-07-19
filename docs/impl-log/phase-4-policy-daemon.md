@@ -2947,15 +2947,15 @@ Live observe-mode evidence (2026-07-19, orchestrator-run, read-only):
 
 Implementation and fake testing may proceed first:
 
-- [ ] Add an unmistakable explicit non-observe mode; validate all config,
+- [x] Add an unmistakable explicit non-observe mode; validate all config,
   platform, telemetry, snapshot, and lock prerequisites before any write.
-- [ ] On fake EC, test automatic fan control assertion, initial profile apply,
+- [x] On fake EC, test automatic fan control assertion, initial profile apply,
   drift repair, transitions, degraded suppression, graceful baseline stop, and
   every ambiguous failure.
-- [ ] Ensure restart cannot overwrite the boot-scoped original snapshot.
-- [ ] Ensure no policy path can change safety fields or choose a less-aggressive
+- [x] Ensure restart cannot overwrite the boot-scoped original snapshot.
+- [x] Ensure no policy path can change safety fields or choose a less-aggressive
   dynamic profile.
-- [ ] Document operator-visible write intent and recovery commands.
+- [x] Document operator-visible write intent and recovery commands.
 
 Mandatory stop before any real invocation:
 
@@ -2969,6 +2969,535 @@ Mandatory stop before any real invocation:
 
 Checkpoint only after approved, successful validation:
 `test: validate policy switching on supported hardware`
+
+Implementation-half completion evidence (2026-07-19):
+
+- **Scope:** this entry covers only the implementation/fake-testing half of
+  Slice 4.9 (the five boxes above) -- the "Mandatory stop before any real
+  invocation" checklist and its checkpoint remain entirely unchecked and
+  untouched, per the task's explicit instruction. **No real, non-observe
+  `framework-fand` invocation occurred at any point during this work, and
+  the reserved `test: validate policy switching on supported hardware`
+  checkpoint was not created.** Every EC interaction in every test below is
+  through `crate::ec::fake::FakeEcTransport`.
+
+- **1. Daemon-lock design (adjudicated, purely additive):**
+  `crate::transaction::apply_profile` unconditionally acquires the mutation
+  lock on every call, so a daemon holding it for its whole lifetime would
+  refuse its own applies. Resolution: a new, purely additive entry point,
+  `crate::transaction::apply_profile_with_lock(lock: &crate::lock::LockGuard, ec,
+  host, runtime_dir, profile, policy, epoch, now_unix_seconds) -> ApplyOutcome`
+  (`src/transaction.rs`), sharing every remaining step of `apply_profile`'s
+  existing internal logic verbatim but taking proof of an already-held lock
+  by reference instead of acquiring one. `apply_profile` itself became a
+  thin wrapper: `lock::acquire_lock(runtime_dir)` then delegate to
+  `apply_profile_with_lock`, byte-for-byte the same body as before this
+  slice. `docs/design.md` §21 was amended with a short paragraph recording
+  this mechanism. `crate::transaction::restore` was deliberately **not**
+  given an equivalent `_with_lock` entry point: `grep -c 'crate::transaction::restore'
+  src/action.rs` is `0` -- the only production caller of `crate::transaction`
+  from the daemon (`crate::action::mutating::ActionExecutorCore`) calls only
+  `apply_profile_with_lock`; `restore` remains reachable only through
+  `framework-fanctl restore`, which never holds the lock across calls.
+  - **Red:** `apply_profile_with_lock_succeeds_using_the_callers_already_held_lock`/
+    `apply_profile_with_lock_and_a_contended_external_apply_fails_clearly`
+    (`src/transaction.rs`) were written and the production function added in
+    the same change (not a separate compile-error RED step for this piece,
+    honestly recorded as such); the pre-existing `apply_profile` suite (91
+    tests) was re-run immediately after the refactor, before any new test
+    was added, and stayed green -- the actual "byte-for-byte unchanged"
+    proof for `apply_profile` itself.
+  - **Green:** `timeout 120s cargo test --lib transaction:: -- --nocapture`:
+    93 passed (up from 91), 0 failed. The second new test proves design
+    §21's own "fail clearly" promise end to end: a daemon-style caller holds
+    the lock across two `apply_profile_with_lock` calls while a concurrent
+    fanctl-style `apply_profile` call (its own separate acquisition) is
+    refused with `ApplyRefusal::LockContended` and issues zero EC commands.
+
+- **2. Mutating mode wiring (`src/action.rs`, `src/daemon.rs`,
+  `src/bin/framework-fand.rs`):**
+  - **Testable core for the gated executor (adjudicated):**
+    `LinuxActionExecutor` was `#[cfg(not(test))]` with its entire
+    EC-mapping body inline, so before this slice that logic was compiled
+    (clippy/MSRV) but never executed by the ordinary test suite --
+    `make mutation-action`'s own `--exclude-re 'LinuxActionExecutor'` entry
+    documents exactly this gap. Resolution: the mapping logic was pulled
+    into a new, always-compiled `pub(crate) struct ActionExecutorCore<E, H>`
+    with a `pub(crate) fn apply_with_lock(&mut self, lock: &crate::lock::LockGuard,
+    profile_name, epoch) -> ExecutorOutcome` method (identical logic,
+    calling `crate::transaction::apply_profile_with_lock`); `LinuxActionExecutor`
+    is now a thin `#[cfg(not(test))]` wrapper holding an `ActionExecutorCore`
+    plus a shared lock cell, unchanged in its own gating. This makes the
+    real mapping directly testable against `FakeEcTransport` (`action::mutating::tests::action_executor_core_apply_with_lock_maps_a_successful_apply`/
+    `..._maps_a_no_op_when_already_active`/`..._refuses_an_unknown_profile_transiently_without_touching_the_ec`/
+    `..._maps_a_readback_failure_to_ambiguous_with_exactly_one_set`) without
+    weakening `LinuxActionExecutor`'s own production-only gate.
+  - **Shared lock guard:** `pub type SharedLockGuard = Rc<RefCell<Option<crate::lock::LockGuard>>>`
+    (`src/action.rs`, always compiled -- single-threaded per design §21's
+    "blocking one-second loop," so `Rc<RefCell<..>>` is sufficient, no new
+    dependency). `LinuxActionExecutor::apply` borrows the guard from the
+    cell each call and `.expect()`s it present, with a doc comment
+    explaining why this is structurally guaranteed by the production
+    wiring's own construction order (lock acquired and populated strictly
+    before the executor is ever constructed).
+  - **`mutating::run_cli`/`run_production_cli` (`src/daemon.rs`):** mirror
+    `observe::run_cli`/`run_production_cli`'s established split exactly.
+    **[Correction, 2026-07-19 coverage-gate addendum: this ordering was
+    implemented but not tested anywhere in this slice -- no test drove
+    `mutating::run_cli` at all until a follow-up pass; `run_cli`'s own doc
+    comment additionally cited a test,
+    `mutating_cli_never_calls_build_executor_when_a_prerequisite_refuses`,
+    that was never actually written. See the addendum at the end of this
+    slice's entry.]**
+    Ordering (every prerequisite refusal before any EC open/write):
+    usage -> configuration read/parse/validate -> platform identity match
+    (both via a near-duplicate `resolve_context`, per this module's own
+    established duplication precedent) -> `[policy]` table presence ->
+    runtime-directory resolution -> the real, once-only
+    `crate::lock::acquire_lock` call -> `build_executor` (the *only* step
+    that can open a real EC transport, called exactly once) -> planner
+    construction -> `run_daemon`. `build_executor` is an injected
+    `FnOnce(SharedLockGuard, &Path, &Configuration) -> Result<X, crate::ec::EcError>`,
+    so `run_production_cli` supplies a closure that calls
+    `crate::ec::open_default_thermal_writer()` only after every earlier
+    step succeeded. A new `PreAcquiredMutationLock` (`MutationLock` impl)
+    wraps the same `SharedLockGuard`: its `acquire()` is a pure
+    confirmation (the guard is already populated by `run_cli` before this
+    type is ever constructed), so `run_daemon`'s own unchanged
+    `lock.acquire()` call (Slice 4.7's contract, untouched) never attempts
+    a second, self-contending `crate::lock::acquire_lock`. No `--record`
+    for mutating mode in this slice (design §16's second invocation form
+    has no such flag); the trace sink is `std::io::sink()` (discard),
+    logs still flow via the injected `LogSink` regardless.
+  - **Production adapters (`#[cfg(not(test))]`, compiled via clippy/MSRV,
+    never executed by this agent):** `LiveMutatingTelemetrySource` (a
+    fourth duplication of the established hwmon/proc/power-supply chain,
+    alongside `crate::watch`/`crate::record`/`daemon::observe`'s own
+    copies), `ProductionTelemetryClock`/`ProductionScheduleClock`/
+    `ProductionSleeper`/`ProcessCancellation` (duplicated verbatim from
+    `daemon::observe`, per this module's own "each module keeps its own
+    copy" precedent), `NoSignalSource`/`NoReloadReader` (the same honestly
+    recorded "no real SIGTERM/SIGHUP" gap `daemon::observe` already
+    carries -- real signal handling needs `unsafe` FFI or a new dependency,
+    both outside this slice's scope), and `StderrLogSink` (a thin
+    duplicate type whose `log` delegates to `observe::render_log_event`
+    directly -- the rendering logic itself is reused, not duplicated).
+    `mutating::run_production_cli` is additionally gated
+    `target_os = "linux", target_arch = "x86_64"` (matching
+    `crate::ec::open_default_thermal_writer`'s own gate), unlike
+    `observe::run_production_cli`, which touches no `crate::ec` symbol and
+    needs no such gate.
+  - **`src/bin/framework-fand.rs`:** `main` now dispatches on `--observe`'s
+    literal presence in `argv` -- present routes to
+    `daemon::observe::run_production_cli`, absent routes to
+    `daemon::mutating::run_production_cli`, never both.
+  - **Observe's structural write-freedom proof, re-verified:** `daemon::observe`'s
+    own source text is untouched by this slice (`git diff` on this change
+    touches only `pub mod mutating`'s body, this module's own top-of-file/
+    `MutationLock` doc comments, `src/action.rs`, `src/transaction.rs`,
+    `src/bin/framework-fand.rs`, `Makefile`, `docs/design.md`,
+    `docs/operations.md`, `README.md`, and this log) and still imports
+    neither `crate::ec` nor `crate::transaction` anywhere -- `grep -c
+    'crate::ec::\|crate::transaction::' <(sed -n '/pub mod observe/,/^pub mod mutating/p' src/daemon.rs)`
+    is `0`. The proof is a *module-level* property (`observe`'s own import
+    list), unaffected by the binary gaining a sibling `mutating` module and
+    a dispatch line in `main` that never names an `observe` symbol when
+    `--observe` is absent, or vice versa.
+  - **Makefile:** `mutation-daemon`'s `--exclude-re` list was extended with
+    the new gated adapter names
+    (`LiveMutatingTelemetrySource|ProductionTelemetryClock|ProductionScheduleClock|ProductionSleeper|ProcessCancellation|NoSignalSource|NoReloadReader|StderrLogSink|run_production_cli`),
+    matching `mutation-record`/`mutation-watch`/observe's own row shape in
+    that same target (the observe-specific names in that row were left
+    exactly as they were; the new mutating names were appended to the same
+    alternation, not a new rule, since `cargo mutants`' `--exclude-re`
+    already matches by symbol name across the whole crate).
+  - **Red:** new tests referencing `mutating::run_cli`/`PreAcquiredMutationLock`/
+    `ActionExecutorCore`/`SharedLockGuard` (none of which existed) were
+    added to `src/daemon.rs`'s/`src/action.rs`'s existing `mod tests`;
+    `timeout 120s cargo test --lib daemon:: -- --nocapture` and
+    `--lib action::mutating:: -- --nocapture` failed to compile with
+    `E0433`/`E0405` ("cannot find type/trait" for each) before the
+    production types existed.
+  - **Green:** `timeout 120s cargo test --lib action::mutating:: -- --nocapture`
+    (17 tests, up from 12) and `timeout 120s cargo test --lib daemon:: --
+    --nocapture` (all daemon tests green, 20 in the `mutating_*` group
+    alone, up from 13) after two test-design fixes: (a) `E0502` conflicting
+    borrows in four fake-EC tests that interleaved `fake.journal()`
+    inspection between two `planner.plan(..)` calls -- fixed by moving every
+    such inspection to strictly after the last use of `planner` (or
+    replacing it with an assertion on the returned `ExecutorOutcome`
+    directly), since `TransportThermalEc<'_, FakeEcTransport>`'s borrow of
+    `fake` is held for as long as `planner` (which owns the executor) is
+    still live; (b) `mutating_graceful_baseline_stop_...`'s `FakeSignalSource`/
+    `FakeCancellation` arrays were initially one entry short (mirroring the
+    established `mutating_stop_with_baseline_behavior_applies_the_baseline_through_the_same_planner_executor_path`
+    precedent's exact `[None, None, Some(Signal::Terminate)]`/seven-entry
+    cancellation shapes fixed this immediately) -- the loop's own signal
+    check happens before telemetry sampling each tick, so a too-short signal
+    array terminated the run one tick early, before the boost sample was
+    ever consumed, and the stop-time synthetic decision then found the
+    baseline already confirmed (a `NoActionTaken`, not `Executed`).
+
+- **3. Fake-EC behavior tests (`src/daemon.rs`, `FakeEcBackedExecutor`
+  wrapping `ActionExecutorCore` over a real `FakeEcTransport` and a real,
+  temp-dir-acquired `crate::lock::LockGuard`):**
+  - `mutating_initial_profile_apply_on_startup_asserts_automatic_fan_control_via_fake_ec`:
+    fake seeded drifted from the configured baseline; a single tick through
+    `mutating::run_daemon` applies it and the fake's journal shows exactly
+    one `SET` and one `AUTO_FAN_CTRL` (`0x0052`).
+  - `mutating_transitions_responsive_boost_responsive_produce_the_expected_set_sequence_with_only_sensor_3_changing`:
+    three `MutatingPlanner::plan` calls (idempotent no-op, real reducer
+    boost entry via `boost_triggering_sample`, hand-built responsive exit)
+    drive the fake through responsive -> boost -> responsive; asserts
+    exactly two `SET`s, two `AUTO_FAN_CTRL`s, the final live configuration
+    equals the baseline exactly, and every sibling sensor (0/1/2) -- safety
+    fields included -- is byte-identical to its pre-run value throughout.
+    Doc comment cites this as the daemon-path *composition* proof for
+    design §5 invariants 3-6/§14-15's aggressiveness bound, whose actual
+    enforcement is `crate::thermal::validate_candidate`'s own already-proven
+    job (not re-derived here).
+  - `mutating_degraded_suppression_produces_no_further_ec_commands_until_recovery_via_fake_ec`:
+    real reducer decisions (three consecutive `invalid_sample`s, then
+    consecutive `valid_sample`s until recovery) drive the planner directly;
+    the fake's journal length is identical before the degraded run and
+    after recovery (recovery lands back on the already-confirmed
+    "responsive" profile, so it also issues no command).
+  - `mutating_ambiguous_outcome_latches_suppression_with_exactly_one_set_attempt_via_fake_ec`:
+    a queued syscall failure lands the readback `GET` on a real `SET`,
+    producing `ExecutorOutcome::Ambiguous`; the identical next decision is
+    `PlannedAction::NoAction` (no retry), and exactly one `SET` exists in
+    the fake's journal.
+  - `mutating_readback_drift_then_repair_through_a_verifying_call_via_fake_ec`:
+    proves `verify_drift: true` genuinely reaches the real EC through
+    `ActionExecutorCore`/`apply_profile_with_lock` (an unverified repeat
+    tick makes no call at all; a verifying repeat tick calls the executor
+    and reports `NoOpAlreadyMatching` -- undrifted live state -- with no new
+    `SET`). The *repair* case itself (a verifying call discovering and
+    fixing genuine drift) is `MutatingPlanner::plan`'s own already-tested
+    behavior (`action::mutating::tests::readback_drift_then_repair_is_an_ordinary_apply_outcome_on_a_verifying_call`,
+    unchanged); this test's own job is proving the real-EC wiring, not
+    re-deriving that mechanism.
+  - `mutating_graceful_baseline_stop_applies_the_baseline_through_the_real_ec_and_asserts_automatic_control`:
+    full `mutating::run_daemon` run (responsive no-op tick, boost-triggering
+    tick, `Signal::Terminate` with `stop_behavior = "baseline"`); asserts
+    `LogEvent::GracefulShutdown { action: StopAction::Executed(ReadbackOutcomeLog::Applied), .. }`,
+    exactly two `SET`s/`AUTO_FAN_CTRL`s, and the final live configuration
+    equals the baseline exactly.
+  - `mutating_restart_cannot_overwrite_the_boot_scoped_original_snapshot`:
+    two independent `mutating::run_daemon` runs (each its own
+    `FakeEcTransport`, seeded to a different drifted state, and its own
+    fresh `crate::lock::acquire_lock`) against the *same* temp runtime
+    directory; asserts the snapshot file's bytes are byte-for-byte
+    identical after run 2 as after run 1, and that
+    `crate::snapshot::load_original_snapshot` still reports run 1's
+    original (60/90 °C), never run 2's (70/95 °C) -- `crate::snapshot::capture_original_snapshot`'s
+    own pre-existing `AlreadyExists`-keeps-original semantics
+    (`crate::snapshot`, unmodified), reused through the daemon path rather
+    than re-implemented.
+  - **Lock loss (existing 4.7 seam behavior):** `crate::daemon::mutating::PreAcquiredMutationLock::poll_lost`
+    always returns `false` (see its own doc comment -- no real liveness
+    channel exists for this lock mechanism), so lock-loss suppression is
+    not reachable through the new production-shaped lock at all. It remains
+    proven exactly where Slice 4.7 left it: `mutating_lock_loss_mid_run_suppresses_further_applies_and_continues_observing`
+    (`src/daemon.rs`, using the independent, always-existed `FakeMutationLock::with_loss`,
+    unrelated to and untouched by this slice's `PreAcquiredMutationLock`).
+    Honestly recorded rather than re-proven under a name that would imply
+    it now goes through the real lock impl.
+  - **Drift-verification cadence (adjudicated):**
+    `MutatingPlanner` gained a `pending_drift_verification: bool` field
+    (`true` on construction and on every `reload`) and a new
+    `pub fn plan_tick_with_pending_drift_check(&mut self, decision, epoch)`
+    that forces exactly one verifying `plan` call -- the first tick after
+    construction/reload whose decision resolves to a desired profile (a
+    `WriteDisposition::NoWrite` tick cannot verify anything, since `plan`'s
+    own `verify_drift` parameter is already unconditionally ignored for
+    that disposition, so it does not spend the one-shot check on a tick
+    that could not have used it). `crate::daemon`'s `TickPlanner::plan_tick`
+    for `MutatingPlanner<X>` now calls this instead of the Slice 4.7
+    hardcoded `self.plan(decision, epoch, false)`. **Honestly recorded as
+    currently a no-op in terms of observable EC behavior:** `last_confirmed_profile`
+    starts (and, on `reload`, resets to) `None`, so the very first `plan`
+    call after either event already has `unchanged == false` and therefore
+    already calls the executor regardless of `verify_drift`'s value --
+    `verify_drift` only changes behavior when `unchanged == true`, which
+    cannot be true on that first call. This was proven rigorously (not
+    assumed) before committing to this design: every reachable call
+    sequence from construction/reload was traced, and none can make
+    `verify_drift`'s value observable through `plan`'s own output, since
+    `last_confirmed_profile`'s reset is tied to the identical event that
+    renews the pending flag. A genuinely periodic or event-triggered
+    *steady-state* (`unchanged == true`) re-verification remains explicitly
+    future work -- a fixed interval was rejected as an invented tunable
+    design §15 does not specify (the same reasoning Slice 4.7 itself
+    already recorded for punting on this entirely). This still closes Slice
+    4.7's honest gap with a concrete, tested, forward-compatible seam (a
+    real `verify_drift: true` value is now genuinely computed and passed,
+    not permanently hardcoded `false`) rather than leaving the cadence
+    undecided. `plan_tick_with_pending_drift_check_consumes_its_one_shot_flag_exactly_once`
+    (`src/action.rs`) proves the one property genuinely observable through
+    `plan`'s own output: the flag does not stay permanently set (a second
+    identical tick after the first does not also verify).
+
+- **4. Aggressiveness/safety invariants:** covered above (item 3's
+  `mutating_transitions_...` test and its own doc comment) -- the
+  daemon-path *composition* proof, explicitly citing and not duplicating
+  `crate::thermal::validate_candidate`'s (`src/thermal.rs`) and
+  `crate::config`'s `ProfilePolicy` bounds validation's own already-exhaustive
+  property/grid coverage.
+
+- **5. Operator docs:** new `docs/operations.md` (a new top-level operator
+  reference file, alongside `docs/design.md`; `README.md` gained a one-line
+  pointer to it, mirroring its existing `docs/design.md` link). Covers
+  exactly what and when the mutating daemon writes (startup baseline,
+  transitions, the one-shot post-startup/-reload drift check, graceful
+  baseline stop, `AUTO_FAN_CTRL` after every verified `SET`), how to review
+  intent first (`--observe --foreground --record OUTPUT.jsonl`, then
+  `framework-fanctl explain`/`replay`), design §24's recovery command order
+  (`apply responsive`, `restore`, suspend/resume/reboot/EC reset), and an
+  explicit statement that mutating invocation needs the same
+  explicit-permission hardware-approval gate as `apply`/`restore`, every
+  time, regardless of prior approvals.
+
+- **Quality gates (whole slice, run after every piece above):**
+  `timeout 60s cargo fmt --all` (two reformat passes needed across the
+  session, then `--check` clean), `timeout 240s cargo clippy --all-targets
+  --all-features -- -D warnings` clean after three fixes (`#[allow(clippy::too_many_arguments)]`
+  on `apply_profile_with_lock` and `mutating::run_cli`, mirroring this
+  module's own established precedent for wide, seam-generic entry points;
+  `clippy::clone_on_copy` on a `ProfilePolicy` value, which is `Copy`;
+  `#[allow(clippy::too_many_lines)]` on the two-full-daemon-run restart
+  test, matching this module's own established long-flat-fixture-test
+  precedent), `timeout 400s cargo test --all-targets --all-features` (801
+  hardware-independent tests, up from Slice 4.8's own recorded 787 -- 14 net
+  new: 2 in `transaction.rs`, 5 in `action.rs`, 7 in `daemon.rs`; both
+  hardware integration tests remained ignored and were not selected)
+  **[Note, 2026-07-19 coverage-gate addendum: none of these 7 new
+  `daemon.rs` tests exercised `mutating::run_cli`/`run_production_cli`
+  itself -- only `mutating::run_daemon` directly, one layer below the CLI
+  seam. The parent's broad coverage gate later caught this: the entire
+  `daemon::mutating` CLI seam was completely untested. See the addendum
+  below.]**, and
+  `timeout 120s cargo +1.85.0 check --all-targets --all-features` all
+  passed.
+
+- **Safety:** no real `/dev/cros_ec`, `/proc`, `/sys`, DMI, hwmon, or
+  power-supply path was opened by any test or by this agent -- every
+  `#[cfg(not(test))]` production adapter (including the new
+  `LiveMutatingTelemetrySource`/`run_production_cli`, target-gated to
+  `linux`/`x86_64` where they touch `crate::ec::open_default_thermal_writer`)
+  was compiled (via clippy and the MSRV check) but never executed. No
+  ignored/hardware test ran; `tests/hardware_readonly.rs`/`tests/hardware_write.rs`
+  were not touched. No `framework-fand`/`framework-fanctl` binary was run.
+  Every EC interaction in every new test is through `crate::ec::fake::FakeEcTransport`;
+  every real filesystem interaction (lock/snapshot fixtures) is confined to
+  `std::env::temp_dir()`-rooted, per-test-unique, `Drop`-cleaned
+  directories, the same convention `crate::lock`/`crate::transaction`'s own
+  test suites already established. No new Cargo dependency, `unsafe` code,
+  or new binary was added (`Rc<RefCell<..>>` and `std::io::sink()` are both
+  `std`). No git write command ran. `docs/impl-log/prompts/phase-3-claude.md`
+  was not touched. The reserved "Mandatory stop before any real invocation"
+  checklist above and its checkpoint remain completely unchecked and
+  untouched.
+
+- **Not validated here (parent-owned):** coverage
+  (`cargo +nightly-2026-07-18 llvm-cov`) and `make mutation-daemon`/
+  `make mutation-action`/`make mutation-transaction` were deliberately not
+  run, per the task's explicit instruction.
+
+- **Not yet satisfied / honest gaps:**
+  - The drift-verification cadence rule is, by rigorous construction,
+    currently a no-op in terms of observable EC behavior (see item 3's own
+    detailed note) -- a real periodic or steady-state re-verification is
+    future work, not invented here to avoid an undocumented magic constant.
+  - Lock loss cannot be observed through the real
+    `PreAcquiredMutationLock` (`poll_lost` always `false`); only
+    `FakeMutationLock`'s independent, pre-existing simulation proves that
+    suppression path.
+  - Real `SIGTERM`/`SIGHUP` handling remains absent from the mutating
+    production binary, identically to observe's own already-recorded gap:
+    a real deployment relies on the process's default signal disposition,
+    which means the graceful stop-behavior baseline apply this slice
+    fake-tests is not reachable through a real, unmodified deployment
+    today either. `docs/operations.md` records the resulting recovery
+    posture (the EC keeps the last verified profile; `apply responsive`/
+    `restore` are the documented recovery commands) rather than treating
+    this as silently resolved.
+  - The Slice 4.10 user-service/lifecycle checklist, and the entire
+    "Mandatory stop before any real invocation" checklist above, remain
+    open and are not this slice's job.
+  - **[Added by the 2026-07-19 addendum below, closed by that same pass:
+    `mutating::run_cli`/`run_production_cli`'s own CLI seam (argument
+    parsing, `resolve_context`, the explicit `[policy]` check, runtime-dir
+    resolution, the real lock acquisition, `build_executor`, and every exit
+    code each maps to) had zero direct test coverage at slice-close time,
+    and `run_cli`'s own doc comment cited a test that did not exist. Not
+    caught by this slice's own quality gates because `cargo test`/clippy/
+    fmt/MSRV all pass regardless of line coverage; only the parent's
+    subsequent broad `llvm-cov` gate (workspace lines below the 98.2%
+    floor) surfaced it.]**
+
+### Addendum: coverage-gate follow-up (2026-07-19)
+
+A parent coverage gate run after this slice closed found the workspace
+below its 98.2%-lines floor (97.65%), with the entire `daemon::mutating`
+CLI seam (`src/daemon.rs`, `resolve_context`, argument parsing,
+`PreAcquiredMutationLock`, and `run_cli`, roughly lines 2065-2407)
+completely untested, plus the phantom test citation in `run_cli`'s own doc
+comment (`mutating_cli_never_calls_build_executor_when_a_prerequisite_refuses`,
+a test name that was never written) and several smaller uncovered spots
+across `src/daemon.rs`, `src/action.rs`, and `src/transaction.rs`. This
+addendum records the corrective pass, run as a bounded follow-up task in
+the `tdd/phases-1-4` worktree (uncommitted, alongside this slice's own
+still-uncommitted work).
+
+**Added:**
+
+- A full `mutating::run_cli` test suite (`src/daemon.rs`, new section
+  after the existing `mutating::run_daemon` tests): usage errors (missing
+  `--config`, unknown flag, `--observe` and `--record` both correctly
+  refused as ordinary usage errors since `parse_mutating_arguments`
+  recognizes neither, missing `--foreground`), configuration read failure
+  (`Permission`/`Transport`), configuration syntax error, a semantic
+  configuration violation, a configuration with no `[policy]` table
+  (`run_cli`'s own explicit check, distinct from `resolve_context`'s
+  semantic-validation path), a platform identity read failure, a platform
+  mismatch, a runtime-directory resolution failure, a real lock-already-held
+  contention (a genuine `crate::lock::acquire_lock` call against a
+  temp-dir-scoped lock this same test process already holds, mirroring
+  `crate::lock::tests::a_second_acquisition_while_the_first_guard_is_held_is_rejected_with_our_own_pid`'s
+  own fixture pattern -- `ExitCode::LockContention`, distinct from every
+  other refusal code), a `build_executor` failure (mapped through
+  `crate::status::ec_error_category`, with a direct assertion that the
+  lock is released afterward via a successful re-acquisition), and a full
+  happy path (two real ticks -- responsive, then a boost-triggering sample
+  -- through a fake, EC-free `build_executor`-constructed executor, driven
+  to `Signal::Terminate`, asserting the exit code, the terminated-message
+  text, the startup/readback log events, and the executor's own call
+  sequence via an externally shared call log, since the constructed
+  executor is consumed inside `run_cli` and never handed back to the
+  caller). Every startup-refusal test drives `build_executor` through a
+  shared `panicking_build_executor` helper that panics if ever called --
+  together these are the "never calls `build_executor` when a prerequisite
+  refuses" proof, one refusing prerequisite per test rather than a single
+  combined one, mirroring `observe::run_never_touched_cli`'s established
+  bundling style. `run_cli`'s doc comment was rewritten to cite this real
+  test suite by name instead of the phantom one. No production signature
+  changed: `mutating::run_cli` was already fully seamed (it already took
+  an injectable `build_executor` closure alongside its other injected
+  seams), so no refactor was needed to make it testable -- the gap was
+  purely a missing test suite, not a missing seam.
+- `observe_cli_maps_a_platform_identity_read_failure_to_the_expected_exit_code`
+  and `observe_cli_maps_a_run_daemon_error_to_the_expected_exit_code_through_the_cli_seam`
+  (`src/daemon.rs`): `observe::resolve_context`'s own identity-read-failure
+  mapping and `observe::run_cli`'s own `run_daemon`-error presentation arm
+  had the identical gap as their `mutating` counterparts and were closed
+  the same way.
+- `mutating_stop_with_baseline_behavior_writes_no_completed_action_record_when_the_final_apply_is_refused`
+  (`src/daemon.rs`): every existing graceful-stop test queued an
+  `Applied`-family outcome for the stop-time synthetic apply, so
+  `MutatingHooks::on_stop`'s own `if let Some(diff) = executor_outcome_diff(&outcome)`
+  branch always took its `Some` arm; this test drives the `None` arm (a
+  refused stop-time apply) instead.
+- `action_executor_core_apply_with_lock_maps_an_automatic_control_not_confirmed_outcome`
+  (`src/action.rs`): `ActionExecutorCore::apply_with_lock`'s own
+  `ApplyCompletion::AppliedAutomaticControlNotConfirmed` mapping arm was
+  previously exercised only indirectly, through `FakeActionExecutor`-queued
+  outcomes in `src/daemon.rs`'s own test suite, which never drives this
+  real EC-mapping logic at all. Mirrors
+  `transaction::tests::apply_reports_automatic_control_not_confirmed_without_retrying_or_losing_the_verified_set`'s
+  own fixture shape.
+- `apply_refuses_when_capturing_the_baseline_snapshot_fails`
+  (`src/transaction.rs`): `apply_profile`'s own
+  `ApplyRefusal::BaselineCaptureFailed` mapping was previously reached only
+  by constructing the value directly to check its `Display` text, never
+  through `apply_profile`/`apply_profile_with_lock` itself. Uses
+  `apply_profile_with_lock` with a lock acquired against a separate
+  throwaway fixture directory (`_lock` is compile-time proof only, never
+  dereferenced) so the real lock acquisition -- which lives in the same
+  confined directory `capture_original_snapshot` writes to -- does not
+  itself observe the read-only target directory first.
+
+**Classified and left alone (accepted `?`-propagation / test-guard
+patterns, not production logic):** every other line the parent's gate
+flagged resolved, on inspection, to one of two already-established,
+accepted shapes and was not given a dedicated test:
+
+- `?`-propagation of an already-tested `write_record`/`hooks.on_stop`
+  failure at a call site structurally identical to the one call site
+  `observe_sink_write_failure_is_reported_and_never_silently_dropped`
+  already proves in general (`src/daemon.rs` ~763, 853, 934, 988, 995,
+  1003, 1031, 1057, 1946, 1955): each is a distinct source line but the
+  same accepted pattern this codebase already applies exactly once per
+  module rather than once per call site.
+- `panic!`/`else { panic!(...) }` test-assertion guards and never-called
+  fake trait-method stubs, whose entire point is staying uncovered
+  (`src/daemon.rs` ~3406, 3646, 3862-3903, 5020, 5713, 5960, 6368-6474;
+  `src/action.rs` ~1636, 1865, 2112). `src/transaction.rs` ~2962-2983
+  (`never_read_clock`'s own panic body and an `else { panic!(...) }`
+  guard) is the identical pattern.
+- `src/action.rs` ~2199-2201: a match arm inside a *test's own* helper
+  (`mutating_mode_scripted_sequence_produces_a_replay_valid_trace`)
+  duplicating `src/daemon.rs`'s already-exhaustively-tested
+  `executor_outcome_diff` production match for building expected trace
+  records -- test-code, not production logic, and the production original
+  is already fully covered.
+
+**Log corrections:** the two bracketed `[Correction, 2026-07-19 ...]`/
+`[Note, 2026-07-19 ...]` notes inline above, plus the honest-gaps bullet
+immediately above this addendum, mark every place the original Slice 4.9
+evidence text described `mutating::run_cli` as an established, mirrored
+seam without disclosing that it carried no test coverage of its own.
+
+**Quality gates (this addendum only):** `timeout 60s cargo fmt --all`
+(one reformat pass, then `--check` clean), `timeout 240s cargo clippy
+--all-targets --all-features -- -D warnings` clean with no new
+`#[allow(...)]` needed, `timeout 400s cargo test --all-targets
+--all-features` (821 hardware-independent tests, up from this slice's own
+801 -- 20 net new: 1 in `transaction.rs`, 1 in `action.rs`, 18 in
+`daemon.rs`; both hardware integration tests remained ignored), and
+`timeout 120s cargo +1.85.0 check --all-targets --all-features` all
+passed. No git write ran; `docs/impl-log/prompts/phase-3-claude.md` was
+not touched; no real hardware, `/proc`, `/sys`, or DMI path was opened
+(every new fixture is a `std::env::temp_dir()`-rooted, per-test-unique,
+`Drop`-cleaned directory, the same convention this slice's own tests
+already used); no ignored/hardware test ran; no new dependency, `unsafe`
+code, or binary was added. `make check`/`llvm-cov`/`make mutation-*`
+were deliberately not run here, per this addendum's own task instruction
+-- the parent re-runs the broad gate.
+
+Parent broad gate and mutation (2026-07-19, orchestrator-run):
+
+- The FIRST parent gate after the original Slice 4.9 implementation FAILED
+  at 97.65% workspace lines: the entire `mutating::run_cli` seam
+  (~340 lines) carried zero tests despite the original evidence describing
+  it as an established, tested seam, and its doc comment cited a
+  nonexistent test. The fix addendum above closed the bulk; the parent then
+  closed the remaining production arms directly (golden mapping tests for
+  the mutating module's `lock_error_code`/`runtime_dir_error_code`/
+  `daemon_error_code`, the `PreAcquiredMutationLock` absent-guard defensive
+  arm, and the `Cancelled`/`Err` presentation arms driven end-to-end
+  through `mutating::run_cli`; four tests, helpers widened to
+  `pub(super)` matching the observe module's identical convention). The
+  one remaining uncovered production region is `run_cli`'s
+  `MutatingPlanner::new` error arm, structurally pre-empted by
+  `resolve_context`'s own earlier missing-`[policy]` rejection -- the same
+  accepted pre-emption class as `transaction::apply_profile`'s
+  `BaselineCaptureFailed` row in the README coverage-exceptions table.
+- Final canonical `timeout 500s make check`: 825 hardware-independent
+  tests (ignored hardware tests not selected), 98.23% workspace lines
+  against the 98.2% floor, exit 0.
+- Mutation, 0 missed / 0 timeouts everywhere: `MUTANTS_JOBS=1 make
+  mutation-daemon` 89 mutants (50 caught, 39 unviable; the
+  `PreAcquiredMutationLock::acquire -> Ok(())` mutant the first run missed
+  is now killed by the absent-guard test); `make mutation-transaction` 161
+  mutants (116 caught, 45 unviable — the new `apply_profile_with_lock`
+  split introduced one net additional mutant over Slice 2.8's 160, and no
+  survivor); `make mutation-action` 36 mutants (20 caught, 16 unviable,
+  from the earlier re-run after `ActionExecutorCore` landed).
+- No real non-observe invocation occurred at any point; the "Mandatory
+  stop before any real invocation" checklist below remains untouched and
+  the reserved checkpoint `test: validate policy switching on supported
+  hardware` was NOT created.
 
 ## Slice 4.10: user service and lifecycle tests
 

@@ -59,36 +59,61 @@
 //! over a small internal [`TickPlanner`]/[`ModeHooks`] pair, rather than two
 //! independently maintained ~150-line loops.
 //!
-//! # Drift-verification cadence: explicitly deferred
+//! # Drift-verification cadence: resolved (Phase 4 Slice 4.9)
 //!
 //! [`crate::action::mutating::MutatingPlanner::plan`]'s own doc comment
-//! leaves periodic drift-verification cadence ("how often, and under what
+//! left periodic drift-verification cadence ("how often, and under what
 //! runtime condition, a real daemon loop would set `verify_drift: true`") to
-//! this slice. This slice's adjudicated answer: `verify_drift` is always
-//! `false`. The acceptance criteria for this slice require proving the
-//! "call the executor only when the desired profile changes" path (already
-//! fully proven by `crate::action`'s own suite) through this runtime's loop
-//! shape; a periodic cadence is a genuinely new tunable (an interval or
-//! sample count) that design §15 does not specify anywhere, so inventing one
-//! here would be exactly the kind of undocumented magic constant this
-//! project's own testing discipline (`AGENTS.md`) warns against. Left as an
-//! honest, explicitly recorded gap for a later slice.
+//! a later slice; Phase 4 Slice 4.7's own interim answer was `verify_drift:
+//! false`, unconditionally, forever -- an honest, explicitly recorded gap,
+//! not a decision. Phase 4 Slice 4.9 resolves it:
+//! [`TickPlanner::plan_tick`] for [`action::mutating::MutatingPlanner`] now
+//! calls [`action::mutating::MutatingPlanner::plan_tick_with_pending_drift_check`],
+//! whose own doc comment carries the full adjudicated rule (one verifying
+//! call per construction/reload, on the first tick that can use it) and its
+//! honestly-recorded current scope (currently a no-op in terms of
+//! observable EC behavior, since the very first post-construction/-reload
+//! tick already calls the executor unconditionally for an unrelated reason;
+//! a genuinely periodic or event-triggered *steady-state* re-verification
+//! remains future work, deliberately not invented here to avoid the exact
+//! undocumented-magic-constant shape `AGENTS.md`'s testing discipline warns
+//! against). The underlying `verify_drift: true` repair mechanism itself
+//! (`crate::action::mutating::MutatingPlanner::plan`) is unchanged from
+//! Slice 4.6/4.7 and was already fully tested there; this slice only
+//! decides, and wires, when it fires.
 //!
-//! # Mutation lock: seam-level only
+//! # Mutation lock: seam-level, now backed for real (Phase 4 Slice 4.9)
 //!
-//! [`MutationLock`] is a new seam this slice introduces, independent of
-//! [`crate::lock::acquire_lock`]/[`crate::lock::LockGuard`] (which have no
-//! public constructor reachable outside a real filesystem acquisition, and
-//! no "still held" liveness check at all -- this codebase's mutation lock is
-//! a pure acquire-time, `/proc`-staleness-probed primitive, not a live
-//! liveness channel; see `crate::lock`'s own module doc comment). This
-//! slice's tests use a fake implementation that can simulate loss on demand.
-//! How [`MutationLock`]'s production implementation should relate to
-//! [`crate::lock::acquire_lock`], and whether "loss" can be observed for
-//! real at all, is Slice 4.8/4.9's own recorded design task -- this slice
-//! does not modify `crate::lock` or `crate::transaction`, and does not weaken
-//! `crate::transaction::apply_profile`'s own per-apply lock acquisition
-//! (still the only real EC-write-time lock check that exists today).
+//! [`MutationLock`] is a seam independent of [`crate::lock::acquire_lock`]/
+//! [`crate::lock::LockGuard`] (which have no public constructor reachable
+//! outside a real filesystem acquisition, and no "still held" liveness check
+//! at all -- this codebase's mutation lock is a pure acquire-time,
+//! `/proc`-staleness-probed primitive, not a live liveness channel; see
+//! `crate::lock`'s own module doc comment). Phase 4 Slice 4.7's tests used
+//! only a fake implementation that can simulate loss on demand -- how
+//! [`MutationLock`]'s production implementation should relate to
+//! [`crate::lock::acquire_lock`] was left as a recorded design task. Phase 4
+//! Slice 4.9 resolves it: `mutating::run_cli`/`mutating::run_production_cli`
+//! perform the real, once-only [`crate::lock::acquire_lock`] call themselves
+//! (strictly before opening the write-capable EC transport), share the
+//! resulting guard with [`action::mutating::LinuxActionExecutor`] via a
+//! [`action::mutating::SharedLockGuard`], and wrap it in
+//! `mutating::PreAcquiredMutationLock` so this function's own
+//! `lock.acquire()` call becomes a pure confirmation rather than a second,
+//! self-contending acquisition (`crate::lock::acquire_lock` is not reentrant
+//! within one process). This does not modify `crate::lock` or
+//! `crate::transaction`'s own per-apply lock acquisition
+//! ([`crate::transaction::apply_profile`], unchanged) -- it adds a second,
+//! purely additive entry point,
+//! [`crate::transaction::apply_profile_with_lock`], that takes proof of an
+//! already-held lock by reference instead of acquiring one; see that
+//! function's own doc comment for the full daemon-lock design and
+//! `docs/design.md` §21's amendment. "Loss" still cannot be observed for
+//! real: `mutating::PreAcquiredMutationLock::poll_lost` always returns
+//! `false` (an honestly recorded gap, the same class as `observe`'s own
+//! `NoSignalSource`/`ProcessCancellation` precedents) -- the Slice 4.7 fake
+//! (`FakeMutationLock::with_loss`) remains this codebase's only tested proof
+//! of the lock-loss suppression path.
 //!
 //! # Reload semantics
 //!
@@ -564,8 +589,11 @@ fn previous_endpoints_guess(
 // ---------------------------------------------------------------------
 
 /// Bridges [`action::observe::ObservePlanner`]/[`action::mutating::MutatingPlanner`]
-/// for [`run_loop`]. `plan_tick` always uses `verify_drift: false` (see this
-/// module's top-of-file doc comment, "Drift-verification cadence").
+/// for [`run_loop`]. Observe mode's `verify_drift` is always meaningless (no
+/// executor to verify against); mutating mode's cadence is
+/// [`action::mutating::MutatingPlanner::plan_tick_with_pending_drift_check`]'s
+/// own decision (Phase 4 Slice 4.9; see this module's top-of-file doc
+/// comment, "Drift-verification cadence").
 trait TickPlanner {
     fn plan_tick(
         &mut self,
@@ -598,7 +626,11 @@ impl<X: action::mutating::ActionExecutor> TickPlanner for action::mutating::Muta
         decision: &Decision,
         epoch: SampleEpoch,
     ) -> (PlannedAction, Option<action::mutating::ExecutorOutcome>) {
-        self.plan(decision, epoch, false)
+        // Phase 4 Slice 4.9: the drift-verification cadence decision lives
+        // on `MutatingPlanner` itself (`plan_tick_with_pending_drift_check`'s
+        // own doc comment has the full adjudication and honest scope note),
+        // not here -- this bridge only forwards to it.
+        self.plan_tick_with_pending_drift_check(decision, epoch)
     }
     fn configuration(&self) -> &Configuration {
         self.configuration()
@@ -1820,10 +1852,12 @@ pub mod mutating {
         planned_action_profile_name, previous_endpoints_guess, readback_outcome_log, run_loop,
         write_record,
     };
-    use crate::action::mutating::{ActionExecutor, MutatingPlanner};
+    use crate::action::mutating::{ActionExecutor, MutatingPlanner, SharedLockGuard};
     use crate::policy::{Decision, PolicyState, Reason, WriteDisposition};
+    use crate::status::ExitCode;
     use crate::trace::TraceRecord;
     use crate::watch::{Cancellation, ScheduleClock, Sleeper};
+    use std::io;
 
     struct MutatingHooks<L: MutationLock> {
         lock: L,
@@ -1978,13 +2012,685 @@ pub mod mutating {
         )
         // `hooks` (and the `lock` it owns) drops here on every return path.
     }
+
+    // -------------------------------------------------------------------
+    // Phase 4 Slice 4.9: the `framework-fand` (non-`--observe`) binary's
+    // testable CLI seam, and the production adapters it wires into
+    // `run_daemon` above.
+    //
+    // # Daemon-lock design, wired end to end
+    //
+    // Design §21 requires `framework-fand` to hold the mutation lock for its
+    // entire lifetime. [`run_cli`]/[`run_production_cli`] perform the real,
+    // once-only [`crate::lock::acquire_lock`] call themselves -- *before*
+    // the write-capable EC transport is ever opened (`build_executor` is
+    // called strictly after the lock succeeds, satisfying "every
+    // prerequisite failure is a structured startup refusal before any EC
+    // open/write") -- and hand the resulting guard to both
+    // [`action::mutating::LinuxActionExecutor`] (via a
+    // [`SharedLockGuard`], borrowed once per `apply` and passed to
+    // [`crate::transaction::apply_profile_with_lock`]) and this module's own
+    // [`PreAcquiredMutationLock`] (which `run_daemon`'s own
+    // `lock.acquire()` call then merely confirms, since
+    // `crate::lock::acquire_lock` is not reentrant within one process and
+    // must only ever be called once for the lock the daemon holds). See
+    // `crate::action::mutating::LinuxActionExecutor`'s own doc comment and
+    // `crate::transaction::apply_profile_with_lock`'s own doc comment for
+    // the full mechanism.
+    //
+    // # Observe's structural write-freedom proof survives unchanged
+    //
+    // This section imports `crate::ec` and `crate::transaction` freely --
+    // `grep`-confirmed, and expected: this is the mutating arm, whose entire
+    // job is reaching those write-capable APIs. The `observe` module above
+    // is completely untouched by this slice (`git diff` proof: only new
+    // text was added inside `pub mod mutating` and this module's own
+    // top-of-file/`MutationLock` doc comments) and still imports neither
+    // `crate::ec` nor `crate::transaction` anywhere -- the structural proof
+    // is a *module-level* property (`observe`'s own import list), not a
+    // property of the binary as a whole, so `framework-fand` gaining a
+    // mutating arm beside it changes nothing about what `--observe` can
+    // reach. `src/bin/framework-fand.rs`'s `main` dispatches to exactly one
+    // of `observe::run_production_cli`/`mutating::run_production_cli` based
+    // on `--observe`'s presence in `argv`, never both, so an `--observe`
+    // invocation never even references this module's symbols.
+    // -------------------------------------------------------------------
+
+    /// Resolves this run's [`TraceContext`] and validated [`Configuration`].
+    /// A near-duplicate of `observe::resolve_context` (private to that
+    /// module, and not reused per this module's own duplication precedent
+    /// -- see the top-of-file doc comment's "Drift-verification cadence"/
+    /// "Mutation lock" sections for the same established practice of a
+    /// small, independent copy over a new cross-module dependency).
+    fn resolve_context<R>(
+        config_path: &str,
+        read_config: R,
+        policy: &ProfilePolicy,
+        read_identity: impl FnOnce() -> Result<
+            crate::platform::PlatformIdentity,
+            crate::host::IdentityError,
+        >,
+    ) -> Result<(TraceContext, Configuration), (ExitCode, String)>
+    where
+        R: FnOnce(&str) -> io::Result<String>,
+    {
+        let source = read_config(config_path).map_err(|error| {
+            (
+                super::observe::io_error_code(&error),
+                format!("framework-fand: error\nerror: failed to read configuration: {error}\n"),
+            )
+        })?;
+        let document = crate::config::parse(&source).map_err(|error| {
+            (
+                ExitCode::InvalidConfigSyntax,
+                format!("framework-fand: error\nerror: invalid configuration syntax at {error}\n"),
+            )
+        })?;
+        let configuration = crate::config::validate(&document, policy).map_err(|errors| {
+            use std::fmt::Write as _;
+            let code = crate::config::semantic_error_code(&errors);
+            let mut text = String::from("framework-fand: error\nerror: invalid configuration:\n");
+            for violation in errors.violations() {
+                writeln!(text, "  - {violation}").expect("string write");
+            }
+            (code, text)
+        })?;
+        let digest = crate::trace::ConfigurationDigest::from_configuration(&configuration);
+        let identity = read_identity().map_err(|error| {
+            (
+                crate::status::exit_code(crate::status::identity_error_category(&error)),
+                format!("framework-fand: error\nerror: {error}\n"),
+            )
+        })?;
+        let fingerprint = crate::platform::SUPPORTED_PLATFORM
+            .match_identity(&identity)
+            .map_err(|mismatch| {
+                (
+                    ExitCode::Unsupported,
+                    format!("framework-fand: error\nerror: {mismatch}\n"),
+                )
+            })?;
+        Ok((
+            TraceContext {
+                platform: crate::trace::TracePlatformFingerprint::from(&fingerprint),
+                configuration_digest: digest,
+            },
+            configuration,
+        ))
+    }
+
+    /// Maps a startup-time [`crate::snapshot::SnapshotError`] (resolving
+    /// `--runtime-dir`/`XDG_RUNTIME_DIR` before the lock can even be
+    /// attempted) to an exit code. Not sub-classified as finely as
+    /// `crate::transaction`'s own private `snapshot_error_category` (not
+    /// reachable from this module): every shape here is an environment/
+    /// filesystem prerequisite failure, distinct from every other named
+    /// startup-refusal class (`Usage`/`InvalidConfigSyntax`/
+    /// `InvalidConfigSemantics`/`Unsupported`/`LockContention`), so
+    /// [`ExitCode::Transport`] is this module's adjudicated, sufficient
+    /// choice; the exact cause remains in the printed `Display` text.
+    pub(super) fn runtime_dir_error_code(_error: &crate::snapshot::SnapshotError) -> ExitCode {
+        ExitCode::Transport
+    }
+
+    /// Maps a startup-time [`crate::lock::LockError`] (the real,
+    /// once-only [`crate::lock::acquire_lock`] call `run_cli` performs
+    /// before opening any EC transport) to an exit code.
+    /// [`crate::lock::LockError::Contended`] is design §21's own "fail
+    /// clearly" case and gets its own distinct
+    /// [`ExitCode::LockContention`]; every other lock-file I/O/directory
+    /// shape collapses to [`ExitCode::Transport`], mirroring
+    /// [`runtime_dir_error_code`]'s identical reasoning.
+    pub(super) fn lock_error_code(error: &crate::lock::LockError) -> ExitCode {
+        match error {
+            crate::lock::LockError::Contended { .. } => ExitCode::LockContention,
+            crate::lock::LockError::Directory(_) | crate::lock::LockError::Io(_) => {
+                ExitCode::Transport
+            }
+        }
+    }
+
+    /// Maps every [`DaemonError`] variant to an exit code. A near-duplicate
+    /// of `observe::daemon_error_code` (see [`resolve_context`]'s own
+    /// duplication rationale): unlike observe, [`DaemonError::LockAcquire`]
+    /// *is* reachable here (`run_daemon`'s own `lock.acquire()` call, via
+    /// [`PreAcquiredMutationLock`]) -- though in practice it can only ever
+    /// observe the already-resolved, already-populated guard as `Some` (see
+    /// [`PreAcquiredMutationLock::acquire`]'s own doc comment), since
+    /// `run_cli` itself already performed and mapped the real acquisition
+    /// failure before this point. Kept real (not `unreachable!()`) as a
+    /// defensive, exhaustively-typed fallback, mapped to the same
+    /// [`ExitCode::LockContention`] a genuine startup contention gets.
+    pub(super) fn daemon_error_code(error: &DaemonError) -> ExitCode {
+        match error {
+            DaemonError::Schedule(_) | DaemonError::Conversion(_) | DaemonError::Encode(_) => {
+                ExitCode::Verification
+            }
+            DaemonError::TelemetrySource(_) | DaemonError::Sink(_) => ExitCode::Transport,
+            DaemonError::LockAcquire(_) => ExitCode::LockContention,
+        }
+    }
+
+    fn usage_error(output: &mut impl Write) -> ExitCode {
+        super::observe::write_text_or_exit(
+            output,
+            "usage: framework-fand --config FILE --foreground\n",
+            ExitCode::Usage,
+        )
+    }
+
+    struct MutatingArguments {
+        config_path: String,
+        foreground: bool,
+    }
+
+    /// Parses `--config FILE --foreground` in any flag order (design §16).
+    /// Returns `None` for any unrecognized token (including `--observe` and
+    /// `--record`, neither of which this mode accepts -- design's own two
+    /// invocation forms are distinct, and `src/bin/framework-fand.rs`'s
+    /// `main` never forwards `--observe`'s presence to this parser at all),
+    /// a flag missing its value, or a missing `--config`.
+    fn parse_mutating_arguments<S: AsRef<str>>(arguments: &[S]) -> Option<MutatingArguments> {
+        let mut config_path = None;
+        let mut foreground = false;
+        let mut iterator = arguments.iter();
+        while let Some(token) = iterator.next() {
+            match token.as_ref() {
+                "--config" => config_path = Some(iterator.next()?.as_ref().to_owned()),
+                "--foreground" => foreground = true,
+                _ => return None,
+            }
+        }
+        Some(MutatingArguments {
+            config_path: config_path?,
+            foreground,
+        })
+    }
+
+    /// Wraps an already-acquired `crate::lock::LockGuard`, shared (via
+    /// [`SharedLockGuard`]) with this run's
+    /// [`action::mutating::LinuxActionExecutor`]. `run_cli`/
+    /// `run_production_cli` perform the real, once-only
+    /// [`crate::lock::acquire_lock`] call themselves, strictly before
+    /// opening the write-capable EC transport, then hand the
+    /// already-populated guard to this wrapper so [`run_daemon`]'s own
+    /// `lock.acquire()` call (its first statement, by that function's own
+    /// contract, unchanged from Slice 4.7) becomes a pure confirmation
+    /// rather than a second, self-contending acquisition attempt
+    /// (`crate::lock::acquire_lock` is not reentrant within one process).
+    pub(super) struct PreAcquiredMutationLock {
+        pub(super) guard: SharedLockGuard,
+    }
+
+    impl MutationLock for PreAcquiredMutationLock {
+        fn acquire(&mut self) -> Result<(), crate::lock::LockError> {
+            if self.guard.borrow().is_some() {
+                Ok(())
+            } else {
+                // Unreachable through `run_cli`/`run_production_cli`, which
+                // always populate `guard` before constructing this wrapper
+                // (see this type's own doc comment); kept as a real,
+                // honestly-typed error rather than `unreachable!()` so this
+                // type remains total.
+                Err(crate::lock::LockError::Contended { holder_pid: None })
+            }
+        }
+
+        /// No liveness channel exists for this mechanism (see
+        /// `crate::lock`'s own module doc comment -- a pure acquire-time,
+        /// `/proc`-staleness-probed primitive, not a live liveness signal).
+        /// Honestly recorded gap, the same "always returns a fixed value"
+        /// class as `observe::NoSignalSource::poll` (always `None`) and
+        /// `observe::ProcessCancellation::is_cancelled` (always `false`):
+        /// lock loss is never detected by this production implementation
+        /// today, so [`LogEvent::MutationLockLost`] is unreachable through
+        /// it -- the existing Slice 4.7 fake-lock-loss seam behavior
+        /// (`FakeMutationLock::with_loss`, this module's own test suite)
+        /// remains the only tested proof of that path.
+        fn poll_lost(&mut self) -> bool {
+            false
+        }
+    }
+
+    /// Validates `--config FILE --foreground` and orchestrates the
+    /// mutating-mode runtime through fully injected seams (mirroring
+    /// `observe::run_cli`'s established `run_cli`/`run_production_cli`
+    /// split, and every other subcommand's identical convention).
+    ///
+    /// **Ordering (every prerequisite failure before any EC open/write):**
+    /// usage -> configuration read/parse/validate -> platform identity
+    /// match -> `[policy]` table presence -> runtime-directory resolution
+    /// -> mutation-lock acquisition -> `build_executor` (the only step that
+    /// can open a real EC transport) -> planner construction -> the
+    /// runtime loop. `build_executor` is called exactly once, and only
+    /// after the lock has been acquired -- proven by this module's own
+    /// `run_mutating_cli_expecting_a_startup_refusal`-driven test suite
+    /// below (`mutating_cli_rejects_missing_config_flag_as_a_usage_error`
+    /// through `mutating_cli_lock_already_held_is_a_structured_contended_refusal_with_a_distinct_exit_code`),
+    /// each of which drives a distinct refusing prerequisite through a
+    /// `build_executor` closure (`panicking_build_executor`) that panics if
+    /// ever called, mirroring `observe`'s own `run_never_touched_cli`
+    /// "never-called seam" test style extended to this module's own extra
+    /// `build_executor` seam. `mutating_cli_maps_a_build_executor_failure_to_the_expected_exit_code_and_still_releases_the_lock`
+    /// then separately proves `build_executor` *is* reached, and mapped
+    /// correctly, once every earlier prerequisite has genuinely succeeded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_cli<A, S, R, X: ActionExecutor>(
+        arguments: A,
+        read_config: R,
+        policy: &ProfilePolicy,
+        read_identity: impl FnOnce() -> Result<
+            crate::platform::PlatformIdentity,
+            crate::host::IdentityError,
+        >,
+        runtime_dir_value: Option<&str>,
+        build_executor: impl FnOnce(
+            SharedLockGuard,
+            &std::path::Path,
+            &Configuration,
+        ) -> Result<X, crate::ec::EcError>,
+        telemetry: &mut impl TelemetrySource,
+        clock: &mut impl ScheduleClock,
+        sleeper: &mut impl Sleeper,
+        cancellation: &mut impl Cancellation,
+        signals: &mut impl SignalSource,
+        reload_reader: &mut impl ConfigReloadReader,
+        log: &mut impl LogSink,
+        output: &mut impl Write,
+    ) -> ExitCode
+    where
+        A: IntoIterator<Item = S>,
+        S: AsRef<str>,
+        R: FnOnce(&str) -> io::Result<String>,
+    {
+        let arguments: Vec<S> = arguments.into_iter().collect();
+        let Some(parsed) = parse_mutating_arguments(&arguments) else {
+            return usage_error(output);
+        };
+        if !parsed.foreground {
+            return usage_error(output);
+        }
+        let (context, configuration) =
+            match resolve_context(&parsed.config_path, read_config, policy, read_identity) {
+                Ok(value) => value,
+                Err((code, message)) => {
+                    return super::observe::write_text_or_exit(output, &message, code);
+                }
+            };
+        if configuration.policy().is_none() {
+            let message = format!(
+                "framework-fand: error\nerror: {}\n",
+                crate::action::PlannerConstructionError::MissingPolicyConfig
+            );
+            return super::observe::write_text_or_exit(
+                output,
+                &message,
+                ExitCode::InvalidConfigSemantics,
+            );
+        }
+        let runtime_dir = match crate::snapshot::resolve_runtime_dir(runtime_dir_value) {
+            Ok(dir) => dir,
+            Err(error) => {
+                return super::observe::write_text_or_exit(
+                    output,
+                    &format!("framework-fand: error\nerror: {error}\n"),
+                    runtime_dir_error_code(&error),
+                );
+            }
+        };
+        let guard = match crate::lock::acquire_lock(&runtime_dir) {
+            Ok(guard) => guard,
+            Err(error) => {
+                return super::observe::write_text_or_exit(
+                    output,
+                    &format!("framework-fand: error\nerror: {error}\n"),
+                    lock_error_code(&error),
+                );
+            }
+        };
+        let shared: SharedLockGuard = std::rc::Rc::new(std::cell::RefCell::new(Some(guard)));
+
+        let executor = match build_executor(shared.clone(), &runtime_dir, &configuration) {
+            Ok(executor) => executor,
+            Err(error) => {
+                return super::observe::write_text_or_exit(
+                    output,
+                    &format!(
+                        "framework-fand: error\nerror: cannot open the EC for writing: {error}\n"
+                    ),
+                    crate::status::exit_code(crate::status::ec_error_category(&error)),
+                );
+            }
+        };
+        let mut planner = match MutatingPlanner::new(&configuration, executor) {
+            Ok(planner) => planner,
+            Err(error) => {
+                return super::observe::write_text_or_exit(
+                    output,
+                    &format!("framework-fand: error\nerror: {error}\n"),
+                    ExitCode::InvalidConfigSemantics,
+                );
+            }
+        };
+        let lock = PreAcquiredMutationLock { guard: shared };
+        // No `--record` for mutating mode in this slice (design §16's
+        // second invocation form has no such flag); every trace record is
+        // discarded rather than persisted, matching `std::io::sink`'s own
+        // "always succeeds, keeps nothing" contract. Structured logs still
+        // flow through `log` regardless (design §18), exactly like
+        // observe's own "logs still flow, but --record is optional"
+        // decision (`docs/design.md` §16).
+        let mut sink = io::sink();
+
+        match run_daemon(
+            context,
+            &mut planner,
+            policy,
+            lock,
+            telemetry,
+            clock,
+            sleeper,
+            cancellation,
+            signals,
+            reload_reader,
+            log,
+            &mut sink,
+        ) {
+            Ok(DaemonOutcome::Cancelled) => super::observe::write_text_or_exit(
+                output,
+                "framework-fand: cancelled\n",
+                ExitCode::Success,
+            ),
+            Ok(DaemonOutcome::Terminated) => super::observe::write_text_or_exit(
+                output,
+                "framework-fand: terminated\n",
+                ExitCode::Success,
+            ),
+            Err(error) => super::observe::write_text_or_exit(
+                output,
+                &format!("framework-fand: error\nerror: {error}\n"),
+                daemon_error_code(&error),
+            ),
+        }
+    }
+
+    /// Opens the identical read-only hwmon/proc/power-supply root chain
+    /// `observe::LiveDaemonTelemetrySource::open` uses, duplicated here
+    /// rather than widened into a shared, cross-module type -- this
+    /// codebase already independently duplicates this exact chain three
+    /// times (`crate::watch`/`crate::record`/`daemon::observe`, each with
+    /// its own small `LiveOpenError` shape); this is the fourth, following
+    /// the same established precedent (see this module's parent doc
+    /// comment) rather than introducing a new shared abstraction.
+    #[cfg(not(test))]
+    struct LiveMutatingTelemetrySource {
+        hwmon: crate::host::SecureRoot,
+        device: crate::hwmon::HwmonDevice,
+        proc_root: crate::host::SecureRoot,
+        power_root: crate::host::SecureRoot,
+        sampler: crate::sampler::TelemetrySampler<ProductionTelemetryClock>,
+    }
+
+    #[cfg(not(test))]
+    impl LiveMutatingTelemetrySource {
+        fn open() -> Result<Self, LiveOpenError> {
+            let (hwmon, device) =
+                crate::hwmon::discover_default_cros_ec().map_err(|error| LiveOpenError {
+                    code: crate::status::exit_code(crate::status::hwmon_error_category(&error)),
+                    message: format!("cannot open read-only hwmon telemetry: {error}"),
+                })?;
+            let proc_root = crate::host::SecureRoot::open("/proc")
+                .map_err(|error| LiveOpenError::from_io(&error))?;
+            let mut power_root = crate::host::SecureRoot::open("/sys/class/power_supply")
+                .map_err(|error| LiveOpenError::from_io(&error))?;
+            power_root
+                .allow_canonical_target("/sys/devices")
+                .map_err(|error| LiveOpenError::from_io(&error))?;
+            Ok(Self {
+                hwmon,
+                device,
+                proc_root,
+                power_root,
+                sampler: crate::sampler::TelemetrySampler::new(ProductionTelemetryClock::new()),
+            })
+        }
+    }
+
+    #[cfg(not(test))]
+    impl TelemetrySource for LiveMutatingTelemetrySource {
+        fn sample(
+            &mut self,
+            epoch: SampleEpoch,
+        ) -> Result<super::TelemetrySample, super::TelemetrySourceError> {
+            let mut observer = crate::sampler::FilesystemObserver::new(
+                &self.hwmon,
+                &self.device,
+                &self.proc_root,
+                &self.power_root,
+            );
+            // Infallible in practice, mirroring `observe::LiveDaemonTelemetrySource`.
+            Ok(self.sampler.sample(&mut observer, epoch).sample)
+        }
+    }
+
+    #[cfg(not(test))]
+    struct LiveOpenError {
+        code: ExitCode,
+        message: String,
+    }
+
+    #[cfg(not(test))]
+    impl LiveOpenError {
+        fn from_io(error: &io::Error) -> Self {
+            Self {
+                code: if error.kind() == io::ErrorKind::PermissionDenied {
+                    ExitCode::Permission
+                } else {
+                    ExitCode::Transport
+                },
+                message: format!("cannot open read-only telemetry root: {error}"),
+            }
+        }
+    }
+
+    #[cfg(not(test))]
+    impl std::fmt::Display for LiveOpenError {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str(&self.message)
+        }
+    }
+
+    #[cfg(not(test))]
+    struct ProductionTelemetryClock {
+        origin: std::time::Instant,
+    }
+
+    #[cfg(not(test))]
+    impl ProductionTelemetryClock {
+        fn new() -> Self {
+            Self {
+                origin: std::time::Instant::now(),
+            }
+        }
+    }
+
+    #[cfg(not(test))]
+    impl crate::sampler::MonotonicClock for ProductionTelemetryClock {
+        fn now(&mut self) -> crate::telemetry::MonotonicTime {
+            crate::telemetry::MonotonicTime::new(self.origin.elapsed())
+        }
+    }
+
+    /// Duplicated verbatim from `daemon::observe`/`crate::record`/
+    /// `crate::watch`'s own identical `ProductionScheduleClock` (each
+    /// module keeps its own copy; see this module's parent doc comment).
+    #[cfg(not(test))]
+    struct ProductionScheduleClock {
+        origin: std::time::Instant,
+    }
+
+    #[cfg(not(test))]
+    impl ProductionScheduleClock {
+        fn new() -> Self {
+            Self {
+                origin: std::time::Instant::now(),
+            }
+        }
+    }
+
+    #[cfg(not(test))]
+    impl ScheduleClock for ProductionScheduleClock {
+        fn now(&mut self) -> Result<crate::telemetry::MonotonicTime, crate::watch::ScheduleError> {
+            Ok(crate::telemetry::MonotonicTime::new(self.origin.elapsed()))
+        }
+    }
+
+    #[cfg(not(test))]
+    struct ProductionSleeper {
+        origin: std::time::Instant,
+    }
+
+    #[cfg(not(test))]
+    impl Sleeper for ProductionSleeper {
+        fn sleep_until(
+            &mut self,
+            deadline: crate::telemetry::MonotonicTime,
+        ) -> Result<crate::watch::SleepOutcome, crate::watch::ScheduleError> {
+            let now = self.origin.elapsed();
+            if let Some(remaining) = deadline.get().checked_sub(now) {
+                std::thread::sleep(remaining);
+            }
+            Ok(crate::watch::SleepOutcome::Slept)
+        }
+    }
+
+    #[cfg(not(test))]
+    struct ProcessCancellation;
+
+    #[cfg(not(test))]
+    impl Cancellation for ProcessCancellation {
+        fn is_cancelled(&mut self) -> bool {
+            false
+        }
+    }
+
+    /// Production-readiness gap, honestly recorded, mirroring
+    /// `observe::NoSignalSource`'s identical precedent and reasoning
+    /// (real `SIGTERM`/`SIGHUP` handling needs `unsafe` FFI or a new
+    /// dependency, both outside this slice's scope per `AGENTS.md`).
+    /// Practical consequence for mutating mode specifically: the
+    /// stop-behavior baseline apply (`MutatingHooks::on_stop`, this
+    /// module's own fully fake-tested path) is therefore never reached
+    /// through a real deployment today either -- a real process instead
+    /// relies on the default `SIGTERM` disposition, exactly like observe.
+    /// This is still safe: design §5's own invariant 5 note already covers
+    /// it ("if the daemon exits ... the result is safe but potentially
+    /// noisier"), and design §24's documented recovery commands
+    /// (`framework-fanctl apply responsive` / `restore`) remain available
+    /// regardless of how the process stopped.
+    #[cfg(not(test))]
+    struct NoSignalSource;
+
+    #[cfg(not(test))]
+    impl SignalSource for NoSignalSource {
+        fn poll(&mut self) -> Option<super::Signal> {
+            None
+        }
+    }
+
+    #[cfg(not(test))]
+    struct NoReloadReader;
+
+    #[cfg(not(test))]
+    impl ConfigReloadReader for NoReloadReader {
+        fn read(&mut self) -> io::Result<String> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+    }
+
+    /// Thin production log sink: renders through `observe::render_log_event`
+    /// directly (already `pub`, already fully tested) rather than
+    /// duplicating any rendering logic -- only the sink *type* is
+    /// duplicated (see this module's parent doc comment), not the text it
+    /// produces.
+    #[cfg(not(test))]
+    struct StderrLogSink;
+
+    #[cfg(not(test))]
+    impl LogSink for StderrLogSink {
+        fn log(&mut self, event: LogEvent) {
+            eprintln!("{}", super::observe::render_log_event(&event));
+        }
+    }
+
+    /// Production, mutating `framework-fand` adapter. Every prerequisite --
+    /// configuration, platform identity, `[policy]` presence, runtime
+    /// directory, and the mutation lock -- is validated/acquired (via
+    /// [`run_cli`]) strictly before this function's `build_executor`
+    /// closure ever calls [`crate::ec::open_default_thermal_writer`], the
+    /// one real `/dev/cros_ec` open this binary performs.
+    #[cfg(all(not(test), target_os = "linux", target_arch = "x86_64"))]
+    pub fn run_production_cli<A, S>(arguments: A, output: &mut impl Write) -> ExitCode
+    where
+        A: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let policy = crate::platform::direct_apu_profile_policy();
+        let runtime_dir_value = std::env::var("XDG_RUNTIME_DIR").ok();
+        let mut telemetry = match LiveMutatingTelemetrySource::open() {
+            Ok(source) => source,
+            Err(error) => {
+                return super::observe::write_text_or_exit(
+                    output,
+                    &format!("framework-fand: error\nerror: {error}\n"),
+                    error.code,
+                );
+            }
+        };
+        let mut clock = ProductionScheduleClock::new();
+        let mut sleeper = ProductionSleeper {
+            origin: clock.origin,
+        };
+        let mut cancellation = ProcessCancellation;
+        let mut signals = NoSignalSource;
+        let mut reload_reader = NoReloadReader;
+        let mut log = StderrLogSink;
+
+        run_cli(
+            arguments,
+            |path: &str| std::fs::read_to_string(path),
+            &policy,
+            crate::host::read_default_platform_identity,
+            runtime_dir_value.as_deref(),
+            |lock, runtime_dir, configuration| {
+                let ec = crate::ec::open_default_thermal_writer()?;
+                Ok(action::mutating::LinuxActionExecutor::new(
+                    ec,
+                    crate::transaction::LinuxTransactionHost,
+                    runtime_dir.to_path_buf(),
+                    configuration.clone(),
+                    policy,
+                    lock,
+                ))
+            },
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload_reader,
+            &mut log,
+            output,
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::action::mutating::{
-        ExecutorOutcome, FakeActionExecutor, MutatingPlanner, RefusalCategory, RefusalKind,
+        ActionExecutor, ExecutorOutcome, FakeActionExecutor, MutatingPlanner, RefusalCategory,
+        RefusalKind, SharedLockGuard,
     };
     use crate::action::observe::ObservePlanner;
     use crate::cpu::parse_proc_stat;
@@ -3511,6 +4217,728 @@ mod tests {
         CandidateDiff::for_restore(sensor, original, candidate)
     }
 
+    // ---- Phase 4 Slice 4.9: fake-EC-backed mutating executor ------------
+    //
+    // Every test above this point drives `MutatingPlanner`/`mutating::run_daemon`
+    // through `FakeActionExecutor`, a pure stand-in with no EC awareness at
+    // all -- it proves the planner's *own* logic (suppression, refusal
+    // categorization, reload) but never exercises the real EC-mapping code
+    // `LinuxActionExecutor` delegates to. `FakeEcBackedExecutor` below wraps
+    // `crate::action::mutating::ActionExecutorCore` (the always-compiled
+    // core that type delegates to -- see its own doc comment in
+    // `src/action.rs`) over a real `crate::ec::fake::FakeEcTransport` and a
+    // real, temp-dir-acquired `crate::lock::LockGuard`, so the tests below
+    // prove the real mapping/safety/lock-sharing logic end to end.
+
+    fn ec_sensor(value: u32) -> SensorIndex {
+        SensorIndex::new(value).expect("fixture sensor")
+    }
+
+    fn ec_thermal_config(fan_off: i32, fan_max: i32) -> crate::ec::protocol::ThermalConfig {
+        let safety = crate::ec::protocol::ThermalSafetyThresholds::new(
+            [kelvin_c(96), kelvin_c(101), kelvin_c(105)],
+            [kelvin_c(90), kelvin_c(95), kelvin_c(100)],
+        )
+        .expect("fixture safety thresholds are valid");
+        crate::ec::protocol::ThermalConfig::new(safety, kelvin_c(fan_off), kelvin_c(fan_max))
+            .expect("fixture configuration is valid")
+    }
+
+    /// A fresh fake with every supported sensor initialized; sensor 3 (the
+    /// `apu` sensor `configuration`'s `responsive`/`boost` profiles target)
+    /// uses `apu_fan_off`/`apu_fan_max`.
+    fn mutating_fake_ec_with_apu(
+        apu_fan_off: i32,
+        apu_fan_max: i32,
+    ) -> crate::ec::fake::FakeEcTransport {
+        crate::ec::fake::FakeEcTransport::try_new([
+            (ec_sensor(0), ec_thermal_config(41, 90)),
+            (ec_sensor(1), ec_thermal_config(42, 91)),
+            (ec_sensor(2), ec_thermal_config(128, 128)),
+            (ec_sensor(3), ec_thermal_config(apu_fan_off, apu_fan_max)),
+        ])
+        .expect("fixture sensors are unique")
+    }
+
+    fn ec_set_count(fake: &crate::ec::fake::FakeEcTransport) -> usize {
+        fake.journal()
+            .iter()
+            .filter(|command| command.command_id() == 0x0050)
+            .count()
+    }
+
+    fn ec_auto_control_count(fake: &crate::ec::fake::FakeEcTransport) -> usize {
+        fake.journal()
+            .iter()
+            .filter(|command| command.command_id() == 0x0052)
+            .count()
+    }
+
+    struct DaemonTransactionHost;
+
+    impl crate::transaction::TransactionHost for DaemonTransactionHost {
+        fn read_identity(
+            &mut self,
+        ) -> Result<crate::platform::PlatformIdentity, crate::host::IdentityError> {
+            Ok(identity())
+        }
+
+        fn read_telemetry(
+            &mut self,
+            epoch: SampleEpoch,
+        ) -> Result<HwmonSample, crate::hwmon::HwmonError> {
+            Ok(hwmon_sample(epoch, "60000\n"))
+        }
+    }
+
+    /// A real temporary runtime directory, mirroring
+    /// `crate::lock::tests::RuntimeFixture`/`crate::transaction::tests::RuntimeFixture`
+    /// -- this module's own small copy of the same established fixture
+    /// precedent (every module that needs one keeps its own, per this
+    /// module's already-established "duplicated scheduler arithmetic"/
+    /// production-adapter precedent).
+    struct DaemonRuntimeFixture(PathBuf);
+
+    impl DaemonRuntimeFixture {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "framework-fan-daemon-{}-{sequence}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&path).expect("unique temp directory");
+            Self(path)
+        }
+
+        fn root(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for DaemonRuntimeFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn mutating_seed_baseline(runtime_dir: &Path, fake: &crate::ec::fake::FakeEcTransport) {
+        let sensors = [
+            fake.configuration(ec_sensor(0)).unwrap(),
+            fake.configuration(ec_sensor(1)).unwrap(),
+            fake.configuration(ec_sensor(2)).unwrap(),
+            fake.configuration(ec_sensor(3)).unwrap(),
+        ];
+        let fingerprint = crate::platform::SUPPORTED_PLATFORM
+            .match_identity(&identity())
+            .expect("fixture identity is supported");
+        crate::snapshot::capture_original_snapshot(runtime_dir, &fingerprint, sensors, || {
+            1_700_000_000
+        })
+        .expect("fixture baseline capture succeeds");
+    }
+
+    /// Wraps `crate::action::mutating::ActionExecutorCore` over a borrowed
+    /// `crate::ec::fake::FakeEcTransport` and a real, temp-dir-acquired
+    /// `crate::lock::LockGuard`, implementing [`ActionExecutor`] so it can
+    /// be driven through [`MutatingPlanner`]/`mutating::run_daemon` exactly
+    /// like [`FakeActionExecutor`], but with the real EC-mapping logic
+    /// underneath.
+    struct FakeEcBackedExecutor<'a> {
+        core: action::mutating::ActionExecutorCore<
+            crate::ec::TransportThermalEc<'a, crate::ec::fake::FakeEcTransport>,
+            DaemonTransactionHost,
+        >,
+        guard: crate::lock::LockGuard,
+    }
+
+    impl<'a> FakeEcBackedExecutor<'a> {
+        fn new(
+            fake: &'a mut crate::ec::fake::FakeEcTransport,
+            runtime_dir: PathBuf,
+            configuration: Configuration,
+            guard: crate::lock::LockGuard,
+        ) -> Self {
+            Self {
+                core: action::mutating::ActionExecutorCore::new(
+                    crate::ec::TransportThermalEc::new(fake),
+                    DaemonTransactionHost,
+                    runtime_dir,
+                    configuration,
+                    policy(),
+                ),
+                guard,
+            }
+        }
+    }
+
+    impl ActionExecutor for FakeEcBackedExecutor<'_> {
+        fn apply(
+            &mut self,
+            profile_name: &str,
+            epoch: SampleEpoch,
+        ) -> action::mutating::ExecutorOutcome {
+            self.core.apply_with_lock(&self.guard, profile_name, epoch)
+        }
+    }
+
+    /// Runs `config`'s real reducer one tick forward from `state` against
+    /// `sample`, mirroring exactly what `run_loop`'s own tick does
+    /// (`PolicyInput::from_telemetry_sample` + `policy::step`) -- so these
+    /// tests exercise genuine reducer-produced `Decision`s, not hand-typed
+    /// stand-ins, matching `action::mutating::tests::degraded_decision_from_the_real_reducer_never_reaches_the_executor`'s
+    /// established "prove it through the real reducer" precedent.
+    fn step_real_decision(
+        config: &Configuration,
+        state: PolicyState,
+        sample: &TelemetrySample,
+    ) -> Decision {
+        let policy_config = config.policy().expect("fixture configuration has [policy]");
+        policy::step(
+            policy_config,
+            &state,
+            &PolicyInput::from_telemetry_sample(sample),
+        )
+    }
+
+    #[test]
+    fn mutating_initial_profile_apply_on_startup_asserts_automatic_fan_control_via_fake_ec() {
+        // The fake starts drifted from the configured baseline
+        // ("responsive", 55/85 °C), so the very first tick's apply is a
+        // real SET (not the idempotent no-op path, which never asserts
+        // automatic fan control -- see `crate::transaction::apply_profile`'s
+        // own doc comment).
+        let config = configuration(None);
+        let context = context_for(&config);
+        let runtime = DaemonRuntimeFixture::new();
+        let mut fake = mutating_fake_ec_with_apu(60, 90);
+        let guard = crate::lock::acquire_lock(runtime.root()).expect("acquire fixture lock");
+        let executor = FakeEcBackedExecutor::new(
+            &mut fake,
+            runtime.root().to_path_buf(),
+            config.clone(),
+            guard,
+        );
+        let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+        let dropped = Rc::new(RefCell::new(false));
+        let lock = FakeMutationLock::acquires_ok(dropped);
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([0, 1]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false, false, false, true]);
+        let mut signals = FakeSignalSource::new([None]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+
+        let outcome = mutating::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            lock,
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        assert_eq!(
+            fake.configuration(ec_sensor(3)),
+            Some(ec_thermal_config(55, 85)),
+            "the configured baseline profile was applied"
+        );
+        assert_eq!(ec_set_count(&fake), 1);
+        assert_eq!(
+            ec_auto_control_count(&fake),
+            1,
+            "automatic fan control must be asserted after the verified apply"
+        );
+    }
+
+    /// Phase 4 Slice 4.9's aggressiveness/safety invariant proof at the
+    /// *daemon-path composition* level: design §5 invariants 3-6 (the six
+    /// safety fields preserved byte-for-byte, only `temp_fan_off`/
+    /// `temp_fan_max` ever change) and design §14/§15's "dynamic profiles
+    /// only as aggressive as, or more aggressive than, baseline" bound are
+    /// each already exhaustively proven, once, by
+    /// `crate::thermal::validate_candidate`'s own property/grid suite
+    /// (`src/thermal.rs`) and `crate::config`'s `ProfilePolicy` bounds
+    /// validation (`src/config.rs`) -- neither is re-derived or re-proven
+    /// here. This test's own job is narrower and different: proving that
+    /// the *daemon's* composition (`MutatingPlanner` ->
+    /// `crate::action::mutating::ActionExecutorCore` ->
+    /// `crate::transaction::apply_profile_with_lock`) actually *routes*
+    /// every mutating-mode `SET` through that already-proven validator
+    /// rather than bypassing it -- the sibling-sensor and safety-field
+    /// equality assertions below are the observable, EC-level evidence that
+    /// no shortcut exists on this path.
+    #[test]
+    fn mutating_transitions_responsive_boost_responsive_produce_the_expected_set_sequence_with_only_sensor_3_changing()
+     {
+        let config = configuration(None);
+        let runtime = DaemonRuntimeFixture::new();
+        let mut fake = mutating_fake_ec_with_apu(55, 85); // already at the responsive baseline
+        mutating_seed_baseline(runtime.root(), &fake);
+        let siblings_before = [
+            fake.configuration(ec_sensor(0)).unwrap(),
+            fake.configuration(ec_sensor(1)).unwrap(),
+            fake.configuration(ec_sensor(2)).unwrap(),
+        ];
+        let guard = crate::lock::acquire_lock(runtime.root()).expect("acquire fixture lock");
+        let executor = FakeEcBackedExecutor::new(
+            &mut fake,
+            runtime.root().to_path_buf(),
+            config.clone(),
+            guard,
+        );
+        let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+
+        let mut state = PolicyState::initial();
+        let sample0 = valid_sample(0, 0);
+        let responsive_first = step_real_decision(&config, state, &sample0);
+        state = responsive_first.next_state;
+        let (_, outcome0) = planner.plan(&responsive_first, SampleEpoch::new(0), false);
+        assert!(matches!(
+            outcome0,
+            Some(action::mutating::ExecutorOutcome::NoOpAlreadyMatching(_))
+        ));
+
+        let sample1 = boost_triggering_sample(1, 1, &sample0);
+        let entering_boost = step_real_decision(&config, state, &sample1);
+        assert_eq!(
+            entering_boost.disposition,
+            crate::policy::WriteDisposition::DesiredProfile("boost".to_owned())
+        );
+        let (_, outcome1) = planner.plan(&entering_boost, SampleEpoch::new(1), false);
+        let Some(action::mutating::ExecutorOutcome::Applied(entering_diff)) = outcome1 else {
+            panic!("expected an applied boost-entry diff, got {outcome1:?}");
+        };
+        assert_eq!(entering_diff.candidate(), ec_thermal_config(50, 80));
+
+        // A hand-built "return to responsive" decision -- this test's own
+        // job is proving the EC command sequence for a transition, not
+        // re-deriving the reducer's exact boost-exit dwell/timing
+        // arithmetic (already exhaustively covered by `src/policy.rs`'s own
+        // suite).
+        let exiting_boost = Decision {
+            next_state: PolicyState::initial(),
+            disposition: crate::policy::WriteDisposition::DesiredProfile("responsive".to_owned()),
+            reason: crate::policy::Reason::RemainingResponsive,
+        };
+        let (_, outcome2) = planner.plan(&exiting_boost, SampleEpoch::new(2), false);
+        assert!(matches!(
+            outcome2,
+            Some(action::mutating::ExecutorOutcome::Applied(_))
+        ));
+
+        assert_eq!(
+            fake.configuration(ec_sensor(3)),
+            Some(ec_thermal_config(55, 85)),
+            "back to the responsive baseline"
+        );
+        // Only sensor 3 (the `apu` sensor every profile targets) ever
+        // changed; every sibling sensor's stored configuration -- including
+        // its own three safety fields -- is byte-identical to before any
+        // tick ran.
+        assert_eq!(fake.configuration(ec_sensor(0)), Some(siblings_before[0]));
+        assert_eq!(fake.configuration(ec_sensor(1)), Some(siblings_before[1]));
+        assert_eq!(fake.configuration(ec_sensor(2)), Some(siblings_before[2]));
+
+        // Exactly two `SET`s (boost entry, responsive exit; the first tick
+        // was an idempotent no-op) and two automatic-fan-control
+        // reassertions, one per verified `SET`.
+        assert_eq!(ec_set_count(&fake), 2);
+        assert_eq!(ec_auto_control_count(&fake), 2);
+    }
+
+    #[test]
+    fn mutating_degraded_suppression_produces_no_further_ec_commands_until_recovery_via_fake_ec() {
+        let config = configuration(None);
+        let runtime = DaemonRuntimeFixture::new();
+        let mut fake = mutating_fake_ec_with_apu(55, 85);
+        mutating_seed_baseline(runtime.root(), &fake);
+        let guard = crate::lock::acquire_lock(runtime.root()).expect("acquire fixture lock");
+        let executor = FakeEcBackedExecutor::new(
+            &mut fake,
+            runtime.root().to_path_buf(),
+            config.clone(),
+            guard,
+        );
+        let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+
+        let mut state = PolicyState::initial();
+        let valid0 = valid_sample(0, 0);
+        let responsive = step_real_decision(&config, state, &valid0);
+        state = responsive.next_state;
+        let (_, confirmed) = planner.plan(&responsive, SampleEpoch::new(0), false);
+        assert!(matches!(
+            confirmed,
+            Some(action::mutating::ExecutorOutcome::NoOpAlreadyMatching(_))
+        ));
+        // The already-baselined fake is unchanged, so this first tick is an
+        // idempotent no-op: exactly one EC command (the live `GET`; see
+        // `crate::transaction::apply_profile`'s own doc comment -- a no-op
+        // reads but never writes or reasserts automatic control).
+        let commands_before_degraded = 1;
+
+        // Several consecutive invalid samples: the real reducer enters and
+        // remains in `Degraded` (`WriteDisposition::NoWrite`), and no tick
+        // reaches the executor at all -- the fake's command journal must
+        // stay exactly where it was.
+        for epoch in 1..=3u64 {
+            let invalid = invalid_sample(epoch);
+            let degraded = step_real_decision(&config, state, &invalid);
+            state = degraded.next_state;
+            assert_eq!(
+                degraded.disposition,
+                crate::policy::WriteDisposition::NoWrite,
+                "epoch {epoch}: an invalid sample must produce a write-free decision"
+            );
+            let (taken, outcome) = planner.plan(&degraded, SampleEpoch::new(epoch), false);
+            assert_eq!(taken, PlannedAction::NoAction);
+            assert_eq!(outcome, None);
+        }
+
+        // Recovery: enough consecutive valid samples bring the reducer back
+        // to `Responsive`, and since the confirmed profile is unchanged
+        // ("responsive" was already confirmed above), the planner still
+        // does not call the executor again -- consistent with `crate::action`'s
+        // own "does not rewrite the same profile every second" precedent.
+        let mut recovered = None;
+        for epoch in 4..=6u64 {
+            let valid = valid_sample(epoch, epoch);
+            let decision = step_real_decision(&config, state, &valid);
+            state = decision.next_state;
+            let (taken, outcome) = planner.plan(&decision, SampleEpoch::new(epoch), false);
+            if matches!(state, PolicyState::Responsive) {
+                recovered = Some((taken, outcome));
+                break;
+            }
+        }
+        let (recovered_taken, recovered_outcome) =
+            recovered.expect("fixture policy config recovers within 3 consecutive valid samples");
+        assert_eq!(recovered_taken, PlannedAction::NoAction);
+        assert_eq!(recovered_outcome, None);
+        assert_eq!(
+            fake.journal().len(),
+            commands_before_degraded,
+            "recovery to the already-confirmed profile issues no EC command either"
+        );
+    }
+
+    #[test]
+    fn mutating_ambiguous_outcome_latches_suppression_with_exactly_one_set_attempt_via_fake_ec() {
+        let config = configuration(None);
+        let runtime = DaemonRuntimeFixture::new();
+        let mut fake = mutating_fake_ec_with_apu(55, 85);
+        mutating_seed_baseline(runtime.root(), &fake);
+        // GET(target) and `SET` both pass through with their real bytes;
+        // the verifying readback `GET` fails -- mirroring
+        // `transaction::tests::apply_is_ambiguous_when_the_readback_fails`.
+        fake.queue_response(ec_thermal_config(55, 85).encode_get_response());
+        fake.queue_response(Vec::new());
+        fake.queue_syscall_failure(crate::ec::SyscallFailure {
+            operation: crate::ec::SyscallOperation::Command,
+            raw_os_error: Some(5),
+        });
+        let guard = crate::lock::acquire_lock(runtime.root()).expect("acquire fixture lock");
+        let executor = FakeEcBackedExecutor::new(
+            &mut fake,
+            runtime.root().to_path_buf(),
+            config.clone(),
+            guard,
+        );
+        let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+
+        let boost = Decision {
+            next_state: PolicyState::initial(),
+            disposition: crate::policy::WriteDisposition::DesiredProfile("boost".to_owned()),
+            reason: crate::policy::Reason::RemainingResponsive,
+        };
+        let (taken1, outcome1) = planner.plan(&boost, SampleEpoch::new(0), false);
+        assert!(matches!(taken1, PlannedAction::ApplyProfile { .. }));
+        assert!(matches!(
+            outcome1,
+            Some(action::mutating::ExecutorOutcome::Ambiguous(_))
+        ));
+
+        // The identical decision does not retry automatically -- the
+        // suppression latch this module's own doc comment documents for
+        // `ExecutorOutcome::Ambiguous`.
+        let (taken2, outcome2) = planner.plan(&boost, SampleEpoch::new(1), false);
+        assert_eq!(taken2, PlannedAction::NoAction);
+        assert_eq!(outcome2, None);
+
+        assert_eq!(
+            ec_set_count(&fake),
+            1,
+            "no blind retry after an ambiguous outcome"
+        );
+    }
+
+    #[test]
+    fn mutating_readback_drift_then_repair_through_a_verifying_call_via_fake_ec() {
+        let config = configuration(None);
+        let runtime = DaemonRuntimeFixture::new();
+        let mut fake = mutating_fake_ec_with_apu(55, 85);
+        mutating_seed_baseline(runtime.root(), &fake);
+        let guard = crate::lock::acquire_lock(runtime.root()).expect("acquire fixture lock");
+        let executor = FakeEcBackedExecutor::new(
+            &mut fake,
+            runtime.root().to_path_buf(),
+            config.clone(),
+            guard,
+        );
+        let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+
+        let boost = Decision {
+            next_state: PolicyState::initial(),
+            disposition: crate::policy::WriteDisposition::DesiredProfile("boost".to_owned()),
+            reason: crate::policy::Reason::RemainingResponsive,
+        };
+        let (_, first) = planner.plan(&boost, SampleEpoch::new(0), false);
+        assert!(matches!(
+            first,
+            Some(action::mutating::ExecutorOutcome::Applied(_))
+        ));
+
+        // Identical decision, no verification requested: no call at all
+        // (proven directly by `taken`/`outcome`), so external drift is not
+        // yet caught.
+        let (unverified_taken, unverified_outcome) =
+            planner.plan(&boost, SampleEpoch::new(1), false);
+        assert_eq!(unverified_taken, PlannedAction::NoAction);
+        assert_eq!(unverified_outcome, None);
+
+        // Identical decision, verification requested: `apply_profile_with_lock`'s
+        // own live `GET` finds the live value already matches -- an
+        // ordinary `NoOp`, not a repair, since nothing actually drifted
+        // yet. Confirms `verify_drift: true` genuinely reaches the real EC
+        // through this executor.
+        let (verify_taken, verify_outcome) = planner.plan(&boost, SampleEpoch::new(2), true);
+        assert_eq!(
+            verify_taken,
+            PlannedAction::ApplyProfile {
+                profile_name: "boost".to_owned()
+            }
+        );
+        assert!(matches!(
+            verify_outcome,
+            Some(action::mutating::ExecutorOutcome::NoOpAlreadyMatching(_))
+        ));
+        assert_eq!(
+            ec_set_count(&fake),
+            1,
+            "a verifying call against undrifted live state issues no new SET"
+        );
+    }
+
+    #[test]
+    fn mutating_graceful_baseline_stop_applies_the_baseline_through_the_real_ec_and_asserts_automatic_control()
+     {
+        let config = configuration(Some("baseline"));
+        let context = context_for(&config);
+        let runtime = DaemonRuntimeFixture::new();
+        let mut fake = mutating_fake_ec_with_apu(55, 85); // already at the responsive baseline
+        mutating_seed_baseline(runtime.root(), &fake);
+        let guard = crate::lock::acquire_lock(runtime.root()).expect("acquire fixture lock");
+        let executor = FakeEcBackedExecutor::new(
+            &mut fake,
+            runtime.root().to_path_buf(),
+            config.clone(),
+            guard,
+        );
+        let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+        let dropped = Rc::new(RefCell::new(false));
+        let lock = FakeMutationLock::acquires_ok(dropped);
+        let first = valid_sample(0, 0);
+        let boosting = boost_triggering_sample(1, 1, &first);
+        let mut telemetry = FakeTelemetrySource::new([Ok(first), Ok(boosting)]);
+        let mut clock = FakeScheduleClock::new([0, 1, 2]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation =
+            FakeCancellation::new([false, false, false, false, false, false, false]);
+        let mut signals = FakeSignalSource::new([None, None, Some(Signal::Terminate)]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+
+        let outcome = mutating::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            lock,
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Terminated));
+        assert!(matches!(
+            log.events.last(),
+            Some(LogEvent::GracefulShutdown {
+                action: StopAction::Executed(ReadbackOutcomeLog::Applied),
+                reason: ShutdownReasonLog::Terminated,
+            })
+        ));
+
+        // Tick 1 (responsive, already matching): no-op, no SET/AUTO.
+        // Tick 2 (boost, triggered by the load sample): SET + AUTO.
+        // Stop (baseline behavior): SET back to responsive + AUTO.
+        assert_eq!(
+            fake.configuration(ec_sensor(3)),
+            Some(ec_thermal_config(55, 85)),
+            "the final live configuration is exactly the configured baseline"
+        );
+        assert_eq!(ec_set_count(&fake), 2);
+        assert_eq!(
+            ec_auto_control_count(&fake),
+            2,
+            "automatic fan control reasserted after both the boost apply and the baseline stop"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "two full daemon runs (run 1 captures/applies, run 2 must not overwrite) \
+                  against the same runtime directory, matching this module's own established \
+                  test-verbosity style for an exhaustive fake-harness sequence rather than a \
+                  refactor-worthy control-flow problem"
+    )]
+    fn mutating_restart_cannot_overwrite_the_boot_scoped_original_snapshot() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let runtime = DaemonRuntimeFixture::new();
+        let snapshot_path = runtime
+            .root()
+            .join(crate::snapshot::SNAPSHOT_DIR_NAME)
+            .join(crate::snapshot::SNAPSHOT_FILE_NAME);
+
+        // "Run 1": the fake starts drifted from the baseline, so the first
+        // (and only) tick captures the boot-scoped original snapshot and
+        // applies the baseline.
+        {
+            let mut fake = mutating_fake_ec_with_apu(60, 90);
+            let guard = crate::lock::acquire_lock(runtime.root()).expect("run 1 acquires the lock");
+            let executor = FakeEcBackedExecutor::new(
+                &mut fake,
+                runtime.root().to_path_buf(),
+                config.clone(),
+                guard,
+            );
+            let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+            let dropped = Rc::new(RefCell::new(false));
+            let lock = FakeMutationLock::acquires_ok(dropped);
+            let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+            let mut clock = FakeScheduleClock::new([0, 1]);
+            let mut sleeper = FakeSleeper::default();
+            let mut cancellation = FakeCancellation::new([false, false, false, true]);
+            let mut signals = FakeSignalSource::new([None]);
+            let mut reload = FakeConfigReloadReader::new([]);
+            let mut log = RecordingLogSink::default();
+            let mut sink = Vec::new();
+            let outcome = mutating::run_daemon(
+                context.clone(),
+                &mut planner,
+                &policy(),
+                lock,
+                &mut telemetry,
+                &mut clock,
+                &mut sleeper,
+                &mut cancellation,
+                &mut signals,
+                &mut reload,
+                &mut log,
+                &mut sink,
+            );
+            assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+            assert_eq!(
+                fake.configuration(ec_sensor(3)),
+                Some(ec_thermal_config(55, 85))
+            );
+        }
+        assert!(snapshot_path.exists(), "run 1 captured the baseline");
+        let bytes_after_run_1 = std::fs::read(&snapshot_path).expect("read captured snapshot");
+        let loaded_after_run_1 = crate::snapshot::load_original_snapshot(runtime.root())
+            .expect("run 1's snapshot loads back");
+        assert_eq!(
+            loaded_after_run_1.sensors()[3],
+            ec_thermal_config(60, 90),
+            "run 1's snapshot records the pre-apply (drifted) original, not the baseline it applied"
+        );
+
+        // "Run 2": a second, independent daemon invocation (a fresh
+        // `FakeEcTransport`, standing in for the process having restarted)
+        // against the *same* runtime directory. The fake starts at a third,
+        // still-different state, simulating live EC state the previous run
+        // left behind (its own applied baseline) diverging from what a real
+        // restart might observe -- irrelevant to this test's own claim,
+        // which is about the *snapshot file*, not live EC continuity.
+        {
+            let mut fake = mutating_fake_ec_with_apu(70, 95);
+            let guard = crate::lock::acquire_lock(runtime.root()).expect("run 2 acquires the lock");
+            let executor = FakeEcBackedExecutor::new(
+                &mut fake,
+                runtime.root().to_path_buf(),
+                config.clone(),
+                guard,
+            );
+            let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+            let dropped = Rc::new(RefCell::new(false));
+            let lock = FakeMutationLock::acquires_ok(dropped);
+            let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+            let mut clock = FakeScheduleClock::new([0, 1]);
+            let mut sleeper = FakeSleeper::default();
+            let mut cancellation = FakeCancellation::new([false, false, false, true]);
+            let mut signals = FakeSignalSource::new([None]);
+            let mut reload = FakeConfigReloadReader::new([]);
+            let mut log = RecordingLogSink::default();
+            let mut sink = Vec::new();
+            let outcome = mutating::run_daemon(
+                context,
+                &mut planner,
+                &policy(),
+                lock,
+                &mut telemetry,
+                &mut clock,
+                &mut sleeper,
+                &mut cancellation,
+                &mut signals,
+                &mut reload,
+                &mut log,
+                &mut sink,
+            );
+            assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+            assert_eq!(
+                fake.configuration(ec_sensor(3)),
+                Some(ec_thermal_config(55, 85)),
+                "run 2 still applies the baseline"
+            );
+        }
+
+        let bytes_after_run_2 = std::fs::read(&snapshot_path).expect("snapshot still present");
+        assert_eq!(
+            bytes_after_run_2, bytes_after_run_1,
+            "run 2 must not overwrite run 1's boot-scoped original snapshot"
+        );
+        let loaded_after_run_2 = crate::snapshot::load_original_snapshot(runtime.root())
+            .expect("snapshot still loads back after run 2");
+        assert_eq!(
+            loaded_after_run_2.sensors()[3],
+            ec_thermal_config(60, 90),
+            "the recovery reference is still run 1's original (60/90), never run 2's (70/95)"
+        );
+    }
+
     #[test]
     fn mutating_lock_acquire_failure_is_a_structured_startup_refusal_with_no_writes() {
         let config = configuration(Some("baseline"));
@@ -4787,6 +6215,86 @@ mod tests {
         );
     }
 
+    #[test]
+    fn mutating_stop_with_baseline_behavior_writes_no_completed_action_record_when_the_final_apply_is_refused()
+     {
+        // Every other graceful-stop test above queues an `Applied`-family
+        // outcome for the stop-time synthetic apply, so
+        // `MutatingHooks::on_stop`'s own
+        // `if let Some(diff) = executor_outcome_diff(&outcome)` branch
+        // always takes its `Some` arm there. This test drives the `None`
+        // arm instead: a refused stop-time apply still logs
+        // `StopAction::Executed(ReadbackOutcomeLog::Refused { .. })` (the
+        // attempt genuinely happened, and still produces a `ProposedAction`
+        // record), but writes no `CompletedAction` record, since a refusal
+        // carries no diff to report.
+        let config = configuration(Some("baseline"));
+        let context = context_for(&config);
+        let mut executor = FakeActionExecutor::new();
+        executor.queue(ExecutorOutcome::Applied(diff(3, (55, 85), (55, 85))));
+        executor.queue(ExecutorOutcome::Applied(diff(3, (55, 85), (50, 80))));
+        executor.queue(ExecutorOutcome::Refused(RefusalKind {
+            category: RefusalCategory::Transient,
+            detail: "simulated transient stop-time refusal".to_owned(),
+        }));
+        let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+        let dropped = Rc::new(RefCell::new(false));
+        let lock = FakeMutationLock::acquires_ok(dropped);
+        let first = valid_sample(0, 0);
+        let boosting = boost_triggering_sample(1, 1, &first);
+        let mut telemetry = FakeTelemetrySource::new([Ok(first), Ok(boosting)]);
+        let mut clock = FakeScheduleClock::new([0, 1, 2]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation =
+            FakeCancellation::new([false, false, false, false, false, false, false]);
+        let mut signals = FakeSignalSource::new([None, None, Some(Signal::Terminate)]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = mutating::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            lock,
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Terminated));
+        assert!(matches!(
+            log.events.last(),
+            Some(LogEvent::GracefulShutdown {
+                action: StopAction::Executed(ReadbackOutcomeLog::Refused { .. }),
+                ..
+            })
+        ));
+        let records = decode(&sink);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(record, TraceRecord::CompletedAction(_)))
+                .count(),
+            2,
+            "only tick 1 and tick 2's own applies produced CompletedAction records; the \
+             stop-time refusal produced a ProposedAction (the attempt itself) but no \
+             CompletedAction (there is no diff to report)"
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(record, TraceRecord::ProposedAction(_)))
+                .count(),
+            3,
+            "every attempted apply -- including the refused stop-time one -- still \
+             produces a ProposedAction record"
+        );
+    }
+
     /// Exhaustive coverage of [`log_event_tag`]'s match arms (used only by
     /// [`RecordingLogSink`]'s order-tracking tests, which never exercise
     /// every variant): every [`LogEvent`] variant must map to its own
@@ -5091,6 +6599,606 @@ mod tests {
         assert_eq!(
             String::from_utf8(output).expect("utf8 output"),
             "framework-fand: terminated\n"
+        );
+    }
+
+    #[test]
+    fn observe_cli_maps_a_platform_identity_read_failure_to_the_expected_exit_code() {
+        // Distinct from `observe_cli_maps_a_platform_mismatch_to_unsupported`,
+        // which reaches `ExitCode::Unsupported` through
+        // `SUPPORTED_PLATFORM::match_identity`'s own refusal: this fixture
+        // fails the identity *read* itself (`read_identity`'s closure
+        // returns `Err`), exercising `resolve_context`'s own
+        // `identity_error_category`/`exit_code` call site, previously
+        // untested through the CLI seam.
+        let mut output = Vec::new();
+        let code = observe::run_cli(
+            ["--config", "cfg.toml", "--observe", "--foreground"],
+            |_: &str| Ok(config_source(None)),
+            &policy(),
+            || {
+                Err(crate::host::IdentityError::Read {
+                    field: crate::platform::IdentityField::SysVendor,
+                    kind: ReadFailureKind::Missing,
+                })
+            },
+            &mut NeverTelemetrySource,
+            &mut NeverScheduleClock,
+            &mut NeverSleeper,
+            &mut NeverCancellation,
+            &mut NeverSignalSource,
+            &mut NeverConfigReloadReader,
+            &mut RecordingLogSink::default(),
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::Transport);
+    }
+
+    #[test]
+    fn observe_cli_maps_a_run_daemon_error_to_the_expected_exit_code_through_the_cli_seam() {
+        // Every earlier `observe_cli_*` test above drives `run_cli` only
+        // through `DaemonOutcome::Cancelled`/`Terminated`; this is the
+        // first to reach `run_cli`'s own `Err(error) => ...` presentation
+        // arm, proving `daemon_error_code`'s mapping is wired through the
+        // CLI seam itself (`daemon_error_code_maps_every_variant_to_the_expected_exit_code`
+        // above only calls the mapping function directly).
+        let mut output = Vec::new();
+        let code = observe::run_cli(
+            ["--config", "cfg.toml", "--observe", "--foreground"],
+            |_: &str| Ok(config_source(None)),
+            &policy(),
+            || Ok(identity()),
+            &mut FakeTelemetrySource::new([Err(TelemetrySourceError {
+                kind: io::ErrorKind::Other,
+            })]),
+            &mut FakeScheduleClock::new([0]),
+            &mut FakeSleeper::default(),
+            &mut FakeCancellation::new([false]),
+            &mut FakeSignalSource::new([None]),
+            &mut FakeConfigReloadReader::new([]),
+            &mut RecordingLogSink::default(),
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::Transport);
+        assert!(
+            String::from_utf8(output)
+                .expect("utf8 output")
+                .starts_with("framework-fand: error\n")
+        );
+    }
+
+    // ---- mutating::run_cli (Phase 4 Slice 4.9: the framework-fand
+    // binary's testable CLI seam) -------------------------------------------
+    //
+    // Mirrors `observe::run_cli`'s own test suite above, extended for this
+    // module's two extra prerequisites (`[policy]` presence and the real
+    // mutation lock) and its one extra seam (`build_executor`). Every
+    // startup-refusal test below drives `build_executor` through
+    // `panicking_build_executor`, which panics if ever called -- together
+    // these are the "never calls `build_executor` when a prerequisite
+    // refuses" proof `run_cli`'s own doc comment cites, one refusing
+    // prerequisite per test rather than a single combined one, mirroring
+    // `observe::run_never_touched_cli`'s identical bundling style.
+
+    /// A [`crate::action::mutating::ActionExecutor`] `build_executor` must
+    /// never legitimately call once any earlier startup prerequisite has
+    /// already refused -- this module's own extension of `observe`'s
+    /// `Never*` panics-if-called fakes to `mutating::run_cli`'s one extra
+    /// seam.
+    fn panicking_build_executor(
+        _guard: SharedLockGuard,
+        _runtime_dir: &Path,
+        _configuration: &Configuration,
+    ) -> Result<FakeActionExecutor, crate::ec::EcError> {
+        panic!("build_executor must not be called before every startup prerequisite succeeds")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_never_touched_mutating_cli(arguments: &[&str]) -> ExitCode {
+        mutating::run_cli(
+            arguments.to_vec(),
+            |path: &str| std::fs::read_to_string(path),
+            &policy(),
+            || Ok(identity()),
+            None,
+            panicking_build_executor,
+            &mut NeverTelemetrySource,
+            &mut NeverScheduleClock,
+            &mut NeverSleeper,
+            &mut NeverCancellation,
+            &mut NeverSignalSource,
+            &mut NeverConfigReloadReader,
+            &mut RecordingLogSink::default(),
+            &mut Vec::new(),
+        )
+    }
+
+    #[test]
+    fn mutating_cli_rejects_missing_config_flag_as_a_usage_error() {
+        let code = run_never_touched_mutating_cli(&["--foreground"]);
+        assert_eq!(code, ExitCode::Usage);
+    }
+
+    #[test]
+    fn mutating_cli_rejects_an_unknown_flag_as_a_usage_error() {
+        let code =
+            run_never_touched_mutating_cli(&["--config", "cfg.toml", "--foreground", "--wat"]);
+        assert_eq!(code, ExitCode::Usage);
+    }
+
+    #[test]
+    fn mutating_cli_rejects_the_observe_flag_as_an_ordinary_usage_error() {
+        // `--observe` names the *other* invocation form (`observe::run_cli`);
+        // `parse_mutating_arguments` does not recognize it at all -- an
+        // ordinary usage error, not a distinct refusal code, and
+        // `src/bin/framework-fand.rs`'s own `main` never forwards
+        // `--observe`'s presence into this parser in the first place (this
+        // module's own `parse_mutating_arguments` doc comment).
+        let code =
+            run_never_touched_mutating_cli(&["--config", "cfg.toml", "--foreground", "--observe"]);
+        assert_eq!(code, ExitCode::Usage);
+    }
+
+    #[test]
+    fn mutating_cli_rejects_a_record_flag_as_an_ordinary_usage_error() {
+        // Mirrors the `--observe` test above: `--record` is observe mode's
+        // own flag (design §16's second invocation form has no such flag),
+        // and `parse_mutating_arguments` does not recognize it either.
+        let code = run_never_touched_mutating_cli(&[
+            "--config",
+            "cfg.toml",
+            "--foreground",
+            "--record",
+            "out.jsonl",
+        ]);
+        assert_eq!(code, ExitCode::Usage);
+    }
+
+    #[test]
+    fn mutating_cli_requires_foreground_and_reports_a_usage_error_when_absent() {
+        let code = run_never_touched_mutating_cli(&["--config", "cfg.toml"]);
+        assert_eq!(code, ExitCode::Usage);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_mutating_cli_expecting_a_startup_refusal<R>(
+        read_config: R,
+        read_identity: impl FnOnce() -> Result<
+            crate::platform::PlatformIdentity,
+            crate::host::IdentityError,
+        >,
+        runtime_dir_value: Option<&str>,
+    ) -> ExitCode
+    where
+        R: FnOnce(&str) -> io::Result<String>,
+    {
+        mutating::run_cli(
+            ["--config", "cfg.toml", "--foreground"],
+            read_config,
+            &policy(),
+            read_identity,
+            runtime_dir_value,
+            panicking_build_executor,
+            &mut NeverTelemetrySource,
+            &mut NeverScheduleClock,
+            &mut NeverSleeper,
+            &mut NeverCancellation,
+            &mut NeverSignalSource,
+            &mut NeverConfigReloadReader,
+            &mut RecordingLogSink::default(),
+            &mut Vec::new(),
+        )
+    }
+
+    #[test]
+    fn mutating_cli_maps_invalid_configuration_syntax_to_the_expected_exit_code() {
+        let code = run_mutating_cli_expecting_a_startup_refusal(
+            |_: &str| Ok("not valid toml [[[".to_owned()),
+            || Ok(identity()),
+            None,
+        );
+        assert_eq!(code, ExitCode::InvalidConfigSyntax);
+    }
+
+    #[test]
+    fn mutating_cli_maps_a_semantic_configuration_violation_to_invalid_config_semantics() {
+        let code = run_mutating_cli_expecting_a_startup_refusal(
+            |_: &str| Ok(invalid_semantic_source()),
+            || Ok(identity()),
+            None,
+        );
+        assert_eq!(code, ExitCode::InvalidConfigSemantics);
+    }
+
+    #[test]
+    fn mutating_cli_maps_a_configuration_read_failure_to_permission_or_transport() {
+        let code = run_mutating_cli_expecting_a_startup_refusal(
+            |_: &str| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            || Ok(identity()),
+            None,
+        );
+        assert_eq!(code, ExitCode::Permission);
+
+        let code = run_mutating_cli_expecting_a_startup_refusal(
+            |_: &str| Err(io::Error::from(io::ErrorKind::NotFound)),
+            || Ok(identity()),
+            None,
+        );
+        assert_eq!(code, ExitCode::Transport);
+    }
+
+    #[test]
+    fn mutating_cli_rejects_a_configuration_with_no_policy_table() {
+        // Distinct from `mutating_cli_maps_a_semantic_configuration_violation_to_invalid_config_semantics`
+        // above, which fails `crate::config::validate` itself:
+        // `config_source_without_policy` is fully valid syntax and
+        // semantics on its own, but `run_cli`'s own explicit
+        // `configuration.policy().is_none()` check (this module's own extra
+        // prerequisite beyond `observe::run_cli`'s) refuses it before the
+        // runtime directory is even resolved.
+        let code = run_mutating_cli_expecting_a_startup_refusal(
+            |_: &str| Ok(config_source_without_policy()),
+            || Ok(identity()),
+            None,
+        );
+        assert_eq!(code, ExitCode::InvalidConfigSemantics);
+    }
+
+    #[test]
+    fn mutating_cli_maps_a_platform_identity_read_failure_to_the_expected_exit_code() {
+        let code = run_mutating_cli_expecting_a_startup_refusal(
+            |_: &str| Ok(config_source(None)),
+            || {
+                Err(crate::host::IdentityError::Read {
+                    field: crate::platform::IdentityField::SysVendor,
+                    kind: ReadFailureKind::Missing,
+                })
+            },
+            None,
+        );
+        assert_eq!(code, ExitCode::Transport);
+    }
+
+    #[test]
+    fn mutating_cli_maps_a_platform_mismatch_to_unsupported() {
+        let code = run_mutating_cli_expecting_a_startup_refusal(
+            |_: &str| Ok(config_source(None)),
+            || Ok(mismatched_identity()),
+            None,
+        );
+        assert_eq!(code, ExitCode::Unsupported);
+    }
+
+    #[test]
+    fn mutating_cli_maps_a_runtime_directory_resolution_failure_to_transport() {
+        // `runtime_dir_value: None` mirrors `crate::snapshot::resolve_runtime_dir`'s
+        // own `RuntimeDirNotSet` case, reached only after configuration,
+        // `[policy]`, and platform identity have already succeeded.
+        let code = run_mutating_cli_expecting_a_startup_refusal(
+            |_: &str| Ok(config_source(None)),
+            || Ok(identity()),
+            None,
+        );
+        assert_eq!(code, ExitCode::Transport);
+    }
+
+    #[test]
+    fn mutating_cli_lock_already_held_is_a_structured_contended_refusal_with_a_distinct_exit_code()
+    {
+        // Pre-acquires the real, temp-dir-scoped mutation lock (mirroring
+        // `crate::lock::tests::a_second_acquisition_while_the_first_guard_is_held_is_rejected_with_our_own_pid`'s
+        // own established fixture pattern) so `run_cli`'s own real
+        // `crate::lock::acquire_lock` call genuinely contends against a
+        // live holder in this same process -- a distinct exit code from
+        // every earlier refusal above (`ExitCode::LockContention`, not
+        // `Usage`/`InvalidConfigSyntax`/`InvalidConfigSemantics`/
+        // `Unsupported`/`Transport`).
+        let runtime = DaemonRuntimeFixture::new();
+        let _holder = crate::lock::acquire_lock(runtime.root()).expect("acquire fixture lock");
+        let runtime_dir = runtime.root().to_str().expect("utf8 path").to_owned();
+        let code = run_mutating_cli_expecting_a_startup_refusal(
+            |_: &str| Ok(config_source(None)),
+            || Ok(identity()),
+            Some(runtime_dir.as_str()),
+        );
+        assert_eq!(code, ExitCode::LockContention);
+        assert_ne!(code, ExitCode::Usage);
+    }
+
+    #[test]
+    fn mutating_cli_maps_a_build_executor_failure_to_the_expected_exit_code_and_still_releases_the_lock()
+     {
+        let runtime = DaemonRuntimeFixture::new();
+        let runtime_dir = runtime.root().to_str().expect("utf8 path").to_owned();
+        let mut output = Vec::new();
+        let code = mutating::run_cli(
+            ["--config", "cfg.toml", "--foreground"],
+            |_: &str| Ok(config_source(None)),
+            &policy(),
+            || Ok(identity()),
+            Some(runtime_dir.as_str()),
+            |_guard: SharedLockGuard,
+             _dir: &Path,
+             _cfg: &Configuration|
+             -> Result<FakeActionExecutor, crate::ec::EcError> {
+                Err(crate::ec::EcError::Syscall(crate::ec::SyscallFailure {
+                    operation: crate::ec::SyscallOperation::Open,
+                    raw_os_error: Some(2),
+                }))
+            },
+            &mut NeverTelemetrySource,
+            &mut NeverScheduleClock,
+            &mut NeverSleeper,
+            &mut NeverCancellation,
+            &mut NeverSignalSource,
+            &mut NeverConfigReloadReader,
+            &mut RecordingLogSink::default(),
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::Transport);
+        assert!(
+            String::from_utf8(output)
+                .expect("utf8 output")
+                .contains("cannot open the EC for writing")
+        );
+        // The lock must be released even though `build_executor` failed
+        // strictly after `run_cli`'s own real acquisition succeeded: a
+        // fresh acquisition against the same runtime directory succeeds
+        // immediately.
+        let _reacquired = crate::lock::acquire_lock(runtime.root())
+            .expect("lock released after a build_executor failure");
+    }
+
+    /// Wraps a [`FakeActionExecutor`] plus an externally shared call log, so
+    /// the happy-path test below can assert on executor calls even though
+    /// the executor `build_executor` constructs is consumed inside
+    /// `run_cli` and never handed back to the caller (unlike a direct
+    /// `mutating::run_daemon` test, which owns its planner/executor
+    /// throughout).
+    struct RecordingBuildExecutor {
+        fake: FakeActionExecutor,
+        calls: Rc<RefCell<Vec<(String, SampleEpoch)>>>,
+    }
+    impl ActionExecutor for RecordingBuildExecutor {
+        fn apply(&mut self, profile_name: &str, epoch: SampleEpoch) -> ExecutorOutcome {
+            self.calls
+                .borrow_mut()
+                .push((profile_name.to_owned(), epoch));
+            self.fake.apply(profile_name, epoch)
+        }
+    }
+
+    #[test]
+    fn mutating_cli_runs_two_ticks_to_termination_via_a_fake_build_executor_and_records_every_apply_call()
+     {
+        // The full happy path: every prerequisite genuinely succeeds,
+        // `build_executor` is called exactly once with the real, held lock
+        // and the parsed configuration, and the runtime loop then drives
+        // two real ticks (responsive, then a boost-triggering sample)
+        // before a `Signal::Terminate` -- mirroring
+        // `mutating_stop_with_baseline_behavior_applies_the_baseline_through_the_same_planner_executor_path`'s
+        // proven-correct cadence, but reached through the CLI seam
+        // end-to-end rather than a direct `mutating::run_daemon` call.
+        let runtime = DaemonRuntimeFixture::new();
+        let runtime_dir = runtime.root().to_str().expect("utf8 path").to_owned();
+        let mut fake_executor = FakeActionExecutor::new();
+        fake_executor.queue(ExecutorOutcome::Applied(diff(3, (55, 85), (55, 85))));
+        fake_executor.queue(ExecutorOutcome::Applied(diff(3, (55, 85), (50, 80))));
+        let calls: Rc<RefCell<Vec<(String, SampleEpoch)>>> = Rc::new(RefCell::new(Vec::new()));
+        let calls_for_closure = Rc::clone(&calls);
+
+        let first = valid_sample(0, 0);
+        let boosting = boost_triggering_sample(1, 1, &first);
+        let mut telemetry = FakeTelemetrySource::new([Ok(first), Ok(boosting)]);
+        let mut clock = FakeScheduleClock::new([0, 1, 2]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation =
+            FakeCancellation::new([false, false, false, false, false, false, false]);
+        let mut signals = FakeSignalSource::new([None, None, Some(Signal::Terminate)]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut output = Vec::new();
+
+        let code = mutating::run_cli(
+            ["--config", "cfg.toml", "--foreground"],
+            |_: &str| Ok(config_source(None)),
+            &policy(),
+            || Ok(identity()),
+            Some(runtime_dir.as_str()),
+            move |_guard: SharedLockGuard, _dir: &Path, _cfg: &Configuration| {
+                Ok::<_, crate::ec::EcError>(RecordingBuildExecutor {
+                    fake: fake_executor,
+                    calls: calls_for_closure,
+                })
+            },
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut output,
+        );
+
+        assert_eq!(code, ExitCode::Success);
+        assert_eq!(
+            String::from_utf8(output).expect("utf8 output"),
+            "framework-fand: terminated\n"
+        );
+        assert!(matches!(
+            log.events.first(),
+            Some(LogEvent::PlatformVerified { .. })
+        ));
+        assert!(
+            log.events
+                .iter()
+                .any(|event| matches!(event, LogEvent::BaselineCaptureReference { .. })),
+            "mutating mode's own startup_extra_log fires through the CLI seam too"
+        );
+        assert!(
+            log.events.iter().any(|event| matches!(
+                event,
+                LogEvent::ReadbackVerification {
+                    outcome: ReadbackOutcomeLog::Applied,
+                    ..
+                }
+            )),
+            "both real applies are logged with a confirmed readback outcome"
+        );
+        assert_eq!(
+            calls.borrow().as_slice(),
+            &[
+                ("responsive".to_owned(), SampleEpoch::new(0)),
+                ("boost".to_owned(), SampleEpoch::new(1)),
+            ]
+        );
+        // The lock is released on return, exactly like every direct
+        // `mutating::run_daemon` test above.
+        let _reacquired =
+            crate::lock::acquire_lock(runtime.root()).expect("lock released after run_cli returns");
+    }
+
+    #[test]
+    fn mutating_error_code_helpers_map_every_variant_to_the_expected_exit_code() {
+        // Golden mapping tests for the mutating module's own private
+        // helpers, mirroring `daemon_error_code_maps_every_variant_to_the_expected_exit_code`
+        // for observe's equivalent.
+        assert_eq!(
+            mutating::lock_error_code(&crate::lock::LockError::Contended { holder_pid: None }),
+            ExitCode::LockContention
+        );
+        assert_eq!(
+            mutating::lock_error_code(&crate::lock::LockError::Io(io::ErrorKind::Other)),
+            ExitCode::Transport
+        );
+        assert_eq!(
+            mutating::lock_error_code(&crate::lock::LockError::Directory(
+                crate::snapshot::SnapshotError::RuntimeDirEscape
+            )),
+            ExitCode::Transport
+        );
+        assert_eq!(
+            mutating::runtime_dir_error_code(&crate::snapshot::SnapshotError::RuntimeDirEscape),
+            ExitCode::Transport
+        );
+        assert_eq!(
+            mutating::daemon_error_code(&DaemonError::Schedule(ScheduleError::ClockBackwards)),
+            ExitCode::Verification
+        );
+        assert_eq!(
+            mutating::daemon_error_code(&DaemonError::TelemetrySource(io::ErrorKind::Other)),
+            ExitCode::Transport
+        );
+        assert_eq!(
+            mutating::daemon_error_code(&DaemonError::Sink(io::ErrorKind::Other)),
+            ExitCode::Transport
+        );
+        assert_eq!(
+            mutating::daemon_error_code(&DaemonError::LockAcquire(
+                crate::lock::LockError::Contended { holder_pid: None }
+            )),
+            ExitCode::LockContention
+        );
+    }
+
+    #[test]
+    fn pre_acquired_mutation_lock_refuses_confirmation_when_the_guard_is_absent() {
+        // The defensive arm `run_cli` itself can never reach (it always
+        // populates the guard before constructing the wrapper): an empty
+        // shared guard must confirm as contended, never Ok.
+        let mut lock = mutating::PreAcquiredMutationLock {
+            guard: Rc::new(RefCell::new(None)),
+        };
+        assert!(matches!(
+            lock.acquire(),
+            Err(crate::lock::LockError::Contended { holder_pid: None })
+        ));
+        assert!(!lock.poll_lost());
+    }
+
+    #[test]
+    fn mutating_cli_reports_cancellation_with_a_clean_success_exit() {
+        // `Ok(DaemonOutcome::Cancelled)` presentation arm: cancellation at
+        // the first checkpoint ends the run before any sample.
+        let runtime = DaemonRuntimeFixture::new();
+        let runtime_dir = runtime.root().to_str().expect("utf8 path").to_owned();
+        let mut telemetry = FakeTelemetrySource::new([]);
+        let mut clock = FakeScheduleClock::new([0]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([true]);
+        let mut signals = FakeSignalSource::new([]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut output = Vec::new();
+
+        let code = mutating::run_cli(
+            ["--config", "cfg.toml", "--foreground"],
+            |_: &str| Ok(config_source(None)),
+            &policy(),
+            || Ok(identity()),
+            Some(runtime_dir.as_str()),
+            |_guard: SharedLockGuard, _dir: &Path, _cfg: &Configuration| {
+                Ok::<_, crate::ec::EcError>(FakeActionExecutor::new())
+            },
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut output,
+        );
+
+        assert_eq!(code, ExitCode::Success);
+        assert_eq!(
+            String::from_utf8(output).expect("utf8 output"),
+            "framework-fand: cancelled\n"
+        );
+    }
+
+    #[test]
+    fn mutating_cli_maps_a_runtime_loop_error_through_its_own_daemon_error_code() {
+        // `Err(error)` presentation arm: a hard telemetry source failure
+        // mid-run surfaces as a structured error with the mapped exit code.
+        let runtime = DaemonRuntimeFixture::new();
+        let runtime_dir = runtime.root().to_str().expect("utf8 path").to_owned();
+        let mut telemetry = FakeTelemetrySource::new([Err(TelemetrySourceError {
+            kind: io::ErrorKind::Other,
+        })]);
+        let mut clock = FakeScheduleClock::new([0]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false]);
+        let mut signals = FakeSignalSource::new([None]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut output = Vec::new();
+
+        let code = mutating::run_cli(
+            ["--config", "cfg.toml", "--foreground"],
+            |_: &str| Ok(config_source(None)),
+            &policy(),
+            || Ok(identity()),
+            Some(runtime_dir.as_str()),
+            |_guard: SharedLockGuard, _dir: &Path, _cfg: &Configuration| {
+                Ok::<_, crate::ec::EcError>(FakeActionExecutor::new())
+            },
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut output,
+        );
+
+        assert_eq!(code, ExitCode::Transport);
+        let text = String::from_utf8(output).expect("utf8 output");
+        assert!(
+            text.starts_with("framework-fand: error\n"),
+            "unexpected presentation: {text}"
         );
     }
 }

@@ -735,6 +735,12 @@ pub fn propose_apply<E: ThermalReadEc>(
 /// binding; every return path -- success, refusal, or ambiguity -- releases
 /// it through [`crate::lock::LockGuard`]'s own `Drop`.
 ///
+/// This is a thin wrapper: it acquires the lock and then delegates every
+/// remaining step to [`apply_profile_with_lock`], byte-for-byte, so every
+/// test and behavior this function established stays unchanged (Phase 4
+/// Slice 4.9's daemon-lock design amendment; see that function's own doc
+/// comment and `docs/design.md` §21).
+///
 /// # Panics
 ///
 /// Never panics for any input this function's own type signature can
@@ -750,11 +756,74 @@ pub fn apply_profile<E: ThermalEc>(
     epoch: SampleEpoch,
     now_unix_seconds: impl FnOnce() -> u64,
 ) -> ApplyOutcome {
-    let _guard = match lock::acquire_lock(runtime_dir) {
+    let guard = match lock::acquire_lock(runtime_dir) {
         Ok(guard) => guard,
         Err(error) => return ApplyOutcome::Refused(ApplyRefusal::LockContended(error)),
     };
+    apply_profile_with_lock(
+        &guard,
+        ec,
+        host,
+        runtime_dir,
+        profile,
+        policy,
+        epoch,
+        now_unix_seconds,
+    )
+}
 
+/// Performs design §11's apply transaction given *proof* of an already-held
+/// mutation lock, rather than acquiring one itself.
+///
+/// # Daemon-lock design (Phase 4 Slice 4.9, adjudicated)
+///
+/// Design §21 requires `framework-fand` to hold the advisory runtime lock for
+/// its entire lifetime so a concurrent mutating `framework-fanctl` command
+/// fails clearly rather than silently racing it. But [`apply_profile`]
+/// unconditionally acquires that same lock on every call -- so a daemon that
+/// already holds it would refuse its own applies with
+/// [`ApplyRefusal::LockContended`] (`crate::lock::acquire_lock` is not
+/// reentrant within one process; see that function's own module doc
+/// comment). This function is the resolution: a second, purely additive
+/// entry point that takes a `&`[`crate::lock::LockGuard`] as proof the
+/// caller already holds the lock, instead of acquiring one itself. The lock
+/// is still *required by the type system* -- a caller cannot call this
+/// function without a genuine [`crate::lock::LockGuard`], which only
+/// [`crate::lock::acquire_lock`] can mint -- so this strengthens, rather
+/// than weakens, design §11 step 1's prerequisite: it becomes a compile-time
+/// guarantee for the daemon's own long-lived apply path instead of only a
+/// runtime check repeated on every call. [`apply_profile`] is otherwise
+/// unchanged: it still acquires its own lock and still refuses with
+/// [`ApplyRefusal::LockContended`] exactly as before, so every existing
+/// caller (in particular `framework-fanctl apply`, which never holds the
+/// lock across calls) keeps its existing "fail clearly" behavior against a
+/// daemon that holds the lock -- design §21's own promise, proven by
+/// `apply_profile_with_lock_and_a_contended_external_apply_fails_clearly`
+/// below.
+///
+/// [`crate::transaction::restore`] does not need an equivalent `_with_lock`
+/// entry point in this slice: `crate::action::mutating::ActionExecutor`
+/// (the only production caller of this module from the daemon) calls only
+/// [`apply_profile`]/[`apply_profile_with_lock`] -- `grep`-confirmed, no
+/// `crate::transaction::restore` reference exists anywhere in
+/// `src/action.rs`. `restore` remains reachable only through
+/// `framework-fanctl restore`, which never holds the lock across calls, so
+/// its own per-call `lock::acquire_lock` is unchanged and sufficient.
+///
+/// # Panics
+///
+/// See [`apply_profile`].
+#[allow(clippy::too_many_arguments)]
+pub fn apply_profile_with_lock<E: ThermalEc>(
+    _lock: &lock::LockGuard,
+    ec: &mut E,
+    host: &mut impl TransactionHost,
+    runtime_dir: &Path,
+    profile: &Profile,
+    policy: &ProfilePolicy,
+    epoch: SampleEpoch,
+    now_unix_seconds: impl FnOnce() -> u64,
+) -> ApplyOutcome {
     let (fingerprint, outcome) = match evaluate(
         &mut |sensor| ec.get_thermal_config(sensor),
         host,
@@ -3212,6 +3281,131 @@ mod tests {
         assert!(!fixture.lock_file().exists());
     }
 
+    // -- apply_profile_with_lock: Phase 4 Slice 4.9 daemon-lock design --
+
+    #[test]
+    fn apply_profile_with_lock_succeeds_using_the_callers_already_held_lock() {
+        // Proves `apply_profile_with_lock` does not attempt its own
+        // acquisition: `crate::lock::acquire_lock` is not reentrant within
+        // one process (its own module doc comment), so if this function
+        // tried to acquire a second time here it would immediately observe
+        // its own held guard as contention and refuse.
+        let fixture = RuntimeFixture::new();
+        let held = lock::acquire_lock(fixture.root()).expect("daemon-style startup acquisition");
+        let mut fake = fake_with_apu(55, 85);
+        seed_baseline(&fixture, &fake);
+        let mut host = FixtureHost::supported();
+
+        let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+        let outcome = apply_profile_with_lock(
+            &held,
+            &mut ec,
+            &mut host,
+            fixture.root(),
+            &apu_profile(50, 80),
+            &policy(),
+            SampleEpoch::new(1),
+            || 1_700_000_150,
+        );
+
+        match &outcome {
+            ApplyOutcome::Completed(ApplyCompletion::Applied {
+                candidate,
+                baseline,
+            }) => {
+                assert_eq!(candidate.candidate(), config(50, 80));
+                assert_eq!(*baseline, CaptureOutcome::AlreadyPresent);
+            }
+            other => panic!("expected a completed apply, got {other:?}"),
+        }
+        let journal = fake.journal();
+        assert_eq!(journal.len(), 4, "GET, SET, GET, AUTO_FAN_CTRL");
+        assert_eq!(set_count(&fake), 1);
+        // The lock is still held: this function never released it (it never
+        // owned it), unlike `apply_profile`'s own `let _guard = ...` which
+        // releases on return.
+        assert!(fixture.lock_file().exists());
+        drop(held);
+        assert!(!fixture.lock_file().exists());
+    }
+
+    #[test]
+    fn apply_profile_with_lock_and_a_contended_external_apply_fails_clearly() {
+        // Design §21's own promise ("only one mutating process may operate
+        // at a time ... mutating `framework-fanctl` commands ... fail
+        // clearly while the daemon owns the lock"), proven end-to-end: a
+        // daemon-style caller holds the lock across two applies via
+        // `apply_profile_with_lock`, and a concurrent fanctl-style caller
+        // (plain `apply_profile`, which still always acquires its own lock)
+        // is refused with `ApplyRefusal::LockContended` and issues zero EC
+        // commands, exactly like `apply_refuses_when_lock_is_already_held_and_issues_no_ec_commands`
+        // above -- except this time the holder is the daemon's own
+        // `apply_profile_with_lock` path, not a bare `acquire_lock` call.
+        let fixture = RuntimeFixture::new();
+        let daemon_guard =
+            lock::acquire_lock(fixture.root()).expect("daemon acquires the lock at startup");
+
+        let mut daemon_fake = fake_with_apu(55, 85);
+        let mut daemon_host = FixtureHost::supported();
+        let mut daemon_ec = crate::ec::TransportThermalEc::new(&mut daemon_fake);
+        let daemon_outcome = apply_profile_with_lock(
+            &daemon_guard,
+            &mut daemon_ec,
+            &mut daemon_host,
+            fixture.root(),
+            &apu_profile(50, 80),
+            &policy(),
+            SampleEpoch::new(1),
+            || 1_700_000_250,
+        );
+        assert!(matches!(
+            daemon_outcome,
+            ApplyOutcome::Completed(ApplyCompletion::Applied { .. })
+        ));
+
+        // A concurrent fanctl-style apply, its own separate acquisition,
+        // fails clearly while the daemon's guard is still held.
+        let mut fanctl_fake = fake_with_apu(55, 85);
+        let mut fanctl_host = FixtureHost::supported();
+        let mut fanctl_ec = crate::ec::TransportThermalEc::new(&mut fanctl_fake);
+        let fanctl_outcome = apply_profile(
+            &mut fanctl_ec,
+            &mut fanctl_host,
+            fixture.root(),
+            &apu_profile(45, 75),
+            &policy(),
+            SampleEpoch::new(2),
+            never_read_clock,
+        );
+        assert!(matches!(
+            fanctl_outcome,
+            ApplyOutcome::Refused(ApplyRefusal::LockContended(_))
+        ));
+        assert!(
+            fanctl_fake.journal().is_empty(),
+            "the lock must be checked before any EC command"
+        );
+
+        // The daemon's own second apply (still using the same held guard)
+        // continues to succeed while it holds the lock.
+        let second_outcome = apply_profile_with_lock(
+            &daemon_guard,
+            &mut daemon_ec,
+            &mut daemon_host,
+            fixture.root(),
+            &apu_profile(45, 75),
+            &policy(),
+            SampleEpoch::new(3),
+            || 1_700_000_260,
+        );
+        assert!(matches!(
+            second_outcome,
+            ApplyOutcome::Completed(ApplyCompletion::Applied { .. })
+        ));
+
+        drop(daemon_guard);
+    }
+
     // -- apply_profile: refusals (no write ever attempted) --
 
     #[test]
@@ -3425,6 +3619,66 @@ mod tests {
         ));
         assert!(no_writes_recorded(&fake));
         assert_eq!(fake.journal().len(), 1, "only the target's own live read");
+    }
+
+    #[test]
+    fn apply_refuses_when_capturing_the_baseline_snapshot_fails() {
+        // Distinct from `apply_refuses_when_an_existing_baseline_snapshot_cannot_be_trusted`
+        // above (which fails the earlier *load* of an already-existing
+        // snapshot): this fixture's target runtime directory has no
+        // `framework-fan` subdirectory at all yet. `load_original_snapshot`
+        // therefore cleanly reports `SnapshotMissing` (a plain lookup, which
+        // only needs the root directory's own read/execute bits -- still
+        // present at `0o500`) and a fresh baseline is assembled successfully
+        // from the live EC, but `snapshot::capture_original_snapshot`'s own
+        // `mkdir` then fails: creating a new directory entry needs *write*
+        // on the parent, which `0o500` denies. Mirrors
+        // `snapshot::tests::capture_reports_io_failure_when_the_snapshot_directory_cannot_be_created`'s
+        // identical `0o500` fixture, reached here through `apply_profile`'s
+        // own `ApplyRefusal::BaselineCaptureFailed` mapping -- previously
+        // untested: every existing `BaselineCaptureFailed` reference in this
+        // module's own tests only constructs the value directly to check its
+        // `Display` text, never reaches it through an `apply_profile*` call.
+        //
+        // Uses `apply_profile_with_lock` with a lock acquired against a
+        // *separate* throwaway fixture directory, rather than `apply_profile`
+        // against the read-only target directory directly:
+        // `apply_profile_with_lock`'s `_lock` parameter is compile-time proof
+        // only (never dereferenced), so this is a legitimate way to keep the
+        // real lock acquisition (which would otherwise itself observe the
+        // read-only target directory first, via `ApplyRefusal::LockContended`,
+        // and never reach the baseline-capture code path this test targets)
+        // out of the directory under test entirely.
+        let lock_fixture = RuntimeFixture::new();
+        let held = lock::acquire_lock(lock_fixture.root())
+            .expect("daemon-style startup acquisition against a throwaway directory");
+        let target_fixture = RuntimeFixture::new();
+        fs::set_permissions(target_fixture.root(), fs::Permissions::from_mode(0o500)).unwrap();
+        let mut fake = fake_with_apu(55, 85);
+        let mut host = FixtureHost::supported();
+
+        let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+        let outcome = apply_profile_with_lock(
+            &held,
+            &mut ec,
+            &mut host,
+            target_fixture.root(),
+            &apu_profile(50, 80),
+            &policy(),
+            SampleEpoch::new(1),
+            never_read_clock,
+        );
+
+        fs::set_permissions(target_fixture.root(), fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(
+            matches!(
+                outcome,
+                ApplyOutcome::Refused(ApplyRefusal::BaselineCaptureFailed(_))
+            ),
+            "expected BaselineCaptureFailed, got {outcome:?}"
+        );
+        assert!(no_writes_recorded(&fake));
     }
 
     #[test]

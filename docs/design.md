@@ -823,6 +823,23 @@ The first implementation does not require async Rust. A blocking one-second
 loop, explicit signal handling, and injected clock are simpler to reason about
 and test. Async operation should be introduced only for a demonstrated need.
 
+**Daemon-lock/transaction-lock mechanism (added during Phase 4 Slice 4.9's
+implementation, recorded in `docs/impl-log/phase-4-policy-daemon.md`'s Slice
+4.9 completion evidence):** `crate::transaction::apply_profile` already
+acquires the mutation lock itself on every call, so a daemon holding the
+lock for its whole runtime would refuse its own applies if it only had that
+entry point available. The resolution is purely additive: a second entry
+point, `crate::transaction::apply_profile_with_lock`, takes proof of an
+already-held `crate::lock::LockGuard` by reference instead of acquiring one,
+sharing the same internal verified-apply logic; `apply_profile` itself is
+unchanged and still acquires its own lock on every call, so a mutating
+`framework-fanctl apply`/`restore` invocation still fails clearly with a
+lock-contention exit code while the daemon holds the lock -- this section's
+"fail clearly" promise. The lock remains required by the type system either
+way, so this strengthens rather than weakens the prerequisite: it becomes a
+compile-time guarantee for the daemon's long-lived apply path instead of
+only a runtime check repeated on every call.
+
 ## 22. Dependencies
 
 Dependencies should be few and justified:
