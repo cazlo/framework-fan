@@ -1925,4 +1925,216 @@ mod tests {
             encode_replay_output(&replay_trace(text, &mut second_consumer, false).unwrap());
         assert_eq!(first, second);
     }
+
+    // ---- Slice 3.8: representative trace fixtures --------------------------
+    //
+    // `idle.jsonl`, `transient-load.jsonl`, and `sustained-load.jsonl` are
+    // verbatim, downsampled subsets of real read-only captures on a
+    // supported Framework Laptop 13 AMD 7040 platform (see
+    // `tests/fixtures/trace-v1/PROVENANCE.md`). Every selected sample line
+    // is byte-for-byte identical to the original recorder output; only
+    // which lines were kept was chosen, never their content. Because the
+    // subset is non-contiguous, `elapsed_ns`/`age_ns` on each selected
+    // sample still reflect the original ~1 Hz recorder cadence, not the
+    // spacing between kept samples -- decode and replay only require
+    // non-decreasing `monotonic_ns`, which downsampling always preserves.
+
+    #[test]
+    fn idle_fixture_has_the_expected_record_and_timestamp_sequence() {
+        let text = include_str!("../tests/fixtures/trace-v1/idle.jsonl");
+        let records = trace::decode_json_lines(text).expect("checked-in fixture decodes");
+        assert!(matches!(records[0], TraceRecord::Metadata(_)));
+        let sample_ns: Vec<u64> = records[1..]
+            .iter()
+            .map(|record| match record {
+                TraceRecord::Sample(sample) => sample.monotonic_ns,
+                other => panic!(
+                    "idle fixture must contain only sample records after metadata, found {other:?}"
+                ),
+            })
+            .collect();
+        assert_eq!(
+            sample_ns,
+            vec![
+                68_800,
+                3_000_133_833,
+                6_000_134_285,
+                9_000_132_633,
+                12_000_134_368,
+                15_000_137_625,
+                18_000_131_575,
+                21_000_144_438,
+                24_000_135_397,
+                27_000_141_585,
+                30_000_146_962,
+            ]
+        );
+    }
+
+    #[test]
+    fn idle_fixture_decodes_and_reencodes_byte_for_byte() {
+        let text = include_str!("../tests/fixtures/trace-v1/idle.jsonl");
+        let records = trace::decode_json_lines(text).expect("checked-in fixture decodes");
+        let reencoded = trace::encode_json_lines(&records).expect("fixture reencodes");
+        assert_eq!(reencoded, text);
+    }
+
+    #[test]
+    fn idle_fixture_replays_byte_for_byte_identically_on_a_second_pass() {
+        let text = include_str!("../tests/fixtures/trace-v1/idle.jsonl");
+        let mut first_consumer = NullDecisionConsumer;
+        let first = encode_replay_output(&replay_trace(text, &mut first_consumer, false).unwrap());
+        let mut second_consumer = NullDecisionConsumer;
+        let second =
+            encode_replay_output(&replay_trace(text, &mut second_consumer, false).unwrap());
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn transient_load_fixture_has_the_expected_record_and_timestamp_sequence() {
+        let text = include_str!("../tests/fixtures/trace-v1/transient-load.jsonl");
+        let records = trace::decode_json_lines(text).expect("checked-in fixture decodes");
+        assert!(matches!(records[0], TraceRecord::Metadata(_)));
+        let sample_ns: Vec<u64> = records[1..]
+            .iter()
+            .map(|record| match record {
+                TraceRecord::Sample(sample) => sample.monotonic_ns,
+                other => panic!(
+                    "transient-load fixture must contain only sample records after metadata, found {other:?}"
+                ),
+            })
+            .collect();
+        assert_eq!(
+            sample_ns,
+            vec![
+                72_206,
+                4_000_190_267,
+                9_000_137_088,
+                15_000_132_933,
+                16_000_134_398,
+                18_000_136_817,
+                20_000_136_571,
+                23_000_141_236,
+                25_000_144_747,
+                29_000_142_511,
+                34_000_144_777,
+                39_000_146_250,
+                43_000_137_553,
+            ]
+        );
+    }
+
+    #[test]
+    fn transient_load_fixture_decodes_and_reencodes_byte_for_byte() {
+        let text = include_str!("../tests/fixtures/trace-v1/transient-load.jsonl");
+        let records = trace::decode_json_lines(text).expect("checked-in fixture decodes");
+        let reencoded = trace::encode_json_lines(&records).expect("fixture reencodes");
+        assert_eq!(reencoded, text);
+    }
+
+    #[test]
+    fn transient_load_fixture_replays_byte_for_byte_identically_on_a_second_pass() {
+        let text = include_str!("../tests/fixtures/trace-v1/transient-load.jsonl");
+        let mut first_consumer = NullDecisionConsumer;
+        let first = encode_replay_output(&replay_trace(text, &mut first_consumer, false).unwrap());
+        let mut second_consumer = NullDecisionConsumer;
+        let second =
+            encode_replay_output(&replay_trace(text, &mut second_consumer, false).unwrap());
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn sustained_load_fixture_has_the_expected_record_and_timestamp_sequence() {
+        let text = include_str!("../tests/fixtures/trace-v1/sustained-load.jsonl");
+        let records = trace::decode_json_lines(text).expect("checked-in fixture decodes");
+        assert!(matches!(records[0], TraceRecord::Metadata(_)));
+        let sample_ns: Vec<u64> = records[1..]
+            .iter()
+            .map(|record| match record {
+                TraceRecord::Sample(sample) => sample.monotonic_ns,
+                other => panic!(
+                    "sustained-load fixture must contain only sample records after metadata, found {other:?}"
+                ),
+            })
+            .collect();
+        assert_eq!(
+            sample_ns,
+            vec![
+                37_581,
+                4_000_103_173,
+                7_000_102_298,
+                8_000_101_789,
+                9_000_663_118,
+                13_001_668_537,
+                15_000_670_404,
+                19_002_731_730,
+                34_000_666_468,
+                49_000_865_255,
+                62_000_868_830,
+                63_000_103_652,
+                69_000_145_063,
+                73_000_107_281,
+            ]
+        );
+    }
+
+    #[test]
+    fn sustained_load_fixture_decodes_and_reencodes_byte_for_byte() {
+        let text = include_str!("../tests/fixtures/trace-v1/sustained-load.jsonl");
+        let records = trace::decode_json_lines(text).expect("checked-in fixture decodes");
+        let reencoded = trace::encode_json_lines(&records).expect("fixture reencodes");
+        assert_eq!(reencoded, text);
+    }
+
+    #[test]
+    fn sustained_load_fixture_replays_byte_for_byte_identically_on_a_second_pass() {
+        let text = include_str!("../tests/fixtures/trace-v1/sustained-load.jsonl");
+        let mut first_consumer = NullDecisionConsumer;
+        let first = encode_replay_output(&replay_trace(text, &mut first_consumer, false).unwrap());
+        let mut second_consumer = NullDecisionConsumer;
+        let second =
+            encode_replay_output(&replay_trace(text, &mut second_consumer, false).unwrap());
+        assert_eq!(first, second);
+    }
+
+    /// The sustained-load capture is the phase's clearest thermal-ramp
+    /// evidence: the 4th (APU, `cpu@4c`) sensor rises from an idle
+    /// baseline, overshoots to a peak while the load is all-core-pinned,
+    /// settles onto a sustained plateau, then falls in the tail once the
+    /// load ends. This asserts the exact preserved millidegree sequence so
+    /// a future change cannot silently reorder or renumber the selected
+    /// samples without this test failing.
+    #[test]
+    fn sustained_load_fixture_preserves_the_exact_apu_temperature_ramp() {
+        let text = include_str!("../tests/fixtures/trace-v1/sustained-load.jsonl");
+        let records = trace::decode_json_lines(text).expect("checked-in fixture decodes");
+        let apu_millicelsius: Vec<i64> = records[1..]
+            .iter()
+            .map(|record| match record {
+                TraceRecord::Sample(sample) => sample
+                    .temperatures_millicelsius
+                    .expect("sustained-load samples all record temperatures")[3],
+                other => panic!("expected only sample records, found {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            apu_millicelsius,
+            vec![
+                50_850, // pre-load idle
+                49_850, // pre-load idle
+                49_850, // pre-load idle
+                49_850, // last pre-load idle sample
+                52_850, // load begins, ramp starts
+                87_850, // overshoot peak
+                80_850, // settling from the overshoot
+                76_850, // sustained plateau
+                78_850, // sustained plateau
+                80_850, // sustained plateau
+                81_850, // sustained plateau
+                81_850, // last full-load sample
+                61_850, // load ends, falling tail
+                58_850, // falling tail
+            ]
+        );
+    }
 }

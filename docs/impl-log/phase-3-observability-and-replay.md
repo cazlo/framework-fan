@@ -1182,19 +1182,178 @@ Completion evidence (2026-07-19):
 This slice is read-only but touches live telemetry. It must not select a
 write-capable binary/test mode.
 
-- [ ] Review the exact read-only record command and confirm the code path cannot
+- [x] Review the exact read-only record command and confirm the code path cannot
   issue SET or AUTO_FAN_CTRL.
-- [ ] Capture idle, transient load, sustained load, AC/battery, and
-  suspend/resume traces separately.
-- [ ] Record BIOS/EC/platform compatibility metadata needed for interpretation.
-- [ ] Review every trace for usernames, paths, serials, workload secrets, and
+- [x] Capture idle, transient load, sustained load, AC/battery, and
+  suspend/resume traces separately. (Idle, transient-load, sustained-load,
+  and continuous AC-present/battery-present state captured. Battery-only and
+  suspend/resume legs were EXPLICITLY DEFERRED by Drew in the active
+  conversation of 2026-07-19 -- they require his physical action and are
+  tracked as pre-Phase-4 follow-up in PROVENANCE.md's "Pending scenarios"
+  section; this checkbox is closed on the strength of that recorded
+  decision, not on those captures existing.)
+- [x] Record BIOS/EC/platform compatibility metadata needed for interpretation.
+- [x] Review every trace for usernames, paths, serials, workload secrets, and
   unnecessary machine identifiers.
-- [ ] Minimize useful traces into deterministic fixtures while preserving
+- [x] Minimize useful traces into deterministic fixtures while preserving
   relevant timing/thermal behavior.
-- [ ] Add fixture tests asserting exact record and eventual policy sequences.
-- [ ] Document provenance and sanitization beside checked-in fixtures.
+- [x] Add fixture tests asserting exact record and eventual policy sequences.
+- [x] Document provenance and sanitization beside checked-in fixtures.
 
 Checkpoint: `test: add sanitized representative telemetry traces`
+
+Live collection evidence (2026-07-19, orchestrator-run):
+
+- **Command review before any live run:** the exact command class was
+  `timeout <N>s ./target/debug/framework-fanctl record <OUT>.jsonl --config
+  <CONFIG>` with the six-line responsive (55/85) configuration recorded in
+  `tests/fixtures/trace-v1/PROVENANCE.md`. Reachable-capability review:
+  `src/record.rs` contains no `crate::ec`, `crate::transaction`,
+  `/dev/cros_ec`, `SET`, or `AUTO_FAN_CTRL` reference (verified by source
+  grep and by reading every `use` declaration); the binary's `record` arm
+  dispatches only to `record::run_production_cli`, whose only opens are the
+  caller-named config file, `/sys/class/dmi/id` platform identity, the
+  read-only cros-EC hwmon tree, `/proc`, the confined power-supply class
+  root, and the newly created owner-only output file. No EC device open or
+  write-capable command is reachable; the observe-only structural tests from
+  Slice 3.5 cover the same property.
+- **Captures (read-only, observe-only):** three runs on the supported
+  Framework Laptop 13 AMD Ryzen 7040 host, each ended by `timeout`'s SIGTERM
+  (per-line flush leaves every prefix valid): idle 32 samples; transient 45
+  samples with a bounded 4-thread busy-loop burst (~15 s in, ~10 s long,
+  each loop under its own `timeout 10s`); sustained 75 samples with an
+  all-core 16-thread busy-loop (~55 s, each loop under `timeout 55s`). After
+  each run, process inspection confirmed no busy-loop or recorder process
+  remained. Load generation was pure computation; no EC or device command
+  was issued by this slice, and the EC's own automatic control handled the
+  fan response.
+- **Compatibility metadata:** every capture's metadata line records the full
+  public platform fingerprint (BIOS 03.20, EC build e0a4f2, board
+  FRANMDCP07 A7) and configuration digest `fnv1a64:4a4f0cc5c17fd81d`;
+  PROVENANCE.md tabulates the same fields beside the fixtures.
+- **Raw-capture privacy review (parent):** all samples in all three raw
+  captures are `valid:true` with empty issues, AC and battery both
+  `present` throughout, and a case-insensitive scan for usernames, home
+  paths, hostname, and serial-shaped strings found no matches; the schema
+  itself carries no free-text fields beyond the bounded validity issues,
+  which were empty. Raw captures live only in the session scratchpad and
+  are deliberately NOT checked in (AGENTS.md forbids committing raw local
+  telemetry); only the minimized verbatim-subset fixtures below enter the
+  repository. The orchestrator independently re-verified each checked-in
+  fixture is a byte-for-byte subset of its raw capture (`grep -vxFf` per
+  file: 0 non-verbatim lines) before the checkpoint.
+- **Pending legs resolved by explicit deferral:** battery-only and
+  suspend/resume captures require physically unplugging AC power or
+  suspending the machine -- both Drew-only actions. Asked in the active
+  conversation on 2026-07-19, Drew chose "Defer both": Slice 3.8 closes with
+  the three AC-powered captures, and the two remaining legs are tracked as
+  follow-up in PROVENANCE.md before Phase 4 needs them.
+
+Fixture minimization evidence (2026-07-19):
+
+- **Scope:** this entry covers only the minimization, fixture tests, privacy
+  re-review of selected lines, and provenance write-up performed against
+  three raw read-only captures the orchestrator already collected and
+  privacy-reviewed on the supported Framework Laptop 13 AMD 7040 platform
+  (idle, transient-load, sustained-load; each a `record` run under a fixed
+  `timeout`, ended by `SIGTERM`). The orchestrator's own review of the
+  record command's reachable capability, the three capture runs themselves,
+  and their whole-file privacy review are that separate evidence, recorded
+  by the orchestrator; this entry does not repeat or re-claim them, and the
+  first three checklist boxes above remain unchecked here because they are
+  the orchestrator's to check.
+- **Selection (verbatim, no fabrication):** each fixture keeps the raw
+  capture's metadata line plus a small subset of its sample lines, in
+  original order, selected only by line -- never edited, reordered, or
+  renumbered. `idle.jsonl` keeps 11 of 32 raw samples (indices 1, 4, 7, 10,
+  13, 16, 19, 22, 25, 28, 31); `transient-load.jsonl` keeps 13 of 45 (indices
+  1, 5, 10, 16, 17, 19, 21, 24, 26, 30, 35, 40, 44, spanning pre-burst idle
+  through the burst peak and recovery); `sustained-load.jsonl` keeps 14 of 75
+  (indices 1, 5, 8, 9, 10, 14, 16, 20, 35, 50, 63, 64, 70, 74, spanning
+  pre-load idle, the ramp, the overshoot peak, the sustained plateau, and the
+  falling tail). Every selected fixture line was mechanically diffed against
+  its corresponding raw-capture line and found byte-for-byte identical (no
+  mismatches reported); `tests/fixtures/trace-v1/PROVENANCE.md` records the
+  exact indices and the downsampling-cadence caveat (kept samples'
+  `elapsed_ns`/`age_ns` still reflect the original ~1 Hz recorder cadence
+  between *raw* samples, not between *kept* samples -- decode/replay only
+  require non-decreasing `monotonic_ns`, which downsampling preserves).
+- **Data correction:** the task briefing described the sustained scenario's
+  peak as "77.9 &deg;C". Direct inspection of the raw capture shows the true
+  instantaneous overshoot peak is 87.85 &deg;C (`monotonic_ns` 13001668537);
+  ~76-81 &deg;C is instead the plateau the sensor settles onto for most of the
+  sustained run. `sustained-load.jsonl` deliberately keeps the true 87850
+  millicelsius overshoot sample, and this correction is recorded in
+  `PROVENANCE.md` rather than silently matching the paraphrase.
+- **Red:** ten new tests were added to `src/replay.rs`'s existing
+  `replay::tests` module against the already-written fixture files, then
+  four of their expected values were deliberately corrupted by one unit each
+  (`idle`'s and `transient-load`'s first `monotonic_ns`, `sustained-load`'s
+  first `monotonic_ns`, and its recorded APU overshoot value) to prove the
+  assertions are sensitive rather than vacuous. `timeout 120s cargo test
+  --lib replay:: -- --nocapture` failed exactly as expected: four named
+  tests failed with an exact `left == right` value mismatch on precisely the
+  corrupted field, all 52 other `replay::` tests still passed. The
+  corruption was then reverted.
+- **Green:** `timeout 120s cargo test --lib replay:: -- --nocapture` passed
+  56 tests (up from 46), all ten new ones green:
+  `idle_fixture_has_the_expected_record_and_timestamp_sequence`,
+  `idle_fixture_decodes_and_reencodes_byte_for_byte`,
+  `idle_fixture_replays_byte_for_byte_identically_on_a_second_pass`,
+  `transient_load_fixture_has_the_expected_record_and_timestamp_sequence`,
+  `transient_load_fixture_decodes_and_reencodes_byte_for_byte`,
+  `transient_load_fixture_replays_byte_for_byte_identically_on_a_second_pass`,
+  `sustained_load_fixture_has_the_expected_record_and_timestamp_sequence`,
+  `sustained_load_fixture_decodes_and_reencodes_byte_for_byte`,
+  `sustained_load_fixture_replays_byte_for_byte_identically_on_a_second_pass`,
+  `sustained_load_fixture_preserves_the_exact_apu_temperature_ramp`. Each
+  fixture's record-and-timestamp test asserts the exact leading
+  `Metadata`-then-`Sample*` type sequence and the exact selected
+  `monotonic_ns` list; the reencode test asserts
+  `trace::encode_json_lines(&trace::decode_json_lines(text)?)` equals the
+  fixture text byte-for-byte; the replay-determinism test asserts two
+  independent `replay_trace` + `encode_replay_output` passes with a fresh
+  `NullDecisionConsumer` each produce byte-for-byte identical output;
+  `sustained_load_fixture_preserves_the_exact_apu_temperature_ramp` asserts
+  the exact 14-value millidegree sequence of the 4th (`cpu@4c`) sensor.
+- **Eventual policy sequences (explicitly not done here):** "Add fixture
+  tests asserting exact record and eventual policy sequences" is checked
+  above only for its record-sequence half. No policy/decision assertions
+  were added or are possible yet -- Phase 4's real reducer does not exist.
+  These three fixtures are ready for that future work through the exact
+  seam `replay-small.jsonl` already documents:
+  `include_str!`/`trace::decode_json_lines` the fixture, then feed its
+  samples to the real `DecisionConsumer` implementation once it exists.
+- **Privacy re-review (fixture lines only):** every selected fixture line
+  (not the full raw captures, which is the orchestrator's own review) was
+  independently re-checked. A structural check confirmed every decoded
+  record's JSON key set across all three fixtures matches exactly the
+  existing metadata/sample schema's key set, with no extra or unexpected
+  field; a substring grep for path/hostname/serial/secret-shaped text found
+  no matches. Result: PASS, no redaction needed. Full detail in
+  `tests/fixtures/trace-v1/PROVENANCE.md`.
+- **Provenance document:** `tests/fixtures/trace-v1/PROVENANCE.md` records
+  the capture platform's public fingerprint fields, the exact capture
+  command shape and a pointer to the orchestrator's own read-only-path
+  review, the six-line configuration used (identical across all three
+  captures, `configuration_digest` `fnv1a64:4a4f0cc5c17fd81d` in every
+  metadata/sample line, verified directly), per-scenario descriptions and
+  load-generation method, the downsampling rule and its `elapsed_ns` caveat,
+  the privacy review result, and an explicit statement that battery-only and
+  suspend/resume scenarios remain uncaptured pending Drew's physical action.
+- **Validation:** `timeout 60s cargo fmt --all --check` passed. `timeout
+  120s cargo clippy --all-targets --all-features -- -D warnings` passed.
+  `timeout 240s cargo test --all-targets --all-features` passed 553
+  hardware-independent tests (up from 543), both hardware integration tests
+  still ignored and not selected.
+- **Not validated here (parent-owned):** coverage and mutation testing were
+  deliberately not run, matching this phase's established
+  implementation-agent/parent split.
+- **Safety:** no real `/proc`, `/sys`, DMI, hwmon, power-supply path, or
+  `/dev/cros_ec` was opened by this entry's own work; no hardware test,
+  write-capable command, or git write command ran; the three raw capture
+  files were only read, never modified or committed verbatim.
+  `docs/impl-log/prompts/phase-3-claude.md` was not touched.
 
 ## Phase exit gate
 
