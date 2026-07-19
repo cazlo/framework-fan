@@ -296,30 +296,181 @@ Recovery evidence and bounded validation (2026-07-18):
 
 Red tests:
 
-- [ ] Golden-test metadata, sample, decision, proposed/completed action, and error
+- [x] Golden-test metadata, sample, decision, proposed/completed action, and error
   records as independent JSON Lines variants.
-- [ ] Require schema version, record type, platform fingerprint, configuration
-  digest, and monotonic values where applicable.
-- [ ] Test exact escaping, finite number rules, unknown/missing/duplicate fields,
-  unsupported versions, malformed/truncated lines, blank lines, oversized
-  records, and final line without newline.
-- [ ] Test schema decode→encode stability for canonical fixtures.
-- [ ] Test future unknown record/version behavior is explicit rather than
+- [x] Require schema version, record type, platform fingerprint, configuration
+  digest, and complete raw telemetry inputs where applicable: monotonic/elapsed/age
+  nanoseconds, optional sensor/RPM/power data, aggregate and ordered per-core CPU,
+  exact APU-rise ratio, and structured validity issues.
+- [x] Test exact escaping, finite number rules, strict `null` optionals,
+  unknown/missing/duplicate/reordered fields, integer/array bounds, unsupported
+  versions, malformed/truncated lines, blank lines, oversized records, and final
+  line without newline.
+- [x] Test schema decode→encode stability for canonical fixtures.
+- [x] Test future unknown record/version behavior is explicit rather than
   accidentally accepted.
-- [ ] Test raw values needed for deterministic replay are never reconstructed
-  from formatted strings.
-- [ ] Test configuration digest stability and sensitivity to semantic changes;
+- [x] Test raw values needed for deterministic replay are copied through a narrow
+  sampler-to-schema conversion seam and never reconstructed from formatted strings.
+- [x] Test configuration digest stability and sensitivity to semantic changes;
   define whether irrelevant formatting affects it.
 
 Green/refactor:
 
-- [ ] Decide and record whether a local JSON Lines codec is still smaller/safer
+- [x] Decide and record whether a local JSON Lines codec is still smaller/safer
   than a dependency given the required correctness and escaping surface.
-- [ ] Keep on-disk schema types separate from evolving internal domain types.
-- [ ] Add checked-in small golden fixtures for every record variant/version.
-- [ ] Reject non-finite JSON values before encoding.
+- [x] Keep on-disk schema types separate from evolving internal domain types.
+- [x] Add checked-in small golden fixtures for every record variant/version.
+- [x] Reject non-finite JSON values before encoding.
 
 Checkpoint: `feat: define versioned telemetry trace schema`
+
+Completion evidence (2026-07-18):
+
+- **Completeness-regression red:** against the original Slice 3.4 schema,
+  `timeout 30s cargo test --lib
+  trace::tests::sample_round_trip_preserves_simultaneous_ac_and_battery_presence
+  -- --exact --nocapture` failed (exit 101) with
+  `InvalidSyntax { line: 1, offset: 536, detail: "unexpected, unknown, missing,
+  duplicate, or reordered field" }`. The prior schema had collapsed power to
+  one enum and rejected the required independent `power` object.
+- **Red:** after adding `src/trace.rs`'s focused tests and the six checked-in
+  `tests/fixtures/trace-v1/*.jsonl` fixtures, `timeout 30s cargo test --lib
+  trace::tests:: -- --nocapture` failed as intended (exit 101) before the
+  codec existed. The compiler reported 25 expected unresolved Slice 3.4
+  symbols, including `decode_json_lines`, `encode_json_lines`, `TraceRecord`,
+  `TraceSample`, `TraceContext`, `ConfigurationDigest`, and
+  `MAX_RECORD_BYTES`.
+- **Schema/API:** `src/trace.rs` defines the fixed v1 on-disk model separately
+  from the sampler, policy, and transaction domains: `TraceContext`,
+  `TracePlatformFingerprint`, `TraceSample`, `TraceDecision`, `TraceAction`,
+  `TraceError`, and `TraceRecord`. Every line has ordered `schema_version`,
+  `record_type`, complete normalized platform fingerprint, and configuration
+  digest. Sample, decision, both action outcomes, and error records also
+  require an unsigned raw `monotonic_ns`. A sample retains `elapsed_ns` (or
+  `null`), exact `age_ns`, optional four raw millidegree-Celsius values,
+  optional actual/target RPM, optional aggregate plus strictly ordered per-core
+  raw finite CPU percentages, optional independent AC/battery availability,
+  optional exact APU-rise numerator/denominator, and an explicit validity
+  boolean paired with bounded structured `category`/`detail`/`context` issues.
+  `TraceSample::from_telemetry`
+  copies those values through a caller-supplied issue mapper, rejects duration
+  nanosecond overflow and non-finite CPU values, and does not weaken sampler
+  encapsulation. The encoder never derives any replay input from human
+  `Display` text.
+- **Strictness and compatibility:** only schema version 1 and the six named
+  record types are accepted. Future versions return
+  `UnsupportedSchemaVersion`; future record names return `UnknownRecordType`.
+  The bounded local decoder accepts the exact fixed field order and rejects
+  unknown, missing, duplicated, reordered, malformed, truncated, or trailing
+  content rather than silently accepting it. It accepts a final record without
+  a newline, rejects blank lines, and caps each record at 16 KiB; the encoder
+  applies that same cap after canonical serialization, so it cannot return a
+  record that the decoder rejects only for size. JSON strings use the reviewed
+  shared `status::push_json_string` encoder and a matching strict decoder;
+  non-finite floating values reject before encoding and after parsing, while
+  aggregate and per-core CPU percentages additionally reject outside the
+  source domain of inclusive 0–100. Optional values must have their exact
+  schema shape; they cannot be replaced by display strings or permissive
+  coercions.
+- **Fixtures:** one canonical newline-terminated v1 JSON Line exists for each
+  independent variant: `metadata.jsonl`, `sample.jsonl`, `decision.jsonl`,
+  `proposed-action.jsonl`, `completed-action.jsonl`, and `error.jsonl`.
+  Focused tests decode then byte-for-byte re-encode each fixture.
+- **Digest definition:** `ConfigurationDigest` is explicitly tagged
+  `fnv1a64:` and hashes a length-delimited canonical tuple of the current
+  validated configuration semantics: version, baseline name, and profiles
+  sorted by name with raw sensor index/Kelvin endpoints. It is an accidental
+  mismatch detector, not a cryptographic integrity mechanism. Comments,
+  whitespace, table ordering, and currently deferred configuration fields are
+  formatting/non-behavioral and therefore do not change it; a represented
+  profile endpoint change does. This behavior is directly tested.
+- **Dependency decision:** no dependency was added, but the prior local-JSON
+  row was revised rather than claimed as already sufficient. It now records
+  that Slice 3.4 is a third, materially larger fixed schema and enumerates the
+  additional signed/floating/optional/nested/framing grammar and its focused
+  proof surface. The local decision remains bounded to exact ordered schemas,
+  a 16 KiB record cap, and no generic JSON value tree; a future arbitrary or
+  third-party JSON schema requires reconsidering an external dependency.
+- **Green/focused checks:** after the completeness correction,
+  `timeout 45s cargo test --lib trace::tests:: -- --nocapture` passed 12 tests;
+  `timeout 60s cargo fmt --all --check`,
+  `timeout 120s cargo clippy --lib --all-features -- -D warnings`, and
+  `timeout 120s cargo +1.85.0 check --all-targets --all-features` passed. No
+  coverage or mutation run was performed; those broad gates remain
+  parent-owned.
+- **Follow-up codec-invariant correction (2026-07-18):** `timeout 30s cargo
+  test --lib trace::tests::encoder_keeps_json_lines_within_decoder_record_limit
+  -- --exact --nocapture` first failed (exit 101): an oversized public error
+  record encoded successfully and then decoded as `RecordTooLarge`. The final
+  focused `timeout 45s cargo test --lib trace::tests:: -- --nocapture` passed
+  14 tests, including exact 16 KiB/one-byte-over record boundaries and both
+  aggregate and per-core CPU values at 0, 100, just below 0, and just above
+  100. The encoder returns `TraceEncodeError::RecordTooLarge` or
+  `TraceEncodeError::CpuUtilizationOutOfRange`; decoding out-of-range CPU
+  values returns `TraceDecodeError::CpuUtilizationOutOfRange` with line/offset.
+  The follow-up `cargo fmt --all --check`, `cargo clippy --lib --all-features
+  -- -D warnings`, `cargo +1.85.0 check --all-targets --all-features`, and
+  `git diff --check` also passed; no coverage or mutation run was performed.
+- **Coverage-gate correction (2026-07-18):** the parent red checkpoint is
+  preserved verbatim: `timeout 240s make check` passed formatting, strict
+  all-target Clippy, and all 416 hardware-independent tests (ignored hardware
+  tests not selected), then failed only pinned-nightly coverage at **97.89%**
+  workspace lines against `COVERAGE_MIN_LINES=98.2`; `trace.rs` was **91.68%**
+  lines (120/1442 missed) and **79.27%** branches (34/164 missed). The focused
+  suite now has 21 in-memory tests. It covers platform conversion; digest
+  variants; every record and availability; valid sampler aggregate/per-core,
+  power, and rise copying; every conversion/encode error; optional shapes;
+  strict JSON tokens, strings, unicode, numbers, overflow, line/record
+  framing, CPU ordering, validity, and issue bounds. The one permitted bounded
+  `timeout 120s make coverage` run passed: **98.30%** workspace lines,
+  **91.95%** workspace branches, and `trace.rs` **96.72%** lines / **96.30%**
+  branches (the run preceded the final valid-sampler and mapper additions).
+  The only remaining trace exceptions are four exact structural parser guards,
+  documented in the README coverage-exceptions table: Rust-string boundary,
+  ASCII-hex `u32` parsing, grammar-validated `f64` parsing, and the
+  65,536-core guard made unreachable by the 16 KiB record cap. No threshold or
+  module exclusion changed. The final parent `make check` passed with 426
+  hardware-independent tests, **98.58%** workspace lines, and `trace.rs` at
+  **99.45%** lines / **98.21%** branches.
+- **Mutation red checkpoint and boundary follow-up (2026-07-18):** the parent
+  ran `timeout 300s cargo mutants --jobs 1 --timeout 10
+  --minimum-test-timeout 5 --file src/trace.rs`. Its baseline passed and it
+  found 250 mutants, but the overall command reached its 300 s cap before
+  completion. Before that cap it reported meaningful misses for
+  `MAX_RECORD_BYTES`'s `16 * 1024 -> 16 + 1024`, issue-count/individual
+  category-detail-context boundaries and their `|| -> &&` combinations in
+  both conversion validation and encoder validation, the aggregate/core
+  finite `&& -> ||` combination, and `Cursor::bounded_string`'s exact limit.
+  The focused suite now explicitly asserts `MAX_RECORD_BYTES == 16_384`,
+  exactly `MAX_ISSUES`/one-over, and exactly `MAX_ISSUE_FIELD_BYTES`/one-over
+  independently for category, detail, and context through direct conversion
+  validation, mapper-backed `TraceSample::from_telemetry`, public encoding,
+  and strict decoder strings. It also covers every finite aggregate/core
+  None/Some combination and either-side non-finite value. Compact direct
+  grammar cases cover initial non-zero integers, fractions, and signed
+  exponents; the equivalent first-digit arithmetic mutation was removed by
+  using `saturating_add(1)`.
+- **Focused reproducibility and timeout handling:** `make mutation-trace` is
+  pinned to cargo-mutants 27.1.0, accepts `MUTANTS_JOBS`, and targets only
+  `src/trace.rs`. The same initial run observed timeout-only non-advancing
+  mutations in `Cursor::ws`, three `Cursor::string` offset advances, and
+  `Cursor::number_token`, and `valid_json_number`; narrow description-level
+  `--exclude-re` patterns match only those named helpers' `+= -> *=` or `-=`
+  arithmetic replacements, never a whole parser helper.
+  `cursor_helpers_advance_promptly_and_number_grammar_keeps_first_digits`
+  directly proves the unmutated whitespace/string/number cursor advances and
+  terminates. The corrected target was then run exactly once as
+  `MUTANTS_JOBS=1 timeout 420s make mutation-trace`: all 229 generated mutants
+  completed in 4 minutes, with **210 caught**, **19 compile-time unviable**, **0
+  missed**, and **0 timed out**. The single worker prevented CPU fan-out.
+- **Final parent checkpoint:** `timeout 240s make check` passed with 426
+  hardware-independent tests, 98.58% workspace lines, and `trace.rs` at
+  99.45% lines / 98.21% branches. `MUTANTS_JOBS=1 timeout 420s make
+  mutation-trace` also passed with no survivor or timeout.
+- **Safety:** no real hardware path (`/proc`, `/sys`, DMI, hwmon,
+  power-supply, or `/dev/cros_ec`) was opened. No ignored/hardware test,
+  write-capable command, or git write command ran, and no Slice 3.5-or-later
+  code was touched. No command exceeded its timeout.
 
 ## Slice 3.5: atomic record path
 

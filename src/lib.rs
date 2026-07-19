@@ -16,5 +16,6 @@ pub mod snapshot;
 pub mod status;
 pub mod telemetry;
 pub mod thermal;
+pub mod trace;
 pub mod transaction;
 pub mod watch;
