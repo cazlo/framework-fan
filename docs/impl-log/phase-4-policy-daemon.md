@@ -252,20 +252,215 @@ Parent broad gate and mutation (2026-07-19, orchestrator-run):
 
 Red tests for state/output shape:
 
-- [ ] Define initial `Responsive`, `Boost`, and `Degraded` states with all dwell
+- [x] Define initial `Responsive`, `Boost`, and `Degraded` states with all dwell
   counters/timestamps represented explicitly.
-- [ ] Define `Decision` as next state, desired profile/no-write disposition, and
+- [x] Define `Decision` as next state, desired profile/no-write disposition, and
   structured reason containing evaluated values.
-- [ ] Assert `step` takes only validated config, prior state, and sample; it must
+- [x] Assert `step` takes only validated config, prior state, and sample; it must
   not read clocks/files, sleep, log, or execute actions.
-- [ ] Test deterministic equality/serialization of every state and reason variant.
+- [x] Test deterministic equality/serialization of every state and reason variant.
 
 Green/refactor:
 
-- [ ] Implement state types and a no-I/O reducer shell.
-- [ ] Avoid global mutable state and hidden current time.
+- [x] Implement state types and a no-I/O reducer shell.
+- [x] Avoid global mutable state and hidden current time.
 
 Checkpoint: `feat: establish pure policy reducer`
+
+Completion evidence (2026-07-19):
+
+- **Red:** a new `src/policy.rs` was created with only a `#[cfg(test)] mod
+  tests` calling `PolicyState::initial()` and asserting it against
+  `PolicyState::Responsive`, plus `pub mod policy;` added to `src/lib.rs`.
+  `timeout 120s cargo test --lib policy:: -- --nocapture` failed to compile
+  with `error[E0433]: cannot find type PolicyState in this scope` (2
+  occurrences, one per use site) before any production symbol existed.
+- **Design/API -- state/decision/reason shapes:** `PolicyState` is a
+  three-variant enum: `Responsive` (unit), `Boost { boost_started_at:
+  MonotonicTime, low_load_dwell_samples: u32 }`, and `Degraded {
+  consecutive_valid_samples: u32, previous: PreviousPolicyState }`.
+  `PreviousPolicyState` (`Responsive` | `Boost { .. }`, the same shape as
+  `PolicyState` minus `Degraded`) is deliberately non-recursive: design §14
+  only ever degrades from `Responsive` or `Boost`, so `Degraded` carries
+  exactly the previous context a later slice needs to explain degradation
+  without a self-referential/boxed `PolicyState` and without losing
+  `Eq`/`Copy`. `PolicyState::initial()` returns `Responsive`.
+  `Decision { next_state: PolicyState, disposition: WriteDisposition, reason:
+  Reason }` is a plain struct. `WriteDisposition` is `NoWrite |
+  DesiredProfile(String)` -- a first-class enum, not `Option<String>`, so
+  `Degraded`'s eventual "no writes are permitted" (design §14) can never be
+  confused with the unrelated, later, runtime-level idempotency concern
+  "no profile change this tick" (design §14: "does not rewrite the same
+  profile every second") the way an `Option` collapsing both to `None`
+  would. `Reason` has one variant per state
+  (`RemainingResponsive`/`RemainingBoost { .. }`/`RemainingDegraded { .. }`),
+  each carrying only that state's own already-typed dwell data -- there is
+  no invented threshold comparison anywhere in this slice, matching the
+  task's explicit instruction not to implement 4.3-4.5's transition logic
+  early.
+- **Design/API -- the shell itself:** `step(config: &PolicyConfig, state:
+  &PolicyState, sample: &PolicyInput) -> Decision` matches every input state
+  to an unchanged `next_state`, `WriteDisposition::NoWrite`, and the
+  corresponding `Reason::Remaining*` variant carrying that state's own data
+  (e.g. `Boost`'s `boost_started_at`/`low_load_dwell_samples` flow into both
+  the returned `next_state` and `reason` unchanged). `config` and `sample`
+  are intentionally unused (`_config`/`_sample`), documented in `step`'s own
+  doc comment: no comparison exists to make yet. `step`'s own doc comment
+  and the module's top-of-file doc comment both argue purity from the type
+  signature itself (only shared references in, one owned value out; no
+  clock/capability parameter of any kind) rather than only from prose.
+  `step_is_pure_identical_inputs_produce_identical_decisions` calls `step`
+  twice with identical `(config, state, sample)` and asserts the `Decision`s
+  are equal, then calls it a third time with a different `sample` (same
+  `state`) and asserts the result is *still* equal -- direct evidence this
+  slice's shell does not yet react to `sample` at all.
+  `step_never_touches_config_or_sample_fields_beyond_the_state` does the
+  parallel proof for `config`: two structurally different, independently
+  validated `PolicyConfig`s produce the identical shell `Decision` for the
+  same state.
+- **Input-type decision (design §14 amendment, made in this change):**
+  design §14 originally wrote `step`'s sample parameter as
+  `&TelemetrySample`. Inspection confirmed `TelemetrySample`
+  (`src/sampler.rs`) has no public constructor -- every field is private and
+  the type is built only inside `sampler::convert_observation` -- so a
+  recorded `crate::trace::TraceSample` (the type
+  `crate::replay::DecisionConsumer::observe` actually receives during
+  replay) cannot be turned back into one. The same is true one level deeper:
+  `crate::sampler::ApuTemperatureRise` also has no public constructor (only
+  `delta_millidegrees()`/`elapsed_nanos()`/
+  `is_at_least_millidegrees_per_second()` getters), so even a policy type
+  that just wanted to *wrap* a real `ApuTemperatureRise` built from recorded
+  numbers could not construct one. Rather than widen either type's
+  constructor surface purely to satisfy replay, this slice defines
+  `PolicyInput` (five fields: `timestamp: MonotonicTime`, `validity:
+  PolicyValidity`, `aggregate_cpu_percent: Option<CpuUtilization>`,
+  `apu_temperature: Option<MilliCelsius>`, `apu_rise:
+  Option<PolicyApuRise>`) with two tested, independent conversion
+  constructors: `from_telemetry_sample` (infallible -- a live
+  `TelemetrySample`'s fields are already checked domain types) and
+  `from_trace_sample` (fallible, returning `PolicyInputConversionError` --
+  see Reuse below). `docs/design.md` §14 was amended in this same change to
+  show `sample: &PolicyInput` in the `step` signature and record this
+  rationale, mirroring Slice 4.1's `boost_profile` amendment precedent.
+  `PolicyInput` deliberately excludes power/AC-battery state (design §14 has
+  no power-conditioned threshold, so carrying it would be speculative) and
+  keeps `apu_temperature` as `MilliCelsius` rather than converting to
+  `Celsius` (`PolicyConfig::exit_apu_below_c`'s type) -- both decisions are
+  documented in the module's own top-of-file doc comment, and the latter
+  mirrors `PolicyConfig`'s own Slice-4.1-documented deferral of
+  `enter_apu_rise_c_per_second`'s eventual comparison representation.
+  `PolicyApuRise` is a small policy-owned struct (`delta_millidegrees: i64`,
+  `elapsed_nanos: u64`) with a `From<ApuTemperatureRise>` impl for the live
+  path; it intentionally carries no comparison method in this slice (that
+  is 4.3's decision to make).
+- **Reuse, not duplication:** `PolicyInput::from_telemetry_sample` reads
+  every field through existing public accessors
+  (`TelemetrySample::timestamp/validity/cpu_utilization/temperatures/apu_rise`,
+  `CpuUtilizationDeltas::aggregate`) with no reparsing.
+  `PolicyInput::from_trace_sample` reuses `CpuUtilization::new` and
+  `MilliCelsius::new` verbatim for the two fallible conversions (a recorded
+  trace's raw `f64` aggregate percent and raw `i64` millidegree value are
+  only finiteness-checked by `TraceSample::from_telemetry`, not full
+  domain-checked, so a hand-edited or future-producer-bug trace can still
+  carry an out-of-range/sub-absolute-zero value) -- no new percent- or
+  temperature-bounds logic was written.
+  `policy_input_from_trace_sample_rejects_out_of_range_cpu_percent` and
+  `policy_input_from_trace_sample_rejects_below_absolute_zero_temperature`
+  exercise both reused error paths directly, including their `Display` text.
+  `PolicyState`/`PreviousPolicyState::label()` share the exact
+  `"responsive"`/`"boost"`/`"degraded"` strings
+  `tests/fixtures/trace-v1/decision.jsonl` already uses for
+  `previous_state`/`next_state`, proven directly against the fixture's own
+  string literals in `policy_state_label_golden_encoding`.
+  `PolicyConfig` test fixtures reuse `crate::config::{parse, validate}` and
+  `crate::platform::direct_apu_profile_policy()` (both already `pub`) rather
+  than adding any config-construction shortcut to `src/config.rs`; the
+  `TelemetrySample` test fixtures reuse the identical
+  `RawObservation`/`FakeReader`/`discover_cros_ec`/`read_sample`/
+  `parse_proc_stat`/`convert_observation` pipeline `src/sampler.rs`'s own
+  tests use (all already `pub`), duplicated locally in `src/policy.rs`'s
+  test module since none of it is exposed as a cross-module test helper.
+- **Deterministic equality and encoding:** `PolicyState`, `PreviousPolicyState`,
+  `WriteDisposition`, `Reason`, and `Decision` all derive `PartialEq, Eq`
+  (every field is an `Eq`-capable domain type: `MonotonicTime`, `u32`,
+  `String`, or another `Eq` enum -- no raw `f64` appears in any of them).
+  `PolicyInput` derives only `PartialEq` (it carries `Option<CpuUtilization>`,
+  and `CpuUtilization` itself is `PartialEq`-only because it wraps `f64`),
+  mirroring `Configuration`'s identical, already-documented Slice 4.1
+  precedent for the same reason.
+  `policy_state_label_golden_encoding`,
+  `previous_policy_state_label_golden_encoding_matches_policy_state`,
+  `write_disposition_golden_encoding`, and
+  `reason_golden_encoding_for_every_variant` assert exact `Display`/`label()`
+  golden strings for every variant of each type (nine variants total across
+  the four types); `policy_state_equality_is_field_sensitive`,
+  `distinct_state_variants_are_never_equal`,
+  `write_disposition_equality_distinguishes_no_write_from_named_profile`,
+  and `reason_equality_is_field_sensitive` separately prove equality is
+  field-sensitive (not just discriminant-sensitive) for every
+  multi-field variant.
+- **Green:** `timeout 120s cargo test --lib policy:: -- --nocapture` (22
+  tests, all passing). `timeout 60s cargo fmt --all -- --check` (clean after
+  one `cargo fmt --all` pass to reflow long match arms/call sites).
+  `timeout 240s cargo clippy --all-targets --all-features -- -D warnings`
+  clean on the first pass (no pedantic/`missing_const_for_fn`/
+  `must_use_candidate` findings -- every pure accessor was written
+  `#[must_use] pub const fn` from the start, following the codebase's
+  established style). `timeout 300s cargo test --all-targets --all-features`
+  (610 hardware-independent tests, up from 588 -- Slice 4.1's own baseline
+  plus the parent's `stop_behavior_display_matches_its_toml_spelling`
+  mutation-follow-up test, plus this slice's 22; both hardware integration
+  tests remained ignored and were not selected).
+  `timeout 120s cargo +1.85.0 check --all-targets --all-features` passed.
+- **Mutation target added, not run:** `make mutation-policy` was added to
+  the `Makefile` (version-pinned identically to every other target,
+  `--file src/policy.rs`, no `--exclude-re`: this module has no
+  `cfg(not(test))` OS/process adapter of any kind to exclude, unlike
+  `mutation-watch`/`mutation-record`/`mutation-replay`/`mutation-explain`).
+  A corresponding row was added to `docs/impl-log/README.md`'s dependency
+  and tooling table, following the established "implementation agent added
+  the target and deferred execution to the parent" phrasing.
+- **Safety:** `grep`-confirmed no `crate::ec` or `crate::transaction` import
+  anywhere in `src/policy.rs` (the module's own top-of-file doc comment
+  states this directly, alongside the purity argument). No real `/proc`,
+  `/sys`, DMI, hwmon, power-supply path, or `/dev/cros_ec` was opened
+  (`FakeReader`/fixture-only telemetry, mirroring `sampler.rs`'s own test
+  precedent exactly); no ignored/hardware test, write-capable command, or
+  git write command ran. No Cargo dependency, `unsafe` code, or new binary
+  was added. `docs/impl-log/prompts/phase-3-claude.md` was not touched.
+- **Not validated here (parent-owned):** coverage
+  (`cargo +nightly-2026-07-18 llvm-cov`) and `make mutation-policy` were
+  deliberately not run.
+- **Not yet satisfied / honest scope note:** none of Slice 4.2's acceptance
+  criteria were knowingly stretched or skipped for the *shell* itself. By
+  design, this slice does not implement any Responsive->Boost,
+  Boost->Responsive, or Degraded transition -- `step` is intentionally a
+  no-transition, no-write shell for every state, matching the task's
+  explicit instruction not to invent threshold logic ahead of Slices
+  4.3-4.5. `WriteDisposition::DesiredProfile` and every non-"Remaining*"
+  `Reason` a future slice will need are defined and equality/encoding-tested
+  here, but `step` never constructs `DesiredProfile` in this slice --
+  choosing a desired profile is itself threshold/state logic this slice
+  deliberately defers.
+
+Parent broad gate and mutation (2026-07-19, orchestrator-run):
+
+- After independently inspecting the diff (state/reason/disposition shapes,
+  the `PolicyInput` conversion constructors, the §14 amendment, the
+  hard-coded APU index `[3]` verified consistent with `sampler.rs`'s own
+  `apu_rise(before[3], after[3], ..)` convention, and the Makefile target),
+  the orchestrator's canonical `timeout 500s make check` passed: 610
+  hardware-independent tests (ignored hardware tests not selected) and
+  pinned-nightly coverage at 98.38% workspace lines against the 98.2%
+  floor. `policy.rs` reports 100.00% functions, 99.84% lines; its single
+  listed miss (line 795) and single missed branch are one test-module
+  `let ... else { panic!(..) }` guard body, the accepted
+  never-called-unless-the-test-already-failed pattern the README documents
+  for sibling modules.
+- `MUTANTS_JOBS=1 timeout 580s make mutation-policy` (first run of the new
+  target): 27 mutants tested in 27 seconds, 17 caught, 10
+  compile-time-unviable `Default::default()` substitutions for deliberately
+  non-`Default` domain types, 0 missed, 0 timeouts, no exclusions.
 
 ## Slice 4.3: Responsive → Boost transitions
 

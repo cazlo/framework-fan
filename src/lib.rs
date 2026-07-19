@@ -11,6 +11,7 @@ pub mod host;
 pub mod hwmon;
 pub mod lock;
 pub mod platform;
+pub mod policy;
 pub mod profile;
 pub mod record;
 pub mod replay;

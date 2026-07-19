@@ -443,12 +443,26 @@ The policy is a pure reducer:
 fn step(
     config: &PolicyConfig,
     state: &PolicyState,
-    sample: &TelemetrySample,
+    sample: &PolicyInput,
 ) -> Decision;
 ```
 
 It does not read clocks or files and does not apply profiles. The returned
 decision includes the next state, desired profile, and a structured reason.
+
+`sample`'s type is `PolicyInput` (an amendment made during Slice 4.2's
+implementation, recorded in `docs/impl-log/phase-4-policy-daemon.md`'s Slice
+4.2 completion evidence), not `TelemetrySample` directly. The reducer must
+also consume samples recorded in a trace and replayed through
+`DecisionConsumer::observe`, which supplies a `&TraceSample`, not a
+`&TelemetrySample`; `TelemetrySample` cannot be reconstructed from a
+`TraceSample` (its fields are private with no public constructor). `src/
+policy.rs`'s `PolicyInput` is a narrow, policy-owned type -- monotonic
+timestamp, a validity summary, aggregate CPU utilization, raw APU
+temperature, and the exact APU-rise ratio -- with tested conversion
+constructors from both a live `TelemetrySample` (infallible) and a recorded
+`TraceSample` (fallible: recorded raw fields are only checked for
+finiteness, not full domain validity).
 
 Initial states:
 
