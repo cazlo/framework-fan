@@ -8,7 +8,7 @@ ARGS ?=
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build fmt fmt-check lint test msrv coverage-lines coverage coverage-html mutation-ec mutation-discovery mutation-status mutation-profile mutation-config mutation-thermal hardware-readonly check run-fanctl run-fand-observe
+.PHONY: help build fmt fmt-check lint test msrv coverage-lines coverage coverage-html mutation-ec mutation-discovery mutation-status mutation-profile mutation-config mutation-thermal mutation-snapshot hardware-readonly check run-fanctl run-fand-observe
 
 help:
 	@echo "framework-fan development targets"
@@ -27,6 +27,7 @@ help:
 	@echo "  make mutation-profile   Mutation-test the profile domain and ordering"
 	@echo "  make mutation-config    Mutation-test configuration parsing and validation"
 	@echo "  make mutation-thermal   Mutation-test the thermal safety validator"
+	@echo "  make mutation-snapshot  Mutation-test the boot-scoped snapshot codec"
 	@echo "  make hardware-readonly  Run only the ignored read-only hardware test"
 	@echo "  make check              Run all green-checkpoint checks"
 	@echo "  make run-fanctl ARGS=…  Run framework-fanctl"
@@ -134,6 +135,19 @@ mutation-thermal:
 	$(CARGO) mutants --features mutation-testing \
 		--jobs $(MUTANTS_JOBS) \
 		--file src/thermal.rs
+
+mutation-snapshot:
+	@installed="$$($(CARGO) mutants --version)"; \
+		test "$$installed" = "cargo-mutants $(MUTANTS_VERSION)" || { \
+			echo "expected cargo-mutants $(MUTANTS_VERSION), found $$installed"; \
+			exit 1; \
+		}
+	$(CARGO) mutants \
+		--jobs $(MUTANTS_JOBS) \
+		--file src/snapshot.rs \
+		--exclude-re 'default_runtime_dir' \
+		--exclude-re 'OriginalSnapshot::schema_version -> u32 with 1$$' \
+		--exclude-re 'Cursor<.a>::bump'
 
 hardware-readonly:
 	$(CARGO) test --test hardware_readonly -- --ignored

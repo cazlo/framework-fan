@@ -627,30 +627,351 @@ Completion evidence (2026-07-18):
 
 Red tests using temporary runtime roots:
 
-- [ ] Capture all live sensor configurations and the complete platform
+- [x] Capture all live sensor configurations and the complete platform
   fingerprint before the first mutating operation.
-- [ ] Test schema version, BIOS/EC/board/product values, capture timestamp, and
+- [x] Test schema version, BIOS/EC/board/product values, capture timestamp, and
   exact raw thermal fields.
-- [ ] Test atomic create semantics, owner-only permissions, complete write before
+- [x] Test atomic create semantics, owner-only permissions, complete write before
   rename, parent creation, and cleanup after pre-rename failure.
-- [ ] Test a pre-existing valid snapshot is not overwritten during the same boot.
-- [ ] Reject malformed, truncated, unsupported-version, overly large,
+- [x] Test a pre-existing valid snapshot is not overwritten during the same boot.
+- [x] Reject malformed, truncated, unsupported-version, overly large,
   wrong-owner/mode (as applicable), and fingerprint-mismatched snapshots.
-- [ ] Test absent `XDG_RUNTIME_DIR`, unsafe/nonabsolute roots, symlink attacks,
+- [x] Test absent `XDG_RUNTIME_DIR`, unsafe/nonabsolute roots, symlink attacks,
   permission errors, rename errors, and concurrent creators deterministically.
-- [ ] Test snapshot encoding/decoding round trips and stable schema fixtures.
-- [ ] Test firmware/boot mismatch prevents restore and never emits SET.
+- [x] Test snapshot encoding/decoding round trips and stable schema fixtures.
+- [x] Test firmware/boot mismatch prevents restore and never emits SET.
 
 Green/refactor:
 
-- [ ] Inject runtime root, clock/timestamp source, and filesystem operations as
+- [x] Inject runtime root, clock/timestamp source, and filesystem operations as
   narrowly as necessary for deterministic tests.
-- [ ] Use owner-only atomic persistence without leaking values through temporary
+- [x] Use owner-only atomic persistence without leaking values through temporary
   file permissions.
-- [ ] Ensure snapshots and fixture traces cannot be mistaken for configuration
+- [x] Ensure snapshots and fixture traces cannot be mistaken for configuration
   input.
 
 Checkpoint: `feat: capture atomic boot-scoped EC baseline`
+
+Completion evidence (2026-07-18):
+
+- New `src/snapshot.rs` module, registered in `lib.rs`, was populated with its
+  complete test module before any production type existed, following the
+  established whole-module red pattern. The focused red run, `cargo test --lib
+  snapshot::`, failed to compile with `E0425`/`E0433` for the absent
+  `capture_original_snapshot`, `load_original_snapshot`, `resolve_runtime_dir`,
+  `CaptureOutcome`, `SnapshotError`, `OriginalSnapshot`, and related symbols
+  the test module already referenced, establishing the red step for the whole
+  module at once.
+- **Two small additive visibility changes were made to reuse existing,
+  reviewed code rather than duplicate it**: `platform::PlatformFingerprint::from_identity`
+  moved from private to `pub(crate)` (snapshot decode reconstructs a
+  fingerprint from the same field set `serialization_fields()` persists,
+  without adding a second public, unchecked constructor to `PlatformFingerprint`
+  itself), and `status::push_json_string`/`status::push_kelvin_array` moved
+  from private to `pub(crate)` (the snapshot encoder reuses Slice 1.6's exact,
+  already-tested control-character-escaping and raw-Kelvin-array
+  implementations verbatim instead of a second hand-written copy). Neither
+  change alters any existing public API or behavior.
+- **API surface**: `resolve_runtime_dir(Option<&str>) -> Result<PathBuf,
+  SnapshotError>` is the pure, injectable environment seam (absent/relative
+  rejection tested directly, without touching the real process environment);
+  `default_runtime_dir()` is its `#[cfg(not(test))]` production wrapper around
+  the real `XDG_RUNTIME_DIR`, absent from unit-test builds exactly like Phase
+  1's production-path constructors. `capture_original_snapshot(runtime_dir,
+  fingerprint, sensors: [ThermalConfig; 4], now_unix_seconds: impl FnOnce() ->
+  u64) -> Result<CaptureOutcome, SnapshotError>` and
+  `load_original_snapshot(runtime_dir) -> Result<OriginalSnapshot,
+  SnapshotError>` are the two entry points; `sensors` mirrors `status.rs`'s
+  existing `[ThermalConfig; 4]`-shaped, `SUPPORTED_SENSORS`-ordered convention
+  rather than inventing a parallel shape. `OriginalSnapshot` has no public
+  constructor other than these two functions and `decode`; its four fields
+  (`schema_version`, `fingerprint`, `captured_at_unix_seconds`, `sensors`) are
+  private with read-only accessors, and
+  `OriginalSnapshot::require_matching_fingerprint(&self, current:
+  &PlatformFingerprint) -> Result<(), SnapshotError>` is the design §12/§24
+  restore-time safety gate, returning every mismatched field (reusing
+  `platform::FingerprintMismatch` directly via a small `diff_fingerprints`
+  helper that zips both fingerprints' `serialization_fields()`, rather than
+  inventing a parallel mismatch type).
+- **"Never emits SET" is structural, not merely tested**: `snapshot.rs` has no
+  `use` of `crate::ec::transport` or any live EC handle type at all -- only
+  the pure wire codec (`crate::ec::protocol::ThermalConfig`); this is
+  reviewable directly from the module's `use` statements and is documented in
+  the module's own doc comment. `require_matching_fingerprint_accepts_the_same_platform_and_lists_every_mismatch_otherwise`
+  proves the refusal behavior itself (`Ok(())` for a matching fingerprint,
+  `Err(FingerprintMismatch(_))` listing every mismatched field otherwise).
+- **Atomicity and boot-scoped semantics (the key concurrency judgment call)**:
+  `capture_original_snapshot` writes the complete encoded content to a
+  uniquely named (`process::id()` plus a process-wide atomic counter)
+  temporary file in the same directory, created with
+  `OpenOptions::create_new(true).mode(0o600)` so owner-only permissions apply
+  from the very first syscall that creates the file (no window where a more
+  permissive default mode could leak content before a later `chmod`), then
+  `write_all` and `sync_all` before any attempt to make it visible at the
+  final path. The final, durable install uses `fs::hard_link(temp, target)`
+  rather than the checklist's literal "rename": plain POSIX `rename()`
+  unconditionally replaces an existing destination with no `EEXIST` failure
+  mode, so it cannot express "create only if absent" without a separate,
+  TOCTOU-prone existence check, and could let a losing racer silently clobber
+  a winning racer's already-captured boot baseline. `hard_link` fails
+  atomically with `AlreadyExists` exactly when the destination already
+  exists, giving deterministic, race-free "first mutating operation wins"
+  semantics without any `unsafe` FFI (no `O_EXCL`-with-symlink-safety tricks
+  or `renameat2` syscall access needed). Losing this race reports
+  `CaptureOutcome::AlreadyPresent` (an ordinary `Ok` outcome, not an error --
+  every capture after the first one in a boot is expected to lose it) rather
+  than clobbering. A fixed, shared temporary lock-file name was deliberately
+  rejected as the exclusivity primitive (considered and reverted): it would
+  strand every later capture attempt in the same boot behind a single
+  crash-orphaned temporary file. The temporary file is always removed after
+  either outcome (`let _ = fs::remove_file(&temp_path)`), including the
+  losing-race case, so cleanup after a pre-commit failure never leaves a
+  stray file behind; `second_capture_within_the_same_runtime_directory_does_not_overwrite_the_first`
+  asserts both the original bytes are byte-for-byte unchanged and the
+  directory listing contains exactly the one final file after losing the
+  race, which is this project's deterministic substitute for real
+  multi-process concurrency (repeated *sequential* calls against the same
+  fixture directory exercise the identical `hard_link` `AlreadyExists` code
+  path a real second process would hit, without a flaky thread/process
+  race). `finish_link_failure(kind: io::ErrorKind) -> Result<CaptureOutcome,
+  SnapshotError>` isolates the `AlreadyExists`-versus-other dispatch as a
+  small pure function, directly unit-tested with synthetic `io::ErrorKind`
+  values, mirroring `host::classify_io`'s existing precedent for testing
+  error-kind dispatch without needing to trigger the real I/O condition.
+- **Directory confinement follows, but does not literally reuse, `host::SecureRoot`'s
+  design**: `SecureRoot`'s contract is deliberately read-only (`RootedFileReader`
+  has no write methods), so `snapshot.rs`'s `open_confined_dir` reimplements
+  the same canonicalize-and-confine *technique* for a directory this module
+  also creates and writes into. It canonicalizes the resolved runtime root,
+  reads that root's own owner uid via `fs::metadata` (used as "my uid"
+  throughout, rather than an `unsafe` `geteuid()` FFI call this project's
+  no-unsafe-outside-the-transport-boundary rule would not allow: `XDG_RUNTIME_DIR`
+  is created by the session manager for exactly the invoking user, so its
+  owner uid already is "my uid" without a new syscall), creates the
+  `framework-fan` subdirectory with `DirBuilder::mode(0o700)` if absent, and
+  uses `fs::symlink_metadata` (`lstat`, never following the final component)
+  to refuse a symlinked or otherwise-non-directory entry outright rather than
+  ever resolving through it. A second, `SecureRoot`-style re-canonicalize-and-
+  `starts_with`-prefix-check after that `lstat` was written, found to be
+  provably unreachable given the already-canonical parent and the confirmed-
+  non-symlink leaf (unlike `SecureRoot`, which confines caller-supplied,
+  arbitrary-depth relative paths and genuinely needs it), and removed rather
+  than kept as untestable dead code; this reasoning is recorded directly in
+  `open_confined_dir`'s doc comment. Owner/mode checks on both the directory
+  (`0700`) and the file (`0600`) are enforced independently for capture and
+  load, each with a dedicated symlink, wrong-entry-type, and wrong-mode test
+  (owner mismatch itself cannot be tested without root and is documented as
+  such below).
+- **Rejections**: malformed JSON, truncated files, an unsupported schema
+  version, an oversized file, wrong directory/file mode, and a
+  fingerprint-mismatched snapshot each have dedicated tests;
+  `decode_rejects_every_malformed_shape_in_one_table` is a 21-case table
+  covering every `DecodeErrorKind` variant (wrong key, wrong kind marker,
+  wrong type, leading-zero/overflowing/out-of-range numbers, wrong bracket,
+  out-of-sequence sensor index, trailing content, every supported/unsupported
+  escape form including surrogate and truncated `\u` escapes, and an
+  unescaped raw control character), plus dedicated tests for a truncated file,
+  invalid UTF-8, exactly-at-the-size-cap acceptance, and one-byte-over
+  rejection. **Size cap**: `MAX_SNAPSHOT_BYTES = 16 * 1024` (16 KiB), checked
+  via `fs::metadata` before any read is attempted; a real snapshot (ten
+  platform fields plus four sensors' raw Kelvin fields) encodes to roughly
+  900-1,200 bytes, so 16 KiB leaves over an order of magnitude of headroom
+  for future fields while still bounding memory/parse cost. A second,
+  post-read recheck of the actually-read byte count was written, found to add
+  no independently testable behavior beyond the pre-read `fs::metadata` check
+  on any real (non-adversarially-growing) file, and removed in favor of a
+  documented, narrow TOCTOU-race coverage exception rather than kept as a
+  second copy of the same untestable check.
+- **Owner-only permissions are applied at creation, not by a later `chmod`**:
+  both the directory (`DirBuilder::mode(0o700)`) and the temporary file
+  (`OpenOptions::create_new(true).mode(0o600)`) pass their final mode to the
+  kernel's `mkdir`/`open` syscall itself, so there is no window during which a
+  more permissive default mode exists and could leak content to another local
+  user before a subsequent `chmod` narrows it. This is a structural property
+  of using `mode()` at creation rather than something a unit test can observe
+  an intermediate state of; the final mode is verified by every capture and
+  load test via `fs::metadata`.
+- **Timestamp format**: `captured_at_unix_seconds: u64`, an injected
+  `now_unix_seconds: impl FnOnce() -> u64` clock seam called at most once and
+  only when a snapshot is actually created (design §12 requires a capture
+  timestamp but does not specify a format). Whole Unix seconds were chosen
+  over a structured/RFC 3339 string for the same reason the rest of this
+  file's numeric fields are raw integers rather than formatted text: it is
+  unambiguous, requires no timezone or leap-second handling, sorts/compares
+  trivially, and mirrors `hwmon::SampleEpoch`'s existing "an opaque
+  caller-supplied generation/instant, not a wall-clock format" precedent
+  closely enough to stay consistent with this codebase's other injected-time
+  values. A production `#[cfg(not(test))]` clock wiring is deferred to
+  whichever future slice (2.6/2.7) actually calls `capture_original_snapshot`
+  from a CLI/daemon entry point, since this slice's checklist only requires
+  the capture primitive and its injected seam, not end-to-end wiring.
+- **Same-boot semantics**: defined purely by the runtime directory itself
+  (design §12: "the runtime directory is cleared at reboot"), not by
+  reading or probing any boot ID. The file's mere existence at
+  `$XDG_RUNTIME_DIR/framework-fan/original-v1.json` *is* the "already
+  captured this boot" signal; `capture_original_snapshot` never inspects the
+  existing file's content or validity before refusing to overwrite it (a
+  corrupted or malformed pre-existing file still wins the race and blocks
+  recapture, exactly like a valid one) -- capture's only job is atomic
+  create-if-absent, deliberately decoupled from `load_original_snapshot`'s
+  separate decode-and-validate concern, so a future restore call can decide
+  for itself whether to trust or refuse whatever is actually there.
+- **Snapshot-versus-configuration distinguishability**: documented in
+  `snapshot.rs`'s own module-level doc comment and restated here per the
+  checklist -- different file format (JSON vs. `config.rs`'s TOML subset);
+  different, ephemeral, kernel/session-managed, owner-only location
+  (`XDG_RUNTIME_DIR`, never a user-supplied `--config` path);  a literal
+  top-level `"kind":"framework-fan-original-snapshot"` marker no
+  configuration document contains; and completely disjoint key vocabulary
+  (`schema_version`/`platform`/`sensors`/raw `*_kelvin` values versus
+  `version`/`baseline_profile`/`profiles`/Celsius policy values).
+- **JSON decoder dependency decision**, recorded in
+  `docs/impl-log/README.md`'s dependency table (updating the Slice 1.6 status
+  JSON row rather than adding a separate one, since both are the same "local
+  JSON" decision revisited as its own note said it would be): `src/snapshot.rs`
+  reuses `status.rs`'s exact encoding implementation
+  (`push_json_string`/`push_kelvin_array`, widened to `pub(crate)`) and adds a
+  small fixed-grammar decoder for exactly this fixed schema -- not a general
+  `JsonValue`/object-map parser -- mirroring `ec::protocol`'s fixed-layout
+  wire-codec precedent explicitly named in this slice's task description:
+  every key is expected at its exact known position, so an unknown, missing,
+  reordered key is simply "the exact expected key literal was not found
+  here," with no need for a generic key-lookup/object-map data structure.
+  Insignificant whitespace between tokens is still tolerated
+  (`decode_accepts_every_supported_escape_and_insignificant_whitespace`), and
+  every JSON string escape this project's own encoder can produce, plus
+  `\/`, `\b`, `\f`, `\r`, and non-surrogate `\uXXXX` escapes the encoder never
+  emits but a decoder must still handle correctly for defense against a
+  tampered file, are supported. The number grammar is deliberately
+  unsigned-integer-only (`0|[1-9][0-9]*`, no sign, no fraction, no exponent),
+  since every field in this schema (schema version, capture timestamp,
+  sensor index, raw Kelvin values) is a non-negative integer by construction
+  -- mirroring how `config.rs`'s TOML-subset parser supports no more grammar
+  than its own schema needs. No external JSON crate was added.
+- **Test count**: 215 hardware-independent library tests before this slice,
+  252 after (37 new, all in `snapshot`). `cargo test --all-targets
+  --all-features` passes with 252 lib tests; `cargo test --doc` passes 5
+  compile-fail doctests (one new, on `OriginalSnapshot`, proving structural
+  unforgeability -- no external caller can reach its private
+  `schema_version`/`fingerprint`/`captured_at_unix_seconds`/`sensors` fields
+  -- mirroring `Profile`'s, `PlatformFingerprint`'s, and
+  `ValidatedCandidate`'s existing unforgeability proofs); the pre-existing 1
+  ignored `hardware_readonly` integration test is unchanged.
+- **Coverage**: `make check` passes -- `cargo fmt --check`, strict Clippy
+  (`--all-targets --all-features -- -D warnings`), the full test suite, Rust
+  1.85.0 MSRV checking, and pinned-nightly `nightly-2026-07-18` coverage at
+  the existing 99.3%-line workspace floor (measured 99.36% lines / 93.95%
+  branches workspace-wide, unchanged `COVERAGE_MIN_LINES`). `snapshot.rs`
+  itself reports 99.00% lines (1292/1305) and 96.26% functions (103/107) in
+  the merged view; the 13 remaining uncovered lines are all recorded as new
+  rows in `docs/impl-log/README.md`'s coverage-exceptions table: 3 lines
+  require a real disk-level fault or a same-uid TOCTOU race no fixture can
+  honestly reproduce (`write_all`/`sync_all` failure during capture, and a
+  non-`NotFound` `symlink_metadata` failure during load, both inside a
+  directory the running test already proved is fully owner-accessible), 5
+  are test-only `let ... else { panic!(...) }` guard bodies that must never
+  execute (the same accepted pattern as `status::tests`'/`config::tests`'
+  existing rows), and `snapshot::default_runtime_dir` is the
+  `#[cfg(not(test))]` production environment constructor, absent from unit
+  builds exactly like Phase 1's production-path constructors. While closing
+  coverage gaps (not during mutation testing), the unicode-escape success
+  path's `match char::from_u32(code) { Some => ..., None => Err(...) }` was
+  found to have a structurally unreachable `None` arm: `parse_hex4` only ever
+  returns a 4-hex-digit value in `0x0000..=0xFFFF`, and the surrogate range
+  `0xD800..=0xDFFF` is already rejected immediately above, so every remaining
+  value is guaranteed to be a valid non-surrogate BMP `char`; it was
+  simplified to `char::from_u32(code).expect(...)` with a documented safety
+  comment, removing the dead branch outright rather than adding a test that
+  could never legitimately reach it. No coverage
+  exception was added for any pure parsing, encoding, confinement, or
+  validation line or branch; every real production branch in `snapshot.rs`
+  is exercised in both directions, including the size-cap boundary
+  (accepted exactly at the cap, rejected one byte over) and every
+  `DecodeErrorKind` variant.
+- **Mutation testing**: a new `make mutation-snapshot` target (eight workers,
+  matching the other mutation targets) runs `cargo mutants` against
+  `src/snapshot.rs` alone; `docs/impl-log/README.md`'s tooling table now
+  mentions it. The first run tested 106 mutants in 37 seconds: 78 caught, 16
+  unviable (`Default::default()` substitutions for deliberately non-`Default`
+  types, matching the accepted Phase 1/2 pattern), 10 missed, and 2 timeouts.
+  All 10 missed mutants and both timeouts were addressed, not excluded
+  without review:
+  - `MAX_SNAPSHOT_BYTES = 16 * 1024` (`*` mutated to `+`) was killed by a new
+    direct test (`max_snapshot_bytes_is_the_documented_sixteen_kibibyte_cap`)
+    asserting the literal value `16_384`, since the existing size-boundary
+    tests were self-referential (computed relative to the constant itself,
+    so they could not distinguish its two possible values).
+  - `next_temp_suffix -> u64 with 0`/`with 1` were killed by a new direct
+    test (`next_temp_suffix_never_repeats_within_a_process`) asserting two
+    consecutive calls differ, since no existing test observed the temporary
+    filename's uniqueness mechanism directly (only its *effect*, which a
+    constant suffix would not have broken under purely sequential,
+    non-racing test execution).
+  - `Cursor::offset -> usize with 0`/`with 1` were killed by a new direct
+    test (`decode_error_offsets_point_at_the_exact_problem_position`)
+    asserting the exact `DecodeError::offset` field for two cases (one at
+    offset 0, one at a large computed offset), since the existing malformed-
+    shape table only asserted `DecodeError::kind`, never `offset`.
+  - `OriginalSnapshot::schema_version -> u32 with 1` was reviewed and
+    accepted as a genuine equivalent mutant, exactly mirroring
+    `config.rs`'s own documented `Configuration::version -> u32 with 1`
+    precedent: both `OriginalSnapshot::new` and `decode` always construct
+    `schema_version: SCHEMA_VERSION` (currently `1`, the only value `decode`
+    ever accepts before constructing a value at all), so the accessor can
+    never observably return anything else under the current
+    single-supported-schema-version design; excluded via `--exclude-re`,
+    matching `mutation-config`'s existing exclusion style, and must be
+    removed if a second schema version is ever supported.
+  - Two `replace > with >=` mutants on `load_original_snapshot`'s size
+    checks were addressed by, first, discovering they were **structurally
+    undetectable as originally written**: the file had two redundant `>
+    MAX_SNAPSHOT_BYTES` checks (one on `fs::metadata`, one on the actually-
+    read byte count), so mutating either operator alone was always masked
+    by the other, unmutated check catching the exact same oversized input --
+    a real design flaw the mutation tool caught, not a missing test. The
+    fix was the redundancy removal already described above (one check, not
+    two), which by itself resolved one mutant pair, plus one new boundary
+    test (`load_does_not_reject_a_file_of_exactly_the_size_cap_on_size_grounds`,
+    a file of exactly `MAX_SNAPSHOT_BYTES` must not be rejected on size
+    grounds) that kills the remaining `>`-versus-`>=` distinction the
+    existing one-byte-over test could not.
+  - Two `Cursor::bump` mutants (always `None`, or always
+    `Some(Default::default())` without advancing the iterator) reported
+    `TIMEOUT`. A new direct test (`cursor_bump_advances_and_agrees_with_peek`)
+    was added and manually verified (by temporarily reproducing the mutation
+    by hand) to fail immediately, not hang, against both mutations when run
+    in isolation; the `TIMEOUT` classification is an artifact of
+    `cargo-mutants` running the whole test binary as one process per mutant,
+    where a *different*, unrelated test that also calls `skip_ws` over
+    genuine pending whitespace spins forever on the same broken,
+    non-advancing `bump` before the process can exit, keeping it alive past
+    the tool's 20-second timeout regardless of the dedicated test's own
+    quick failure. `Cursor::bump` is excluded via `--exclude-re` with this
+    reasoning recorded in both the Makefile-adjacent dependency-table entry
+    and `docs/impl-log/README.md`'s coverage-exceptions table, rather than
+    silently ignored. The re-run after every fix tested 100 mutants in 24
+    seconds: 85 caught, 15 unviable, 0 missed, 0 timeouts. `make
+    mutation-snapshot` needs no further exclusions and stays reproducible as
+    a gate.
+- **No hardware access of any kind** was performed: no `/dev/cros_ec`, real
+  `/sys`/`/proc`/DMI path, ignored test, or `hardware_readonly`/
+  `hardware_write` target was touched; all filesystem activity is real but
+  temporary fixture trees (`RuntimeFixture`, mirroring `host.rs`'s/`hwmon.rs`'s
+  own `TestTree` pattern) under the OS temp directory, matching the project's
+  established "temporary fixture trees are fine, real host paths are not"
+  convention; `capture_reports_unusable_runtime_directory_when_it_cannot_be_searched`
+  and `capture_reports_io_failure_when_the_snapshot_directory_cannot_be_created`
+  temporarily `chmod` a fixture directory to `0o000`/`0o500` and always
+  restore it to `0o700` before the test returns, so `RuntimeFixture`'s `Drop`
+  cleanup is never left fighting a permission it cannot remove. No Cargo
+  dependency (runtime or development) was added; the runtime dependency set
+  remains empty. No `unsafe` code was added. The only non-`snapshot.rs`
+  production changes are additive: `platform.rs`'s `PlatformFingerprint::from_identity`
+  and `status.rs`'s `push_json_string`/`push_kelvin_array` widened from
+  private to `pub(crate)` (documented above), `lib.rs` gained `pub mod
+  snapshot;`, and `Makefile` gained the `mutation-snapshot` target/help line.
+  No git write command (`add`/`commit`/`reset`/etc.) was run; the working
+  tree is left dirty for review.
 
 ## Slice 2.5: process-local mutation lock
 

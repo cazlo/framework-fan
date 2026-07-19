@@ -10,6 +10,7 @@ pub mod host;
 pub mod hwmon;
 pub mod platform;
 pub mod profile;
+pub mod snapshot;
 pub mod status;
 pub mod telemetry;
 pub mod thermal;

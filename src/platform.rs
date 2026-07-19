@@ -173,7 +173,15 @@ pub struct PlatformFingerprint {
 }
 
 impl PlatformFingerprint {
-    fn from_identity(identity: PlatformIdentity) -> Self {
+    /// Rebuilds a fingerprint from its component fields.
+    ///
+    /// Crate-internal: production code reaches this only through
+    /// [`SupportedPlatform::match_identity`]'s successful match. [`crate::snapshot`]
+    /// also uses it to reconstruct the fingerprint recorded in a decoded boot
+    /// snapshot from the same field set [`PlatformFingerprint::serialization_fields`]
+    /// persists, without widening the public API with a second unchecked
+    /// public constructor.
+    pub(crate) fn from_identity(identity: PlatformIdentity) -> Self {
         Self {
             sys_vendor: identity.sys_vendor,
             product_name: identity.product_name,

@@ -611,7 +611,12 @@ fn format_json_details(
     output.push(']');
 }
 
-fn push_kelvin_array(output: &mut String, values: &[crate::thermal::Kelvin; 3]) {
+/// Appends `values` as a bare comma-separated raw-Kelvin JSON array body
+/// (without the surrounding `[`/`]`).
+///
+/// Crate-internal: shared with [`crate::snapshot`]'s boot-scoped snapshot
+/// encoder so both JSON writers agree byte-for-byte on raw thermal fields.
+pub(crate) fn push_kelvin_array(output: &mut String, values: &[crate::thermal::Kelvin; 3]) {
     write!(
         output,
         "{},{},{}",
@@ -622,7 +627,12 @@ fn push_kelvin_array(output: &mut String, values: &[crate::thermal::Kelvin; 3]) 
     .expect("string write");
 }
 
-fn push_json_string(output: &mut String, value: &str) {
+/// Appends `value` as a quoted, control-character-escaped JSON string.
+///
+/// Crate-internal: shared with [`crate::snapshot`]'s boot-scoped snapshot
+/// encoder so every local JSON writer in this crate uses one reviewed
+/// escaping implementation.
+pub(crate) fn push_json_string(output: &mut String, value: &str) {
     output.push('"');
     for character in value.chars() {
         match character {
