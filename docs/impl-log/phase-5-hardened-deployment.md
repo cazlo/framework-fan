@@ -1,6 +1,6 @@
 # Phase 5: hardened deployment
 
-Status: Not started
+Status: In progress
 
 Hardware authority: packaging/unit analysis is offline; starting a mutating
 service requires immediate explicit permission
@@ -16,10 +16,10 @@ narrow `/dev/cros_ec` write boundary without broad privileges.
 
 ## Slice 5.1: deployment decision record
 
-- [ ] Compare user service and dedicated system service against boot coverage,
+- [x] Compare user service and dedicated system service against boot coverage,
   login dependence, `/dev/cros_ec` permissions, runtime snapshot location,
   mutation lock ownership, configuration ownership, and recovery ergonomics.
-- [ ] Threat-model local privilege, config tampering, device access, snapshot
+- [x] Threat-model local privilege, config tampering, device access, snapshot
   tampering, daemon coexistence, and compromised process impact.
 - [ ] Decide with Drew whether promotion to a system service is warranted.
 - [ ] Record the choice and rejected alternatives in a concise decision document.
@@ -27,6 +27,19 @@ narrow `/dev/cros_ec` write boundary without broad privileges.
   service before implementation.
 
 Checkpoint: `docs: decide framework-fan service model`
+
+Draft evidence (2026-07-19): `docs/deployment-decision.md` added, covering
+the seven-axis comparison (§1), the six-part threat model (§2), the Phase 4
+SIGTERM/SIGHUP-gap and lock/runtime-dir facts relevant to the choice (§3),
+and three labeled options with a technical recommendation (§4, not a
+decision). It found two structural gaps the comparison surfaced beyond the
+original checklist wording: `src/snapshot.rs`/`src/lock.rs` resolve only
+`$XDG_RUNTIME_DIR` today, with no `/run`-rooted path a system service could
+use without a code change; and the repository has never documented what
+currently grants the login user's `/dev/cros_ec` access (design §20's
+"existing access rule" is host state this project has never independently
+verified). The decision, rejected-alternatives, and amendment sections
+remain intentionally unfilled pending Drew.
 
 ## Slice 5.2: service identity and permissions
 
