@@ -2371,14 +2371,13 @@ Parent broad gate and mutation (2026-07-19, orchestrator-run):
   (Drew's captures still deferred, and `PolicyInput` has no power-state
   field for a synthetic fixture to exercise) -- left unchecked rather than
   claiming the box complete.
-- [ ] Run foreground observe mode on representative real workloads using only a
-  reviewed read-only command. Orchestrator/Drew-owned (live run); not
-  performed by this implementation half.
-- [ ] Compare proposed switching frequency, time in profile, thermal peaks, and
-  degraded behavior against expectations. Orchestrator/Drew-owned (needs live
-  evidence this implementation half did not gather); not performed. The
-  `summarize_replay` helper (`src/replay.rs`, see completion evidence) is
-  built as this comparison's input, not a substitute for it.
+- [x] Run foreground observe mode on representative real workloads using only a
+  reviewed read-only command. (Orchestrator-run 2026-07-19; see "Live
+  observe-mode evidence" below. Command reviewed for reachable capability
+  before any execution.)
+- [x] Compare proposed switching frequency, time in profile, thermal peaks, and
+  degraded behavior against expectations. (Orchestrator comparison recorded
+  below; Drew's acceptance of thresholds is the separate review box.)
 - [ ] Record threshold changes as config/fixture updates with rationale; do not
   hide tuning constants in code. No threshold changes were made by this
   implementation half (the candidate-default config was used as-is, one
@@ -2866,6 +2865,74 @@ mutants tested in 88s, 44 caught, 32 unviable, 0 missed, 0 timeouts.
 `docs/impl-log/README.md`'s coverage-exceptions table and Phase 4 Slice 4.7
 tooling-table row were both updated to record this; no other Slice 4.8
 behavior, test, or documentation changed.
+
+Live observe-mode evidence (2026-07-19, orchestrator-run, read-only):
+
+- **Command review before any execution:** the exact command class was
+  `timeout --signal=TERM <N>s ./target/debug/framework-fand --config
+  tests/fixtures/policy/observe.toml --observe --foreground --record
+  <scratchpad>/observe-<scenario>.jsonl`. Reachable-capability review:
+  `src/bin/framework-fand.rs` imports no `crate::ec`/`crate::transaction`;
+  its only dispatch is `daemon::observe::run_production_cli`, whose opens
+  are the caller-named config file, `/sys/class/dmi/id` platform identity,
+  the read-only cros-EC hwmon tree (via `hwmon::discover_default_cros_ec`,
+  the Phase 1 read-only sysfs discovery -- not the EC device), `/proc`, the
+  confined power-supply class root, and the owner-only `--record` output
+  file. No `/dev/cros_ec` open, SET, or AUTO_FAN_CTRL is reachable from the
+  observe dispatch; the mutating arm does not exist yet (Slice 4.9). Each
+  run ended via `timeout`'s SIGTERM; per-record flushing left every trace a
+  valid decodable prefix (verified: every capture decodes fully).
+- **Scenario 1 -- idle (65 s, 132 records):** 65 valid samples, aggregate
+  CPU 0.94-3.07% (avg 1.47%), APU 40.85-44.85 °C, maximum instantaneous
+  rise 2.0 °C/s. Zero transitions, zero false boost entries; exactly one
+  `proposed_action` (the initial baseline "responsive" proposal). All 65
+  decisions `responsive -> responsive` with the remaining-responsive
+  reason.
+- **Scenario 2 -- sustained load (95 s; 15 s idle lead-in, 30 s 16-thread
+  bounded busy loop under its own `timeout 30s`, 45 s recovery tail; 194
+  records):** entered Boost exactly one sample after load began (16.0 s,
+  reason: cpu 100% >= 20% AND rise 20,000 m°C/1.0 s >= 4,000 m°C/s), held
+  Boost 34 s, exited at 50.0 s -- 5 s after the load ended -- with the
+  exact three-condition exit reason (elapsed 34.0 s >= 5 s, dwell 3/3,
+  temperature 56.85 °C < 65 °C ceiling). APU peaked at 81.85 °C. Exactly 3
+  proposals total (initial responsive, boost at entry, responsive at exit);
+  zero oscillation; zero degraded decisions.
+- **Scenario 3 -- transient burst (50 s; 10 s lead-in, 5 s 4-thread burst,
+  35 s tail):** entered Boost one sample into the burst (11.0 s, cpu 31.8%
+  >= 20% and rise 16,000 m°C/s), exited at 20.0 s (elapsed 9.0 s >= 5 s,
+  dwell 3/3, 53.85 °C < 65 °C). A 5 s burst therefore produces a bounded
+  9 s boost window; APU spiked to 97.85 °C instantaneously during the
+  burst (short spikes overshoot higher than the sustained plateau before
+  the EC fan response catches up -- the same overshoot-vs-plateau shape
+  Slice 3.8's captures documented). 3 proposals, no oscillation.
+- **Comparison against expectations (design §14):** switching frequency is
+  minimal (one entry + one exit per load episode; no flapping in any
+  scenario -- the exit_cpu 10% < enter_cpu 20% hysteresis plus the 3-sample
+  dwell and 5 s minimum boost make same-episode oscillation structurally
+  hard); time-in-profile matches the load envelope with a ~5 s exit lag
+  (dwell + ceiling); idle false-positive rate over 65 samples was zero with
+  a 2.0 °C/s max idle rise comfortably below the 4 °C/s threshold; degraded
+  behavior did not trigger live (all samples valid) and is instead
+  exercised by the checked-in synthetic fixture's exact-sequence replay
+  test. Single-sample entry is deliberately sensitive (a one-second 20%+
+  spike enters boost); the minimum-duration/dwell pair bounds the cost of
+  that sensitivity at roughly 8-9 s of boost per false trigger.
+- **Threshold changes:** none. The design §15 candidate defaults performed
+  as hypothesized in all three scenarios; `recovery_valid_samples = 3`
+  (the fixture's own starting hypothesis) was not exercised live because no
+  degraded episode occurred. Any tuning Drew requests at review lands as
+  config/fixture updates, not code constants.
+- **Raw captures** live only in the session scratchpad (never committed,
+  per AGENTS.md's telemetry rule); privacy posture matches Slice 3.8's
+  reviewed schema (no free-text fields beyond bounded validity issues,
+  which were empty in all three runs).
+- **Load-generation hygiene:** all busy loops ran under their own
+  `timeout`; process inspection after each run found no surviving load or
+  daemon process.
+- **Remaining for Drew:** review of this evidence (false-positive
+  sensitivity, exit lag, thresholds), plus the still-deferred battery-only
+  and suspend/resume captures (blocked on Drew's physical action; recorded
+  in PROVENANCE.md since Slice 3.8).
 
 ## Slice 4.9: mutating daemon path and hardware approval stop
 
