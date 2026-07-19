@@ -1,9 +1,28 @@
+const HELP: &str = concat!(
+    "usage: framework-fanctl <COMMAND> [OPTIONS]\n",
+    "\n",
+    "commands:\n",
+    "  status [--json]\n",
+    "  profiles --config FILE\n",
+    "  apply PROFILE --config FILE [--dry-run] [--json]\n",
+    "  restore [--dry-run] [--json]\n",
+    "  watch [--json]\n",
+    "  record OUTPUT.jsonl --config FILE\n",
+    "  replay INPUT.jsonl [--config FILE] [--allow-alternate-config]\n",
+    "  explain INPUT.jsonl [--config FILE] [--json]\n",
+    "  validate --config FILE\n",
+    "\n",
+    "options:\n",
+    "  -h, --help  Print help\n",
+);
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn main() -> std::process::ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let mut stdout = std::io::stdout().lock();
 
     let code = match arguments.first().map(String::as_str) {
+        Some("-h" | "--help") => write_help(&mut stdout),
         Some("profiles" | "validate") => {
             let policy = framework_fan::platform::direct_apu_profile_policy();
             framework_fan::config::run_cli(
@@ -64,6 +83,16 @@ fn main() -> std::process::ExitCode {
     std::process::ExitCode::from(code.get())
 }
 
+fn write_help(output: &mut impl std::io::Write) -> framework_fan::status::ExitCode {
+    match output.write_all(HELP.as_bytes()) {
+        Ok(()) => framework_fan::status::ExitCode::Success,
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+            framework_fan::status::ExitCode::Success
+        }
+        Err(_) => framework_fan::status::ExitCode::Presentation,
+    }
+}
+
 /// The real wall-clock second count `apply`'s boot-scoped baseline capture
 /// records (`snapshot::capture_original_snapshot`'s injected
 /// `now_unix_seconds` seam). Absent from unit-test builds like every other
@@ -93,6 +122,15 @@ fn production_now_unix_seconds() -> u64 {
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn main() -> std::process::ExitCode {
-    eprintln!("framework-fanctl status requires Linux x86-64");
-    std::process::ExitCode::from(framework_fan::status::ExitCode::Transport.get())
+    let code = match std::env::args().nth(1).as_deref() {
+        Some("-h" | "--help") => {
+            let mut stdout = std::io::stdout().lock();
+            write_help(&mut stdout)
+        }
+        _ => {
+            eprintln!("framework-fanctl status requires Linux x86-64");
+            framework_fan::status::ExitCode::Transport
+        }
+    };
+    std::process::ExitCode::from(code.get())
 }
