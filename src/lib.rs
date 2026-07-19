@@ -19,6 +19,7 @@ pub mod profile;
 pub mod record;
 pub mod replay;
 pub mod sampler;
+pub mod signal;
 pub mod snapshot;
 pub mod status;
 pub mod telemetry;

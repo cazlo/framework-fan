@@ -887,6 +887,36 @@ burst. A reload signal received while quiesced is deferred and applied once
 after resume; a repeated `SleepEntering` is idempotent; a `SleepLeft` with no
 preceding `SleepEntering` is ignored.
 
+**Sleep coordination and production delivery (added during Phase 4.5 Slice
+4.5.3's implementation; the full decision record, alternatives, and hook
+protocol live in `docs/impl-log/phase-4.5-suspend-resume-viability.md`):**
+the runtime holds an injected `SleepInhibitor` -- acquired before any write
+of any kind at startup (mirroring the mutation lock's startup precedent),
+released exactly once per suspend only *after* the trace sink's quiesce
+barrier succeeds, and re-acquired during resume reinitialization -- failing
+closed (`DaemonError::SleepCoordination`, exit `Transport`) whenever
+acquisition fails, because a daemon that cannot coordinate with system sleep
+must stop rather than sample. The trace sink participates through a
+`TraceSinkLifecycle` seam: at quiesce the `--record` file sink is a real
+durability barrier (`File::sync_all`, not a stream flush -- the R5 hangs
+truncated the journal at/before `Filesystems sync`), and at resume a
+recorded run **rotates** to a fresh owner-only segment
+(`OUTPUT.jsonl.resume-1`, `.resume-2`, ...) opened with §17's
+refuse-to-overwrite semantics, each beginning with its own metadata header:
+`replay` rejects mid-stream metadata, so rotation is what keeps every
+segment independently replayable, and a leftover segment path stops the
+daemon rather than being overwritten. Production delivery (Slice 4.5.3B) is
+`crate::signal`: real `SIGTERM`/`SIGHUP`/`SIGUSR1`/`SIGUSR2` handlers
+(one hand-declared `signal(2)` symbol; handler bodies are atomic stores;
+coalesced flags drain in priority order Terminate, SleepEntering,
+SleepLeft, ReloadConfig) with sleep notifications sent by a sleep-ordered
+systemd hook as `SIGUSR1`/`SIGUSR2`, and the `SleepInhibitor` realized as
+the `QuiesceMarker` handshake: the daemon clears
+`$XDG_RUNTIME_DIR/framework-fand.quiesced` while running and sets it once
+quiesced, so the hook waits -- bounded, never indefinitely -- before
+letting the system sleep. `SIGHUP` reloads re-read the daemon's own
+`--config` path via a real file reload reader.
+
 ## 22. Dependencies
 
 Dependencies should be few and justified:

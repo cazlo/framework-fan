@@ -21,6 +21,7 @@
 
 use framework_fan::action::mutating::{ActionExecutor, ExecutorOutcome};
 use framework_fan::daemon::{ConfigReloadReader, LogEvent, LogSink, Signal, SignalSource};
+use framework_fan::daemon::{SleepInhibitor, SleepInhibitorError};
 use framework_fan::daemon::{TelemetrySource, TelemetrySourceError};
 use framework_fan::host::IdentityError;
 use framework_fan::hwmon::SampleEpoch;
@@ -311,6 +312,15 @@ impl ConfigReloadReader for NeverCalled {
     }
 }
 
+impl SleepInhibitor for NeverCalled {
+    fn acquire(&mut self) -> Result<(), SleepInhibitorError> {
+        panic!("sleep-inhibitor seam reached: config read should have failed first")
+    }
+    fn release(&mut self) {
+        panic!("sleep-inhibitor seam reached: config read should have failed first")
+    }
+}
+
 impl LogSink for NeverCalled {
     fn log(&mut self, _event: LogEvent) {
         panic!("log seam reached: config read should have failed first")
@@ -352,6 +362,7 @@ fn run_observe_args_through_the_real_parser(args: &[&str]) -> ExitCode {
     let mut sleeper = NeverCalled;
     let mut cancellation = NeverCalled;
     let mut signals = NeverCalled;
+    let mut inhibitor = NeverCalled;
     let mut reload_reader = NeverCalled;
     let mut log = NeverCalled;
     let mut output: Vec<u8> = Vec::new();
@@ -365,6 +376,7 @@ fn run_observe_args_through_the_real_parser(args: &[&str]) -> ExitCode {
         &mut sleeper,
         &mut cancellation,
         &mut signals,
+        &mut inhibitor,
         &mut reload_reader,
         &mut log,
         &mut output,
@@ -380,6 +392,7 @@ fn run_mutating_args_through_the_real_parser(args: &[&str]) -> ExitCode {
     let mut sleeper = NeverCalled;
     let mut cancellation = NeverCalled;
     let mut signals = NeverCalled;
+    let mut inhibitor = NeverCalled;
     let mut reload_reader = NeverCalled;
     let mut log = NeverCalled;
     let mut output: Vec<u8> = Vec::new();
@@ -397,6 +410,7 @@ fn run_mutating_args_through_the_real_parser(args: &[&str]) -> ExitCode {
         &mut sleeper,
         &mut cancellation,
         &mut signals,
+        &mut inhibitor,
         &mut reload_reader,
         &mut log,
         &mut output,

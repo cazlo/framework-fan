@@ -304,6 +304,91 @@ pub trait LogSink {
     fn log(&mut self, event: LogEvent);
 }
 
+/// Injected system sleep-delay inhibitor (Phase 4.5 Slice 4.5.3): the
+/// seam-level model of a logind delay-inhibitor lifetime. The runtime
+/// acquires it once, before any tick is admitted; releases it exactly once
+/// when quiescing completes (so system sleep may proceed); and re-acquires
+/// it during resume reinitialization, before any post-resume tick. A
+/// failure at either acquisition point fails closed
+/// ([`DaemonError::SleepCoordination`]): a daemon whose suspend safety
+/// cannot be coordinated must stop rather than keep sampling.
+///
+/// The production adapter decision is recorded in
+/// `docs/impl-log/phase-4.5-suspend-resume-viability.md` Slice 4.5.3;
+/// notification-source failure is modeled here too (notification delivery
+/// and inhibition are one subsystem in production, and
+/// [`SignalSource::poll`] is infallible by design).
+pub trait SleepInhibitor {
+    /// # Errors
+    ///
+    /// Returns a bounded, structured detail string when the inhibitor
+    /// cannot be acquired; the runtime stops rather than running without
+    /// sleep coordination.
+    fn acquire(&mut self) -> Result<(), SleepInhibitorError>;
+
+    /// Releases the held inhibitor. Infallible: release is a best-effort
+    /// handoff to the sleep machinery, and the runtime has nothing safe to
+    /// do about a failed release beyond proceeding to wait for resume.
+    fn release(&mut self);
+}
+
+/// A structured sleep-inhibitor acquisition failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SleepInhibitorError {
+    pub detail: String,
+}
+
+/// How a trace sink participates in the sleep lifecycle (Phase 4.5 Slice
+/// 4.5.3). The defaults are correct for discard and in-memory test sinks;
+/// the production file sink overrides both (durability barrier at quiesce,
+/// owner-only segment rotation at resume -- see
+/// `observe::TraceSink`'s own doc comments for the recorded decision).
+pub trait TraceSinkLifecycle: Write {
+    /// Quiesce-time durability barrier, called after the last pre-suspend
+    /// record and before the inhibitor is released.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying I/O failure; the runtime stops
+    /// ([`DaemonError::Sink`]) rather than sleeping with unpersisted
+    /// evidence.
+    fn quiesce(&mut self) -> io::Result<()> {
+        self.flush()
+    }
+
+    /// Called once per completed resume, before any post-resume record.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying I/O failure; the runtime stops
+    /// ([`DaemonError::Sink`]) rather than writing post-resume records
+    /// into a sink of unknown state.
+    fn begin_resume_segment(&mut self) -> io::Result<ResumeSegment> {
+        Ok(ResumeSegment::Continued)
+    }
+}
+
+/// [`TraceSinkLifecycle::begin_resume_segment`]'s outcome: whether the sink
+/// rotated to a fresh segment (which must then begin with its own metadata
+/// record) or simply continues in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeSegment {
+    /// A new segment was started; the runtime writes a fresh
+    /// [`TraceRecord::Metadata`] header so the segment is independently
+    /// replayable (`crate::replay` rejects a mid-stream metadata record,
+    /// so rotation -- not in-place append -- is what keeps recorded runs
+    /// replayable across resume).
+    Rotated,
+    /// The same sink continues (discard and in-memory sinks).
+    Continued,
+}
+
+/// [`std::io::sink`] is the mutating mode's discard trace sink (design
+/// §16: no `--record` invocation form there); the trait defaults --
+/// flush-on-quiesce, continue-in-place on resume -- are exactly right
+/// for a sink that keeps nothing.
+impl TraceSinkLifecycle for io::Sink {}
+
 /// Every typed log event this runtime can produce (design §18).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogEvent {
@@ -459,6 +544,12 @@ pub enum DaemonError {
     /// startup. No loop iteration and no write of any kind (trace or log)
     /// happens before this is returned.
     LockAcquire(crate::lock::LockError),
+    /// The sleep-delay inhibitor could not be acquired (at startup, before
+    /// any tick or write of any kind; or during resume reinitialization,
+    /// where a trailing error record is attempted first). The runtime
+    /// fails closed rather than sampling without sleep coordination
+    /// (Phase 4.5 Slice 4.5.3).
+    SleepCoordination(SleepInhibitorError),
 }
 
 impl fmt::Display for DaemonError {
@@ -478,6 +569,13 @@ impl fmt::Display for DaemonError {
             }
             Self::LockAcquire(error) => {
                 write!(formatter, "cannot acquire the mutation lock: {error}")
+            }
+            Self::SleepCoordination(error) => {
+                write!(
+                    formatter,
+                    "cannot acquire the sleep-delay inhibitor: {}",
+                    error.detail
+                )
             }
         }
     }
@@ -918,10 +1016,19 @@ fn run_loop<P: TickPlanner, H: ModeHooks<P>>(
     sleeper: &mut impl Sleeper,
     cancellation: &mut impl Cancellation,
     signals: &mut impl SignalSource,
+    inhibitor: &mut impl SleepInhibitor,
     reload_reader: &mut impl ConfigReloadReader,
     log: &mut impl LogSink,
-    sink: &mut impl Write,
+    sink: &mut impl TraceSinkLifecycle,
 ) -> Result<DaemonOutcome, DaemonError> {
+    // The sleep-delay inhibitor is held before any tick is admitted and
+    // before any write of any kind (trace or log), mirroring the mutation
+    // lock's own startup precedent: a daemon that cannot coordinate with
+    // system sleep fails closed instead of sampling (Phase 4.5 Slice
+    // 4.5.3).
+    inhibitor
+        .acquire()
+        .map_err(DaemonError::SleepCoordination)?;
     write_record(sink, &context, 0, &TraceRecord::Metadata(context.clone()))?;
     log.log(LogEvent::PlatformVerified {
         platform: context.platform.clone(),
@@ -982,15 +1089,21 @@ fn run_loop<P: TickPlanner, H: ModeHooks<P>>(
             }
             Some(Signal::SleepEntering) => {
                 // Quiesce (Phase 4.5 Slice 4.5.1): the previous tick already
-                // completed its full all-or-nothing record set, so flushing
-                // here leaves the trace at a well-defined boundary; after
-                // the `SleepQuiesced` log event, no sample, decision, trace
-                // record, non-lifecycle log event, or executor call begins
-                // until a completed resume.
-                if let Err(error) = sink.flush() {
+                // completed its full all-or-nothing record set, so the
+                // sink's quiesce barrier here leaves the trace durable at a
+                // well-defined boundary; after the `SleepQuiesced` log
+                // event, no sample, decision, trace record, non-lifecycle
+                // log event, or executor call begins until a completed
+                // resume. Only then is the delay inhibitor released, so
+                // sleep cannot proceed past an unquiesced daemon (Phase
+                // 4.5 Slice 4.5.3); a repeated `SleepEntering` while
+                // suspended never reaches this arm, so the release happens
+                // exactly once per suspend.
+                if let Err(error) = sink.quiesce() {
                     return Err(DaemonError::Sink(error.kind()));
                 }
                 log.log(LogEvent::SleepQuiesced);
+                inhibitor.release();
                 let (suspended_outcome, pending_reload) =
                     wait_while_suspended(clock, sleeper, cancellation, signals, interval)?;
                 match suspended_outcome {
@@ -1042,6 +1155,33 @@ fn run_loop<P: TickPlanner, H: ModeHooks<P>>(
                         &format!("{:?}", error.kind),
                         DaemonError::TelemetrySource(error.kind),
                     ));
+                }
+                if let Err(error) = inhibitor.acquire() {
+                    let detail = error.detail.clone();
+                    return Err(stop_with_error_record(
+                        sink,
+                        &context,
+                        last_timestamp,
+                        "sleep_coordination",
+                        &detail,
+                        DaemonError::SleepCoordination(error),
+                    ));
+                }
+                match sink.begin_resume_segment() {
+                    // A rotated segment must be independently replayable,
+                    // so it begins with its own metadata header before any
+                    // post-resume record (including a deferred reload's
+                    // fresh metadata, which would land after this one).
+                    Ok(ResumeSegment::Rotated) => {
+                        write_record(
+                            sink,
+                            &context,
+                            last_timestamp,
+                            &TraceRecord::Metadata(context.clone()),
+                        )?;
+                    }
+                    Ok(ResumeSegment::Continued) => {}
+                    Err(error) => return Err(DaemonError::Sink(error.kind())),
                 }
                 planner.reset_for_resume();
                 policy_state = PolicyState::Degraded {
@@ -1314,8 +1454,9 @@ fn graceful_stop<P: TickPlanner, H: ModeHooks<P>>(
 pub mod observe {
     use super::{
         ConfigReloadReader, Configuration, DaemonError, DaemonOutcome, LogEvent, LogSink,
-        ModeHooks, ProfilePolicy, SampleEpoch, SignalSource, StopAction, TelemetrySource,
-        TickPlanner, TraceContext, Write, run_loop,
+        ModeHooks, ProfilePolicy, ResumeSegment, SampleEpoch, SignalSource, SleepInhibitor,
+        StopAction, TelemetrySource, TickPlanner, TraceContext, TraceSinkLifecycle, Write,
+        run_loop,
     };
     use crate::action::observe::ObservePlanner;
     use crate::status::ExitCode;
@@ -1363,9 +1504,10 @@ pub mod observe {
         sleeper: &mut impl Sleeper,
         cancellation: &mut impl Cancellation,
         signals: &mut impl SignalSource,
+        inhibitor: &mut impl SleepInhibitor,
         reload_reader: &mut impl ConfigReloadReader,
         log: &mut impl LogSink,
-        sink: &mut impl Write,
+        sink: &mut impl TraceSinkLifecycle,
     ) -> Result<DaemonOutcome, DaemonError> {
         let mut hooks = ObserveHooks;
         run_loop(
@@ -1378,6 +1520,7 @@ pub mod observe {
             sleeper,
             cancellation,
             signals,
+            inhibitor,
             reload_reader,
             log,
             sink,
@@ -1475,22 +1618,81 @@ pub mod observe {
     /// module's `#[cfg(not(test))]` production adapters below, discarding
     /// bytes or writing to an already-open [`std::fs::File`] has no OS/
     /// process-boundary seam to keep out of the default test build.
-    enum TraceSink {
-        File(std::fs::File),
+    /// `pub(super)` rather than private (like [`record_open_error_code`]
+    /// below): the sibling `daemon::tests` module pins the discard
+    /// lifecycle arms and the segment-open error mapping directly.
+    pub(super) enum TraceSink {
+        File {
+            file: std::fs::File,
+            /// The `--record` path as given; each resume segment appends
+            /// `.resume-N` to it (see [`TraceSinkLifecycle`] below).
+            base_path: std::path::PathBuf,
+            /// How many resume segments this run has opened so far.
+            resume_index: u32,
+        },
         Discard,
     }
 
     impl Write for TraceSink {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             match self {
-                Self::File(file) => file.write(buf),
+                Self::File { file, .. } => file.write(buf),
                 Self::Discard => Ok(buf.len()),
             }
         }
         fn flush(&mut self) -> io::Result<()> {
             match self {
-                Self::File(file) => file.flush(),
+                Self::File { file, .. } => file.flush(),
                 Self::Discard => Ok(()),
+            }
+        }
+    }
+
+    /// The recorded Slice 4.5.3 trace-across-resume decision: a recorded
+    /// run **rotates** to a new owner-only segment per resume --
+    /// `OUTPUT.jsonl.resume-1`, `.resume-2`, ... -- because `crate::replay`
+    /// rejects a mid-stream metadata record (`UnexpectedMetadata`), so
+    /// appending post-resume records (whose fresh header marks the new
+    /// telemetry epoch) to the same file would make the trace
+    /// non-replayable; and it never silently overwrites: each segment is
+    /// opened with [`crate::record::open_record_output`]'s owner-only,
+    /// refuse-to-overwrite semantics, so a leftover path from an earlier
+    /// run stops the daemon with a structured transport failure instead of
+    /// clobbering evidence. Quiesce is a real durability barrier
+    /// (`File::sync_all`, not just a stream flush): the R5 suspend hangs
+    /// truncated the journal at/before `Filesystems sync`, so the trace's
+    /// last pre-suspend record must be on disk before the inhibitor is
+    /// released and the system is allowed to proceed into sleep.
+    impl TraceSinkLifecycle for TraceSink {
+        fn quiesce(&mut self) -> io::Result<()> {
+            match self {
+                Self::File { file, .. } => file.sync_all(),
+                Self::Discard => Ok(()),
+            }
+        }
+
+        fn begin_resume_segment(&mut self) -> io::Result<ResumeSegment> {
+            match self {
+                Self::File {
+                    file,
+                    base_path,
+                    resume_index,
+                } => {
+                    *resume_index += 1;
+                    let mut segment_path = base_path.clone().into_os_string();
+                    segment_path.push(format!(".resume-{resume_index}"));
+                    let segment =
+                        crate::record::open_record_output(std::path::Path::new(&segment_path))
+                            .map_err(|error| match error {
+                                crate::record::RecordOpenError::AlreadyExists => {
+                                    io::Error::from(io::ErrorKind::AlreadyExists)
+                                }
+                                crate::record::RecordOpenError::Io(kind) => io::Error::from(kind),
+                            })?;
+                    *file = segment;
+                    Ok(ResumeSegment::Rotated)
+                }
+                Self::Discard => Ok(ResumeSegment::Continued),
             }
         }
     }
@@ -1516,10 +1718,14 @@ pub mod observe {
     /// path (the exact opener `framework-fanctl record` already uses, cited
     /// and reused rather than re-implemented), or [`TraceSink::Discard`]
     /// when `--record` was absent.
-    fn open_sink(record_path: Option<&str>) -> Result<TraceSink, (ExitCode, String)> {
+    pub(super) fn open_sink(record_path: Option<&str>) -> Result<TraceSink, (ExitCode, String)> {
         match record_path {
             Some(path) => crate::record::open_record_output(std::path::Path::new(path))
-                .map(TraceSink::File)
+                .map(|file| TraceSink::File {
+                    file,
+                    base_path: std::path::PathBuf::from(path),
+                    resume_index: 0,
+                })
                 .map_err(|error| {
                     (
                         record_open_error_code(error),
@@ -1633,7 +1839,8 @@ pub mod observe {
             // ordinary telemetry/sink transport failure.
             DaemonError::TelemetrySource(_)
             | DaemonError::Sink(_)
-            | DaemonError::LockAcquire(_) => ExitCode::Transport,
+            | DaemonError::LockAcquire(_)
+            | DaemonError::SleepCoordination(_) => ExitCode::Transport,
         }
     }
 
@@ -1720,6 +1927,7 @@ pub mod observe {
         sleeper: &mut impl Sleeper,
         cancellation: &mut impl Cancellation,
         signals: &mut impl SignalSource,
+        inhibitor: &mut impl SleepInhibitor,
         reload_reader: &mut impl ConfigReloadReader,
         log: &mut impl LogSink,
         output: &mut impl Write,
@@ -1761,6 +1969,7 @@ pub mod observe {
             sleeper,
             cancellation,
             signals,
+            inhibitor,
             reload_reader,
             log,
             &mut sink,
@@ -1961,6 +2170,14 @@ pub mod observe {
         }
     }
 
+    /// Inert by design, mirroring [`crate::record`]/[`crate::watch`]'s own
+    /// identical `ProcessCancellation` precedent (`is_cancelled` always
+    /// returns `false` in production there too). The Phase 4 Slice 4.8
+    /// "no real signal delivery" gap this used to co-document is closed:
+    /// real `SIGTERM`/`SIGHUP`/`SIGUSR1`/`SIGUSR2` now arrive through
+    /// [`crate::signal`]'s installed handlers as [`SignalSource`] polls
+    /// (Phase 4.5 Slice 4.5.3B), so graceful termination flows through
+    /// `Signal::Terminate` rather than this seam.
     #[cfg(not(test))]
     struct ProcessCancellation;
 
@@ -1971,45 +2188,22 @@ pub mod observe {
         }
     }
 
-    /// Production-readiness gap, honestly recorded (Phase 4 Slice 4.8):
-    /// this seam never observes a real `SIGTERM`/`SIGHUP` -- real signal
-    /// handling would need `unsafe` FFI or a new dependency, both outside
-    /// this slice's scope (see `AGENTS.md`'s dependency/unsafe discipline).
-    /// This mirrors [`crate::record`]/[`crate::watch`]'s own identical
-    /// `ProcessCancellation` precedent (`is_cancelled` always returns
-    /// `false` in production there too): the graceful `Signal::Terminate`/
-    /// `Signal::ReloadConfig` paths stay fully fake-tested in this module's
-    /// own test suite, and a real deployment instead relies on the
-    /// process's default signal disposition. This is still safe: every
-    /// trace record is flushed synchronously as its own complete line
-    /// (`write_record`/`emit`, this module's top-of-file doc comment,
-    /// "Bounded buffering"), so a `timeout(1) ... framework-fand` run
-    /// terminated by `SIGTERM` still leaves a valid, replayable trace
-    /// prefix -- the same property `crate::record`'s own module doc
-    /// comment already documents for `record`'s identical gap.
-    #[cfg(not(test))]
-    struct NoSignalSource;
-
-    #[cfg(not(test))]
-    impl SignalSource for NoSignalSource {
-        fn poll(&mut self) -> Option<super::Signal> {
-            None
-        }
+    /// Re-reads the daemon's own `--config` path on each `SIGHUP`-driven
+    /// reload request -- exactly the bytes [`run_loop`]'s
+    /// full-validate-then-swap reload seam expects. An ordinary,
+    /// always-compiled, directly testable type (reading an existing file
+    /// has no OS/process-boundary seam worth faking), unlike this module's
+    /// `#[cfg(not(test))]` production adapters below. Shared with
+    /// `mutating::run_production_cli` (which reuses it via `pub(super)`
+    /// rather than duplicating: unlike the duplicated zero-behavior
+    /// stand-ins it replaces, this adapter has real, tested behavior).
+    pub(super) struct FileReloadReader {
+        pub(super) path: String,
     }
 
-    /// Never actually invoked in production: [`NoSignalSource::poll`] never
-    /// returns `Some(Signal::ReloadConfig)`, so [`run_loop`]'s reload branch
-    /// is unreachable through this binary today. Kept as a real, typed seam
-    /// (rather than `unreachable!()` inline in `run_daemon`'s call site) so
-    /// a future slice can supply a real `SIGHUP` reader without changing
-    /// this function's signature.
-    #[cfg(not(test))]
-    struct NoReloadReader;
-
-    #[cfg(not(test))]
-    impl ConfigReloadReader for NoReloadReader {
+    impl ConfigReloadReader for FileReloadReader {
         fn read(&mut self) -> io::Result<String> {
-            Err(io::Error::from(io::ErrorKind::Unsupported))
+            std::fs::read_to_string(&self.path)
         }
     }
 
@@ -2031,7 +2225,19 @@ pub mod observe {
     /// `/dev/cros_ec` and constructs only an [`ObservePlanner`], so it
     /// cannot issue an EC `SET`/`AUTO_FAN_CTRL` command (see this module's
     /// own "structurally write-free" doc note above).
-    #[cfg(not(test))]
+    ///
+    /// Since Phase 4.5 Slice 4.5.3B this wrapper wires the real lifecycle
+    /// adapters: [`crate::signal`]'s installed `SIGTERM`/`SIGHUP`/
+    /// `SIGUSR1`/`SIGUSR2` handlers as the [`SignalSource`], the
+    /// [`crate::signal::QuiesceMarker`] sleep-hook handshake as the
+    /// [`super::SleepInhibitor`] (which is why this wrapper now resolves
+    /// `XDG_RUNTIME_DIR` -- observe mode previously never needed it), and
+    /// [`FileReloadReader`] over the given `--config` path. Each failing
+    /// prerequisite is a structured refusal before telemetry is opened.
+    /// Arch-gated exactly like `mutating::run_production_cli`: the signal
+    /// numbers in [`crate::signal::install`] are x86-64 Linux values, and
+    /// `framework-fand`'s binary entry point is already gated identically.
+    #[cfg(all(not(test), target_os = "linux", target_arch = "x86_64"))]
     pub fn run_production_cli<A, S>(arguments: A, output: &mut impl Write) -> ExitCode
     where
         A: IntoIterator<Item = S>,
@@ -2061,6 +2267,27 @@ pub mod observe {
             Ok(planner) => planner,
             Err((code, message)) => return write_text_or_exit(output, &message, code),
         };
+        let runtime_dir_value = std::env::var("XDG_RUNTIME_DIR").ok();
+        let runtime_dir = match crate::snapshot::resolve_runtime_dir(runtime_dir_value.as_deref()) {
+            Ok(dir) => dir,
+            Err(error) => {
+                return write_text_or_exit(
+                    output,
+                    &format!("framework-fand: error\nerror: {error}\n"),
+                    super::mutating::runtime_dir_error_code(&error),
+                );
+            }
+        };
+        let mut signals = match crate::signal::install::install_default_handlers() {
+            Ok(source) => source,
+            Err(detail) => {
+                return write_text_or_exit(
+                    output,
+                    &format!("framework-fand: error\nerror: {detail}\n"),
+                    ExitCode::Transport,
+                );
+            }
+        };
         let mut sink = match open_sink(parsed.record_path.as_deref()) {
             Ok(sink) => sink,
             Err((code, message)) => return write_text_or_exit(output, &message, code),
@@ -2080,8 +2307,10 @@ pub mod observe {
             origin: clock.origin,
         };
         let mut cancellation = ProcessCancellation;
-        let mut signals = NoSignalSource;
-        let mut reload_reader = NoReloadReader;
+        let mut inhibitor = crate::signal::QuiesceMarker::in_runtime_dir(&runtime_dir);
+        let mut reload_reader = FileReloadReader {
+            path: parsed.config_path.clone(),
+        };
         let mut log = StderrLogSink;
         match run_daemon(
             context,
@@ -2092,6 +2321,7 @@ pub mod observe {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut inhibitor,
             &mut reload_reader,
             &mut log,
             &mut sink,
@@ -2118,10 +2348,10 @@ pub mod observe {
 pub mod mutating {
     use super::{
         ConfigReloadReader, Configuration, DaemonError, DaemonOutcome, LogEvent, LogSink,
-        ModeHooks, MutationLock, ProfilePolicy, SampleEpoch, SignalSource, StopAction,
-        TelemetrySource, TraceContext, Write, action, executor_outcome_diff,
-        planned_action_profile_name, previous_endpoints_guess, readback_outcome_log, run_loop,
-        write_record,
+        ModeHooks, MutationLock, ProfilePolicy, SampleEpoch, SignalSource, SleepInhibitor,
+        StopAction, TelemetrySource, TraceContext, TraceSinkLifecycle, Write, action,
+        executor_outcome_diff, planned_action_profile_name, previous_endpoints_guess,
+        readback_outcome_log, run_loop, write_record,
     };
     use crate::action::mutating::{ActionExecutor, MutatingPlanner, SharedLockGuard};
     use crate::policy::{Decision, PolicyState, Reason, WriteDisposition};
@@ -2266,9 +2496,10 @@ pub mod mutating {
         sleeper: &mut impl Sleeper,
         cancellation: &mut impl Cancellation,
         signals: &mut impl SignalSource,
+        inhibitor: &mut impl SleepInhibitor,
         reload_reader: &mut impl ConfigReloadReader,
         log: &mut impl LogSink,
-        sink: &mut impl Write,
+        sink: &mut impl TraceSinkLifecycle,
     ) -> Result<DaemonOutcome, DaemonError> {
         lock.acquire().map_err(DaemonError::LockAcquire)?;
         let mut hooks = MutatingHooks {
@@ -2285,6 +2516,7 @@ pub mod mutating {
             sleeper,
             cancellation,
             signals,
+            inhibitor,
             reload_reader,
             log,
             sink,
@@ -2445,7 +2677,9 @@ pub mod mutating {
             DaemonError::Schedule(_) | DaemonError::Conversion(_) | DaemonError::Encode(_) => {
                 ExitCode::Verification
             }
-            DaemonError::TelemetrySource(_) | DaemonError::Sink(_) => ExitCode::Transport,
+            DaemonError::TelemetrySource(_)
+            | DaemonError::Sink(_)
+            | DaemonError::SleepCoordination(_) => ExitCode::Transport,
             DaemonError::LockAcquire(_) => ExitCode::LockContention,
         }
     }
@@ -2519,8 +2753,8 @@ pub mod mutating {
         /// `crate::lock`'s own module doc comment -- a pure acquire-time,
         /// `/proc`-staleness-probed primitive, not a live liveness signal).
         /// Honestly recorded gap, the same "always returns a fixed value"
-        /// class as `observe::NoSignalSource::poll` (always `None`) and
-        /// `observe::ProcessCancellation::is_cancelled` (always `false`):
+        /// class as `observe::ProcessCancellation::is_cancelled` (always
+        /// `false`):
         /// lock loss is never detected by this production implementation
         /// today, so [`LogEvent::MutationLockLost`] is unreachable through
         /// it -- the existing Slice 4.7 fake-lock-loss seam behavior
@@ -2553,7 +2787,7 @@ pub mod mutating {
     /// `build_executor` seam. `mutating_cli_maps_a_build_executor_failure_to_the_expected_exit_code_and_still_releases_the_lock`
     /// then separately proves `build_executor` *is* reached, and mapped
     /// correctly, once every earlier prerequisite has genuinely succeeded.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn run_cli<A, S, R, X: ActionExecutor>(
         arguments: A,
         read_config: R,
@@ -2573,6 +2807,7 @@ pub mod mutating {
         sleeper: &mut impl Sleeper,
         cancellation: &mut impl Cancellation,
         signals: &mut impl SignalSource,
+        inhibitor: &mut impl SleepInhibitor,
         reload_reader: &mut impl ConfigReloadReader,
         log: &mut impl LogSink,
         output: &mut impl Write,
@@ -2671,6 +2906,7 @@ pub mod mutating {
             sleeper,
             cancellation,
             signals,
+            inhibitor,
             reload_reader,
             log,
             &mut sink,
@@ -2872,40 +3108,6 @@ pub mod mutating {
         }
     }
 
-    /// Production-readiness gap, honestly recorded, mirroring
-    /// `observe::NoSignalSource`'s identical precedent and reasoning
-    /// (real `SIGTERM`/`SIGHUP` handling needs `unsafe` FFI or a new
-    /// dependency, both outside this slice's scope per `AGENTS.md`).
-    /// Practical consequence for mutating mode specifically: the
-    /// stop-behavior baseline apply (`MutatingHooks::on_stop`, this
-    /// module's own fully fake-tested path) is therefore never reached
-    /// through a real deployment today either -- a real process instead
-    /// relies on the default `SIGTERM` disposition, exactly like observe.
-    /// This is still safe: design §5's own invariant 5 note already covers
-    /// it ("if the daemon exits ... the result is safe but potentially
-    /// noisier"), and design §24's documented recovery commands
-    /// (`framework-fanctl apply responsive` / `restore`) remain available
-    /// regardless of how the process stopped.
-    #[cfg(not(test))]
-    struct NoSignalSource;
-
-    #[cfg(not(test))]
-    impl SignalSource for NoSignalSource {
-        fn poll(&mut self) -> Option<super::Signal> {
-            None
-        }
-    }
-
-    #[cfg(not(test))]
-    struct NoReloadReader;
-
-    #[cfg(not(test))]
-    impl ConfigReloadReader for NoReloadReader {
-        fn read(&mut self) -> io::Result<String> {
-            Err(io::Error::from(io::ErrorKind::Unsupported))
-        }
-    }
-
     /// Thin production log sink: renders through `observe::render_log_event`
     /// directly (already `pub`, already fully tested) rather than
     /// duplicating any rendering logic -- only the sink *type* is
@@ -2927,14 +3129,50 @@ pub mod mutating {
     /// [`run_cli`]) strictly before this function's `build_executor`
     /// closure ever calls [`crate::ec::open_default_thermal_writer`], the
     /// one real `/dev/cros_ec` open this binary performs.
+    ///
+    /// Lifecycle adapters mirror `observe::run_production_cli`'s Slice
+    /// 4.5.3B wiring exactly (see its doc comment): real signal delivery,
+    /// the quiesce-marker sleep handshake, and a real `--config` reload
+    /// reader. Two wrapper-level details differ from observe: the runtime
+    /// directory is resolved here *in addition to* [`run_cli`]'s own
+    /// resolution (the marker inhibitor is an injected parameter, so it
+    /// must be built before `run_cli` runs; both resolutions see the same
+    /// environment value), and the arguments are pre-parsed once, only to
+    /// extract the `--config` path for the reload reader -- a parse
+    /// failure defers entirely to `run_cli`'s own usage error, which
+    /// refuses before any injected seam is touched.
     #[cfg(all(not(test), target_os = "linux", target_arch = "x86_64"))]
     pub fn run_production_cli<A, S>(arguments: A, output: &mut impl Write) -> ExitCode
     where
         A: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
+        let arguments: Vec<S> = arguments.into_iter().collect();
         let policy = crate::platform::direct_apu_profile_policy();
         let runtime_dir_value = std::env::var("XDG_RUNTIME_DIR").ok();
+        let runtime_dir = match crate::snapshot::resolve_runtime_dir(runtime_dir_value.as_deref()) {
+            Ok(dir) => dir,
+            Err(error) => {
+                return super::observe::write_text_or_exit(
+                    output,
+                    &format!("framework-fand: error\nerror: {error}\n"),
+                    runtime_dir_error_code(&error),
+                );
+            }
+        };
+        let mut signals = match crate::signal::install::install_default_handlers() {
+            Ok(source) => source,
+            Err(detail) => {
+                return super::observe::write_text_or_exit(
+                    output,
+                    &format!("framework-fand: error\nerror: {detail}\n"),
+                    ExitCode::Transport,
+                );
+            }
+        };
+        let config_path = parse_mutating_arguments(&arguments)
+            .map(|parsed| parsed.config_path)
+            .unwrap_or_default();
         let mut telemetry = match LiveMutatingTelemetrySource::open() {
             Ok(source) => source,
             Err(error) => {
@@ -2950,8 +3188,8 @@ pub mod mutating {
             origin: clock.origin,
         };
         let mut cancellation = ProcessCancellation;
-        let mut signals = NoSignalSource;
-        let mut reload_reader = NoReloadReader;
+        let mut inhibitor = crate::signal::QuiesceMarker::in_runtime_dir(&runtime_dir);
+        let mut reload_reader = super::observe::FileReloadReader { path: config_path };
         let mut log = StderrLogSink;
 
         run_cli(
@@ -2976,6 +3214,7 @@ pub mod mutating {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut inhibitor,
             &mut reload_reader,
             &mut log,
             output,
@@ -3376,6 +3615,150 @@ mod tests {
         }
     }
 
+    /// `Vec<u8>` is the standard in-memory trace sink throughout this
+    /// tests module; the lifecycle defaults (flush-on-quiesce,
+    /// continue-in-place) are exactly right for it.
+    impl TraceSinkLifecycle for Vec<u8> {}
+
+    /// The default inhibitor stand-in for tests that are not about the
+    /// sleep lifecycle: acquisition always succeeds, so it changes no
+    /// pre-4.5.3 test's behavior. Tests that pin the acquire/release
+    /// protocol itself use [`FakeSleepInhibitor`] instead.
+    struct AlwaysHeldInhibitor;
+    impl SleepInhibitor for AlwaysHeldInhibitor {
+        fn acquire(&mut self) -> Result<(), SleepInhibitorError> {
+            Ok(())
+        }
+        fn release(&mut self) {}
+    }
+
+    /// Scripted inhibitor: each `acquire` consumes the next scripted
+    /// result (exhaustion panics, so a test cannot silently under-specify
+    /// the protocol), and both calls are counted and order-logged.
+    struct FakeSleepInhibitor {
+        acquire_results: VecDeque<Result<(), SleepInhibitorError>>,
+        acquire_calls: usize,
+        release_calls: usize,
+        order: Option<OrderLog>,
+    }
+    impl FakeSleepInhibitor {
+        fn new(acquire_results: impl IntoIterator<Item = Result<(), SleepInhibitorError>>) -> Self {
+            Self {
+                acquire_results: acquire_results.into_iter().collect(),
+                acquire_calls: 0,
+                release_calls: 0,
+                order: None,
+            }
+        }
+        fn with_order(mut self, order: OrderLog) -> Self {
+            self.order = Some(order);
+            self
+        }
+    }
+    impl SleepInhibitor for FakeSleepInhibitor {
+        fn acquire(&mut self) -> Result<(), SleepInhibitorError> {
+            if let Some(order) = &self.order {
+                order.borrow_mut().push("inhibitor_acquire".to_owned());
+            }
+            self.acquire_calls += 1;
+            self.acquire_results
+                .pop_front()
+                .expect("inhibitor acquire script exhausted")
+        }
+        fn release(&mut self) {
+            if let Some(order) = &self.order {
+                order.borrow_mut().push("inhibitor_release".to_owned());
+            }
+            self.release_calls += 1;
+        }
+    }
+
+    /// Scripted [`TraceSinkLifecycle`] sink: bytes land in the current
+    /// segment of `segments`, `quiesce`/`begin_resume_segment` consume
+    /// scripted results (defaulting to `Ok(())`/`Ok(Continued)` when
+    /// unscripted), and a `Rotated` outcome starts a new segment -- so a
+    /// test can pin exactly which records land before and after a resume
+    /// rotation, the way the production file sink's `.resume-N` segments
+    /// separate them.
+    struct FakeLifecycleSink {
+        segments: Vec<Vec<u8>>,
+        quiesce_results: VecDeque<io::Result<()>>,
+        quiesce_calls: usize,
+        resume_results: VecDeque<io::Result<ResumeSegment>>,
+        resume_calls: usize,
+        order: Option<OrderLog>,
+    }
+    impl FakeLifecycleSink {
+        fn new() -> Self {
+            Self {
+                segments: vec![Vec::new()],
+                quiesce_results: VecDeque::new(),
+                quiesce_calls: 0,
+                resume_results: VecDeque::new(),
+                resume_calls: 0,
+                order: None,
+            }
+        }
+        fn with_quiesce_results(
+            mut self,
+            results: impl IntoIterator<Item = io::Result<()>>,
+        ) -> Self {
+            self.quiesce_results = results.into_iter().collect();
+            self
+        }
+        fn with_resume_results(
+            mut self,
+            results: impl IntoIterator<Item = io::Result<ResumeSegment>>,
+        ) -> Self {
+            self.resume_results = results.into_iter().collect();
+            self
+        }
+        fn with_order(mut self, order: OrderLog) -> Self {
+            self.order = Some(order);
+            self
+        }
+    }
+    impl Write for FakeLifecycleSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if let Some(order) = &self.order {
+                order.borrow_mut().push("sink_write".to_owned());
+            }
+            self.segments
+                .last_mut()
+                .expect("at least one segment")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl TraceSinkLifecycle for FakeLifecycleSink {
+        fn quiesce(&mut self) -> io::Result<()> {
+            if let Some(order) = &self.order {
+                order.borrow_mut().push("sink_quiesce".to_owned());
+            }
+            self.quiesce_calls += 1;
+            self.quiesce_results.pop_front().unwrap_or(Ok(()))
+        }
+        fn begin_resume_segment(&mut self) -> io::Result<ResumeSegment> {
+            if let Some(order) = &self.order {
+                order
+                    .borrow_mut()
+                    .push("sink_begin_resume_segment".to_owned());
+            }
+            self.resume_calls += 1;
+            let outcome = self
+                .resume_results
+                .pop_front()
+                .unwrap_or(Ok(ResumeSegment::Continued));
+            if let Ok(ResumeSegment::Rotated) = outcome {
+                self.segments.push(Vec::new());
+            }
+            outcome
+        }
+    }
+
     struct FakeConfigReloadReader {
         values: VecDeque<io::Result<String>>,
     }
@@ -3505,6 +3888,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -3563,6 +3947,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -3621,6 +4006,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -3651,6 +4037,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -3685,6 +4072,7 @@ mod tests {
             &mut sleeper2,
             &mut cancellation2,
             &mut signals2,
+            &mut AlwaysHeldInhibitor,
             &mut reload2,
             &mut log2,
             &mut sink2,
@@ -3719,6 +4107,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -3759,6 +4148,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -3799,6 +4189,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -3830,6 +4221,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -3870,6 +4262,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -3900,6 +4293,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -3953,6 +4347,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -3995,6 +4390,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -4027,6 +4423,7 @@ mod tests {
             &mut sleeper2,
             &mut cancellation2,
             &mut signals2,
+            &mut AlwaysHeldInhibitor,
             &mut reload2,
             &mut log2,
             &mut sink2,
@@ -4064,6 +4461,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -4105,6 +4503,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -4132,6 +4531,7 @@ mod tests {
                 Ok(())
             }
         }
+        impl TraceSinkLifecycle for FailingWriter {}
         let config = configuration(None);
         let context = context_for(&config);
         let mut planner = ObservePlanner::new(&config).unwrap();
@@ -4153,6 +4553,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -4235,6 +4636,7 @@ mod tests {
             &mut NeverSleeper,
             &mut NeverCancellation,
             &mut NeverSignalSource,
+            &mut AlwaysHeldInhibitor,
             &mut NeverConfigReloadReader,
             &mut RecordingLogSink::default(),
             &mut Vec::new(),
@@ -4284,6 +4686,7 @@ mod tests {
             &mut NeverSleeper,
             &mut NeverCancellation,
             &mut NeverSignalSource,
+            &mut AlwaysHeldInhibitor,
             &mut NeverConfigReloadReader,
             &mut RecordingLogSink::default(),
             &mut output,
@@ -4304,6 +4707,7 @@ mod tests {
             &mut NeverSleeper,
             &mut NeverCancellation,
             &mut NeverSignalSource,
+            &mut AlwaysHeldInhibitor,
             &mut NeverConfigReloadReader,
             &mut RecordingLogSink::default(),
             &mut output,
@@ -4324,6 +4728,7 @@ mod tests {
             &mut NeverSleeper,
             &mut NeverCancellation,
             &mut NeverSignalSource,
+            &mut AlwaysHeldInhibitor,
             &mut NeverConfigReloadReader,
             &mut RecordingLogSink::default(),
             &mut output,
@@ -4345,6 +4750,7 @@ mod tests {
             &mut FakeSleeper::default(),
             &mut FakeCancellation::new([true]),
             &mut FakeSignalSource::new([None]),
+            &mut AlwaysHeldInhibitor,
             &mut FakeConfigReloadReader::new([]),
             &mut log,
             &mut output,
@@ -4388,6 +4794,7 @@ mod tests {
             &mut FakeSleeper::default(),
             &mut FakeCancellation::new([true]),
             &mut FakeSignalSource::new([None]),
+            &mut AlwaysHeldInhibitor,
             &mut FakeConfigReloadReader::new([]),
             &mut RecordingLogSink::default(),
             &mut output,
@@ -4439,12 +4846,233 @@ mod tests {
             &mut NeverSleeper,
             &mut NeverCancellation,
             &mut NeverSignalSource,
+            &mut AlwaysHeldInhibitor,
             &mut NeverConfigReloadReader,
             &mut RecordingLogSink::default(),
             &mut output,
         );
         assert_eq!(code, ExitCode::PolicyRefusal);
         std::fs::remove_file(&output_path).ok();
+        std::fs::remove_dir(&dir).ok();
+    }
+
+    #[test]
+    fn observe_cli_record_rotates_to_owner_only_resume_segments_across_suspends() {
+        let sequence = NEXT_DAEMON_CLI_FIXTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "framework-fan-daemon-cli-{}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).expect("fixture directory");
+        let output_path = dir.join("trace.jsonl");
+        let output_arg = output_path.to_str().expect("utf8 path").to_owned();
+        let resume_1 = dir.join("trace.jsonl.resume-1");
+        let resume_2 = dir.join("trace.jsonl.resume-2");
+
+        let mut output = Vec::new();
+        let code = observe::run_cli(
+            [
+                "--config",
+                "cfg.toml",
+                "--observe",
+                "--foreground",
+                "--record",
+                &output_arg,
+            ],
+            |_: &str| Ok(config_source(None)),
+            &policy(),
+            || Ok(identity()),
+            &mut FakeTelemetrySource::new([
+                Ok(valid_sample(0, 0)),
+                Ok(valid_sample(1, 11)),
+                Ok(valid_sample(2, 12)),
+            ]),
+            &mut FakeScheduleClock {
+                values: [
+                    Ok(time(0)),
+                    Ok(time(0)),
+                    Ok(MonotonicTime::new(Duration::from_millis(10_500))),
+                    Ok(MonotonicTime::new(Duration::from_millis(10_600))),
+                    Ok(MonotonicTime::new(Duration::from_millis(20_500))),
+                    Ok(MonotonicTime::new(Duration::from_millis(20_600))),
+                ]
+                .into(),
+                order: None,
+            },
+            &mut FakeSleeper::default(),
+            &mut FakeCancellation::new([]),
+            &mut FakeSignalSource::new([
+                None,
+                Some(Signal::SleepEntering),
+                Some(Signal::SleepLeft),
+                None,
+                Some(Signal::SleepEntering),
+                Some(Signal::SleepLeft),
+                None,
+                Some(Signal::Terminate),
+            ]),
+            &mut AlwaysHeldInhibitor,
+            &mut FakeConfigReloadReader::new([]),
+            &mut RecordingLogSink::default(),
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::Success);
+
+        // The base file ends exactly at the first quiesced tick boundary;
+        // each resume rotated to its own owner-only `.resume-N` segment
+        // beginning with a fresh metadata header (each post-resume tick is
+        // degraded -- fresh valid-sample dwell -- so it records no
+        // proposal), keeping every segment independently replayable.
+        let base = decode(&std::fs::read(&output_path).expect("base trace"));
+        assert_eq!(base.len(), 4);
+        assert!(matches!(base[0], TraceRecord::Metadata(_)));
+        assert!(matches!(base[3], TraceRecord::ProposedAction(_)));
+        for segment_path in [&resume_1, &resume_2] {
+            let records = decode(&std::fs::read(segment_path).expect("resume segment"));
+            assert_eq!(records.len(), 3, "{}", segment_path.display());
+            assert!(matches!(records[0], TraceRecord::Metadata(_)));
+            assert!(matches!(records[1], TraceRecord::Sample(_)));
+            assert!(matches!(records[2], TraceRecord::Decision(_)));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(segment_path)
+                    .expect("metadata")
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o600, "{}", segment_path.display());
+            }
+        }
+
+        std::fs::remove_file(&output_path).ok();
+        std::fs::remove_file(&resume_1).ok();
+        std::fs::remove_file(&resume_2).ok();
+        std::fs::remove_dir(&dir).ok();
+    }
+
+    #[test]
+    fn observe_cli_record_never_overwrites_an_existing_resume_segment() {
+        let sequence = NEXT_DAEMON_CLI_FIXTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "framework-fan-daemon-cli-{}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).expect("fixture directory");
+        let output_path = dir.join("trace.jsonl");
+        let output_arg = output_path.to_str().expect("utf8 path").to_owned();
+        let resume_1 = dir.join("trace.jsonl.resume-1");
+        std::fs::write(&resume_1, b"existing").expect("pre-existing segment");
+
+        let mut output = Vec::new();
+        let code = observe::run_cli(
+            [
+                "--config",
+                "cfg.toml",
+                "--observe",
+                "--foreground",
+                "--record",
+                &output_arg,
+            ],
+            |_: &str| Ok(config_source(None)),
+            &policy(),
+            || Ok(identity()),
+            &mut FakeTelemetrySource::new([Ok(valid_sample(0, 0))]),
+            &mut FakeScheduleClock::new([0, 0]),
+            &mut FakeSleeper::default(),
+            &mut FakeCancellation::new([]),
+            &mut FakeSignalSource::new([
+                None,
+                Some(Signal::SleepEntering),
+                Some(Signal::SleepLeft),
+            ]),
+            &mut AlwaysHeldInhibitor,
+            &mut FakeConfigReloadReader::new([]),
+            &mut RecordingLogSink::default(),
+            &mut output,
+        );
+        // "Never silently overwrite or produce ambiguous trace chronology"
+        // (Slice 4.5.3): a leftover segment from some earlier run is a
+        // structured transport failure, not a clobber.
+        assert_eq!(code, ExitCode::Transport);
+        assert_eq!(
+            std::fs::read(&resume_1).expect("pre-existing segment intact"),
+            b"existing"
+        );
+        let base = decode(&std::fs::read(&output_path).expect("base trace"));
+        assert_eq!(base.len(), 4);
+
+        std::fs::remove_file(&output_path).ok();
+        std::fs::remove_file(&resume_1).ok();
+        std::fs::remove_dir(&dir).ok();
+    }
+
+    #[test]
+    fn discard_sink_lifecycle_is_a_no_op_barrier_that_continues_in_place() {
+        // The no-`--record` daemon keeps a discard sink across suspend:
+        // its quiesce barrier has nothing to persist and resume never
+        // rotates -- the exact production shape of the Slice 4.5.4
+        // "observe without --record" first live attempt.
+        let mut sink = observe::open_sink(None).expect("discard sink");
+        assert!(matches!(sink.quiesce(), Ok(())));
+        assert!(matches!(
+            sink.begin_resume_segment(),
+            Ok(ResumeSegment::Continued)
+        ));
+    }
+
+    #[test]
+    fn resume_segment_open_failure_surfaces_the_real_io_error_kind() {
+        let sequence = NEXT_DAEMON_CLI_FIXTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "framework-fan-daemon-cli-{}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).expect("fixture directory");
+        let output_path = dir.join("trace.jsonl");
+        let mut sink =
+            observe::open_sink(Some(output_path.to_str().expect("utf8 path"))).expect("file sink");
+
+        // A rotation refused for a reason other than "segment already
+        // exists" (here: the directory became unwritable) keeps its real
+        // io kind, distinct from the `AlreadyExists` mapping the
+        // `observe_cli_record_never_overwrites_an_existing_resume_segment`
+        // test pins end to end.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500))
+                .expect("read-only directory");
+            let error = sink.begin_resume_segment().expect_err("open must fail");
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .expect("restore permissions");
+        }
+
+        std::fs::remove_file(&output_path).ok();
+        std::fs::remove_dir(&dir).ok();
+    }
+
+    #[test]
+    fn file_reload_reader_returns_the_config_bytes_or_the_underlying_io_error() {
+        let sequence = NEXT_DAEMON_CLI_FIXTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "framework-fan-daemon-cli-{}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).expect("fixture directory");
+        let config_path = dir.join("config.toml");
+        std::fs::write(&config_path, "contents\n").expect("config file");
+
+        let mut reader = observe::FileReloadReader {
+            path: config_path.to_str().expect("utf8 path").to_owned(),
+        };
+        assert_eq!(reader.read().expect("existing file"), "contents\n");
+
+        std::fs::remove_file(&config_path).expect("remove config");
+        assert_eq!(
+            reader.read().expect_err("missing file").kind(),
+            io::ErrorKind::NotFound
+        );
         std::fs::remove_dir(&dir).ok();
     }
 
@@ -4768,6 +5396,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -5104,6 +5733,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -5183,6 +5813,7 @@ mod tests {
                 &mut sleeper,
                 &mut cancellation,
                 &mut signals,
+                &mut AlwaysHeldInhibitor,
                 &mut reload,
                 &mut log,
                 &mut sink,
@@ -5240,6 +5871,7 @@ mod tests {
                 &mut sleeper,
                 &mut cancellation,
                 &mut signals,
+                &mut AlwaysHeldInhibitor,
                 &mut reload,
                 &mut log,
                 &mut sink,
@@ -5296,6 +5928,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -5337,6 +5970,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -5411,6 +6045,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -5497,6 +6132,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -5555,6 +6191,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -5613,6 +6250,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -5662,6 +6300,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -5710,6 +6349,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -5760,6 +6400,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -5802,6 +6443,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -5844,6 +6486,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -5891,6 +6534,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -5940,6 +6584,13 @@ mod tests {
             })
             .to_string(),
             "cannot acquire the mutation lock: the mutation lock is held by process 42"
+        );
+        assert_eq!(
+            DaemonError::SleepCoordination(SleepInhibitorError {
+                detail: "sleep hook unavailable".to_owned()
+            })
+            .to_string(),
+            "cannot acquire the sleep-delay inhibitor: sleep hook unavailable"
         );
     }
 
@@ -6005,6 +6656,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -6058,6 +6710,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -6180,6 +6833,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -6246,6 +6900,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -6307,6 +6962,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -6360,6 +7016,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -6399,6 +7056,7 @@ mod tests {
                 Ok(())
             }
         }
+        impl TraceSinkLifecycle for FailAfterWriter {}
         let config = configuration(None);
         let context = context_for(&config);
         let mut planner = ObservePlanner::new(&config).unwrap();
@@ -6423,6 +7081,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -6471,6 +7130,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -6528,6 +7188,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -6598,6 +7259,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -6668,6 +7330,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -6850,6 +7513,12 @@ mod tests {
             ))),
             ExitCode::Transport
         );
+        assert_eq!(
+            observe::daemon_error_code(&DaemonError::SleepCoordination(SleepInhibitorError {
+                detail: "sleep hook unavailable".to_owned()
+            })),
+            ExitCode::Transport
+        );
     }
 
     /// A writer that always fails every write with a caller-chosen
@@ -6866,6 +7535,7 @@ mod tests {
             Ok(())
         }
     }
+    impl TraceSinkLifecycle for ExactFailingWriter {}
 
     #[test]
     fn write_text_or_exit_reports_broken_pipe_as_success_and_other_errors_as_presentation() {
@@ -6910,6 +7580,7 @@ mod tests {
             &mut NeverSleeper,
             &mut NeverCancellation,
             &mut NeverSignalSource,
+            &mut AlwaysHeldInhibitor,
             &mut NeverConfigReloadReader,
             &mut RecordingLogSink::default(),
             &mut ExactFailingWriter(io::ErrorKind::BrokenPipe),
@@ -6937,6 +7608,7 @@ mod tests {
             &mut NeverSleeper,
             &mut NeverCancellation,
             &mut NeverSignalSource,
+            &mut AlwaysHeldInhibitor,
             &mut NeverConfigReloadReader,
             &mut RecordingLogSink::default(),
             &mut output,
@@ -6957,6 +7629,7 @@ mod tests {
             &mut NeverSleeper,
             &mut NeverCancellation,
             &mut NeverSignalSource,
+            &mut AlwaysHeldInhibitor,
             &mut NeverConfigReloadReader,
             &mut RecordingLogSink::default(),
             &mut output,
@@ -6974,6 +7647,7 @@ mod tests {
             &mut NeverSleeper,
             &mut NeverCancellation,
             &mut NeverSignalSource,
+            &mut AlwaysHeldInhibitor,
             &mut NeverConfigReloadReader,
             &mut RecordingLogSink::default(),
             &mut output,
@@ -7000,6 +7674,7 @@ mod tests {
             &mut FakeSleeper::default(),
             &mut FakeCancellation::new([false]),
             &mut FakeSignalSource::new([Some(Signal::Terminate)]),
+            &mut AlwaysHeldInhibitor,
             &mut FakeConfigReloadReader::new([]),
             &mut log,
             &mut output,
@@ -7036,6 +7711,7 @@ mod tests {
             &mut NeverSleeper,
             &mut NeverCancellation,
             &mut NeverSignalSource,
+            &mut AlwaysHeldInhibitor,
             &mut NeverConfigReloadReader,
             &mut RecordingLogSink::default(),
             &mut output,
@@ -7064,6 +7740,7 @@ mod tests {
             &mut FakeSleeper::default(),
             &mut FakeCancellation::new([false]),
             &mut FakeSignalSource::new([None]),
+            &mut AlwaysHeldInhibitor,
             &mut FakeConfigReloadReader::new([]),
             &mut RecordingLogSink::default(),
             &mut output,
@@ -7116,6 +7793,7 @@ mod tests {
             &mut NeverSleeper,
             &mut NeverCancellation,
             &mut NeverSignalSource,
+            &mut AlwaysHeldInhibitor,
             &mut NeverConfigReloadReader,
             &mut RecordingLogSink::default(),
             &mut Vec::new(),
@@ -7193,6 +7871,7 @@ mod tests {
             &mut NeverSleeper,
             &mut NeverCancellation,
             &mut NeverSignalSource,
+            &mut AlwaysHeldInhibitor,
             &mut NeverConfigReloadReader,
             &mut RecordingLogSink::default(),
             &mut Vec::new(),
@@ -7340,6 +8019,7 @@ mod tests {
             &mut NeverSleeper,
             &mut NeverCancellation,
             &mut NeverSignalSource,
+            &mut AlwaysHeldInhibitor,
             &mut NeverConfigReloadReader,
             &mut RecordingLogSink::default(),
             &mut output,
@@ -7425,6 +8105,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut output,
@@ -7509,6 +8190,12 @@ mod tests {
             )),
             ExitCode::LockContention
         );
+        assert_eq!(
+            mutating::daemon_error_code(&DaemonError::SleepCoordination(SleepInhibitorError {
+                detail: "sleep hook unavailable".to_owned()
+            })),
+            ExitCode::Transport
+        );
     }
 
     #[test]
@@ -7555,6 +8242,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut output,
@@ -7598,6 +8286,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut output,
@@ -7647,6 +8336,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -7756,6 +8446,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -7879,6 +8570,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -7945,6 +8637,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -7986,6 +8679,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -8032,6 +8726,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -8092,6 +8787,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -8148,6 +8844,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -8205,6 +8902,7 @@ mod tests {
                 &mut sleeper,
                 &mut cancellation,
                 &mut signals,
+                &mut AlwaysHeldInhibitor,
                 &mut reload,
                 &mut log,
                 &mut sink,
@@ -8236,6 +8934,7 @@ mod tests {
                 &mut sleeper,
                 &mut cancellation,
                 &mut signals,
+                &mut AlwaysHeldInhibitor,
                 &mut reload,
                 &mut log,
                 &mut sink,
@@ -8269,6 +8968,7 @@ mod tests {
                 &mut sleeper,
                 &mut cancellation,
                 &mut signals,
+                &mut AlwaysHeldInhibitor,
                 &mut reload,
                 &mut log,
                 &mut sink,
@@ -8309,6 +9009,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -8338,6 +9039,7 @@ mod tests {
                 }
             }
         }
+        impl TraceSinkLifecycle for SecondFlushFails {}
 
         let config = configuration(None);
         let context = context_for(&config);
@@ -8360,6 +9062,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -8412,6 +9115,7 @@ mod tests {
             &mut sleeper,
             &mut cancellation,
             &mut signals,
+            &mut AlwaysHeldInhibitor,
             &mut reload,
             &mut log,
             &mut sink,
@@ -8448,5 +9152,382 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    // ---- sleep coordination: inhibitor + trace-sink lifecycle (4.5.3A) --
+
+    #[test]
+    fn sleep_inhibitor_is_held_before_any_write_released_after_the_quiesce_barrier_and_reacquired_on_resume()
+     {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let order: OrderLog = Rc::new(RefCell::new(Vec::new()));
+        let mut telemetry =
+            FakeTelemetrySource::new([Ok(valid_sample(0, 0)), Ok(valid_sample(1, 11))])
+                .with_order(order.clone());
+        let mut clock = FakeScheduleClock {
+            values: [
+                Ok(time(0)),
+                Ok(time(0)),
+                Ok(MonotonicTime::new(Duration::from_millis(10_500))),
+                Ok(MonotonicTime::new(Duration::from_millis(10_600))),
+            ]
+            .into(),
+            order: None,
+        };
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([]);
+        let mut signals = FakeSignalSource::new([
+            None,
+            Some(Signal::SleepEntering),
+            Some(Signal::SleepLeft),
+            None,
+            Some(Signal::Terminate),
+        ]);
+        let mut inhibitor = FakeSleepInhibitor::new([Ok(()), Ok(())]).with_order(order.clone());
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = FakeLifecycleSink::new().with_order(order.clone());
+
+        let outcome = observe::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut inhibitor,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Terminated));
+
+        // Exactly one suspend: acquired at startup and once more on
+        // resume, released exactly once, quiesced exactly once, resume
+        // segment consulted exactly once (`Continued` keeps one segment).
+        assert_eq!(inhibitor.acquire_calls, 2);
+        assert_eq!(inhibitor.release_calls, 1);
+        assert_eq!(sink.quiesce_calls, 1);
+        assert_eq!(sink.resume_calls, 1);
+        assert_eq!(sink.segments.len(), 1);
+
+        // The startup acquisition precedes every other seam call --
+        // including the metadata write -- mirroring the mutation lock's
+        // own "no write of any kind before it is held" startup precedent.
+        let sequence = order.borrow().clone();
+        assert_eq!(
+            sequence.first().map(String::as_str),
+            Some("inhibitor_acquire")
+        );
+
+        // The full lifecycle protocol, in order: quiesce barrier strictly
+        // before release (sleep can never proceed past an unquiesced
+        // trace), and on resume: telemetry reinitialization, then
+        // re-acquisition, then the segment decision -- all strictly before
+        // the first post-resume sample.
+        let lifecycle: Vec<&str> = sequence
+            .iter()
+            .map(String::as_str)
+            .filter(|label| {
+                matches!(
+                    *label,
+                    "inhibitor_acquire"
+                        | "inhibitor_release"
+                        | "sink_quiesce"
+                        | "sink_begin_resume_segment"
+                        | "reinitialize"
+                        | "sample"
+                )
+            })
+            .collect();
+        assert_eq!(
+            lifecycle,
+            [
+                "inhibitor_acquire",
+                "sample",
+                "sink_quiesce",
+                "inhibitor_release",
+                "reinitialize",
+                "inhibitor_acquire",
+                "sink_begin_resume_segment",
+                "sample",
+            ]
+        );
+    }
+
+    #[test]
+    fn startup_sleep_inhibitor_failure_fails_closed_before_any_record_log_or_sample() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([]);
+        let mut clock = FakeScheduleClock::new([]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([]);
+        let mut signals = FakeSignalSource::new([]);
+        let mut inhibitor = FakeSleepInhibitor::new([Err(SleepInhibitorError {
+            detail: "sleep hook unavailable".to_owned(),
+        })]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = FakeLifecycleSink::new();
+
+        let outcome = observe::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut inhibitor,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(
+            outcome,
+            Err(DaemonError::SleepCoordination(SleepInhibitorError {
+                detail: "sleep hook unavailable".to_owned()
+            }))
+        );
+        // Fails closed before anything else: no trace bytes (not even
+        // metadata), no log events, no sample, and nothing to release.
+        assert_eq!(sink.segments, [Vec::<u8>::new()]);
+        assert!(log.events.is_empty());
+        assert!(telemetry.epochs.is_empty());
+        assert_eq!(inhibitor.release_calls, 0);
+    }
+
+    #[test]
+    fn resume_inhibitor_reacquisition_failure_fails_closed_with_a_trailing_error_record() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([0, 0]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([]);
+        let mut signals =
+            FakeSignalSource::new([None, Some(Signal::SleepEntering), Some(Signal::SleepLeft)]);
+        let mut inhibitor = FakeSleepInhibitor::new([
+            Ok(()),
+            Err(SleepInhibitorError {
+                detail: "sleep hook lost".to_owned(),
+            }),
+        ]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = FakeLifecycleSink::new();
+
+        let outcome = observe::run_daemon(
+            context.clone(),
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut inhibitor,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(
+            outcome,
+            Err(DaemonError::SleepCoordination(SleepInhibitorError {
+                detail: "sleep hook lost".to_owned()
+            }))
+        );
+
+        // The pre-suspend records survive and the run ends with a
+        // structured trailing error record; the resume never got far
+        // enough to consult the segment decision or sample again.
+        let records = decode(&sink.segments[0]);
+        let Some(TraceRecord::Error(error)) = records.last() else {
+            panic!("expected a trailing error record: {records:?}");
+        };
+        assert_eq!(error.context, context);
+        assert_eq!(error.category, "sleep_coordination");
+        assert_eq!(telemetry.epochs.len(), 1);
+        assert_eq!(telemetry.reinitialize_calls, 1);
+        assert_eq!(sink.resume_calls, 0);
+        assert_eq!(inhibitor.acquire_calls, 2);
+        assert_eq!(inhibitor.release_calls, 1);
+
+        // Quiesced, but never resumed.
+        let tags: Vec<&str> = log.events.iter().map(log_event_tag).collect();
+        assert_eq!(
+            tags,
+            [
+                "PlatformVerified",
+                "ProfileTransition",
+                "ThermalConfiguration",
+                "SleepQuiesced",
+            ]
+        );
+    }
+
+    #[test]
+    fn quiesce_barrier_failure_stops_before_releasing_the_inhibitor() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([0, 0]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([]);
+        let mut signals = FakeSignalSource::new([None, Some(Signal::SleepEntering)]);
+        let mut inhibitor = FakeSleepInhibitor::new([Ok(())]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = FakeLifecycleSink::new()
+            .with_quiesce_results([Err(io::Error::from(io::ErrorKind::WriteZero))]);
+
+        let outcome = observe::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut inhibitor,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Err(DaemonError::Sink(io::ErrorKind::WriteZero)));
+
+        // The daemon must never hand the system to sleep with unpersisted
+        // evidence: a failed durability barrier stops the run while the
+        // inhibitor is still held, and `SleepQuiesced` is never logged.
+        assert_eq!(inhibitor.release_calls, 0);
+        let tags: Vec<&str> = log.events.iter().map(log_event_tag).collect();
+        assert_eq!(
+            tags,
+            [
+                "PlatformVerified",
+                "ProfileTransition",
+                "ThermalConfiguration"
+            ]
+        );
+    }
+
+    #[test]
+    fn resume_rotation_starts_a_new_segment_with_a_fresh_metadata_header() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry =
+            FakeTelemetrySource::new([Ok(valid_sample(0, 0)), Ok(valid_sample(1, 11))]);
+        let mut clock = FakeScheduleClock {
+            values: [
+                Ok(time(0)),
+                Ok(time(0)),
+                Ok(MonotonicTime::new(Duration::from_millis(10_500))),
+                Ok(MonotonicTime::new(Duration::from_millis(10_600))),
+            ]
+            .into(),
+            order: None,
+        };
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([]);
+        let mut signals = FakeSignalSource::new([
+            None,
+            Some(Signal::SleepEntering),
+            Some(Signal::SleepLeft),
+            None,
+            Some(Signal::Terminate),
+        ]);
+        let mut inhibitor = FakeSleepInhibitor::new([Ok(()), Ok(())]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = FakeLifecycleSink::new().with_resume_results([Ok(ResumeSegment::Rotated)]);
+
+        let outcome = observe::run_daemon(
+            context.clone(),
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut inhibitor,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Terminated));
+
+        // The pre-suspend segment ends exactly at the quiesced tick
+        // boundary -- no metadata is ever appended mid-stream, which is
+        // what `crate::replay` would reject.
+        assert_eq!(sink.segments.len(), 2);
+        let first = decode(&sink.segments[0]);
+        assert_eq!(first.len(), 4);
+        assert!(matches!(first[0], TraceRecord::Metadata(_)));
+        assert!(matches!(first[1], TraceRecord::Sample(_)));
+        assert!(matches!(first[2], TraceRecord::Decision(_)));
+        assert!(matches!(first[3], TraceRecord::ProposedAction(_)));
+
+        // The rotated segment is independently replayable: it begins with
+        // its own fresh metadata header before any post-resume record
+        // (the first post-resume tick is degraded, so no proposal).
+        let second = decode(&sink.segments[1]);
+        assert_eq!(second.first(), Some(&TraceRecord::Metadata(context)));
+        assert_eq!(second.len(), 3);
+        assert!(matches!(second[1], TraceRecord::Sample(_)));
+        assert!(matches!(second[2], TraceRecord::Decision(_)));
+    }
+
+    #[test]
+    fn resume_segment_begin_failure_fails_closed_without_touching_the_unknown_sink() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([0, 0]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([]);
+        let mut signals =
+            FakeSignalSource::new([None, Some(Signal::SleepEntering), Some(Signal::SleepLeft)]);
+        let mut inhibitor = FakeSleepInhibitor::new([Ok(()), Ok(())]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = FakeLifecycleSink::new()
+            .with_resume_results([Err(io::Error::from(io::ErrorKind::Other))]);
+
+        let outcome = observe::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut inhibitor,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Err(DaemonError::Sink(io::ErrorKind::Other)));
+
+        // A sink whose post-resume state is unknown gets no further write
+        // of any kind -- not even a trailing error record -- and no
+        // post-resume sample happens.
+        let records = decode(&sink.segments[0]);
+        assert_eq!(records.len(), 4);
+        assert!(!records.iter().any(|r| matches!(r, TraceRecord::Error(_))));
+        assert_eq!(telemetry.epochs.len(), 1);
     }
 }

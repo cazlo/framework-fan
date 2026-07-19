@@ -350,43 +350,134 @@ Checkpoint: `test: isolate suspend-sensitive host readers`
 
 Red tests:
 
-- [ ] Model logind `PrepareForSleep(true/false)` and a suspend delay-inhibitor
+- [x] Model logind `PrepareForSleep(true/false)` and a suspend delay-inhibitor
   lifetime through injected traits/fakes.
-- [ ] Test repeated and reordered notifications, notification-source failure,
+- [x] Test repeated and reordered notifications, notification-source failure,
   inhibitor acquisition/loss, shutdown while suspended, and resume without a
   preceding suspend notification.
-- [ ] Test both discard and file trace sinks. Decide and test whether a recorded
+- [x] Test both discard and file trace sinks. Decide and test whether a recorded
   run closes permanently, securely appends, or rotates to a new owner-only
   segment across resume; never silently overwrite or produce ambiguous trace
   chronology.
-- [ ] Test that mutating mode suppresses every executor call while quiescing or
+- [x] Test that mutating mode suppresses every executor call while quiescing or
   suspended.
-- [ ] Test the first post-resume sample as a new telemetry epoch with CPU rate
+- [x] Test the first post-resume sample as a new telemetry epoch with CPU rate
   history and policy dwell reset; require fresh valid-sample dwell before any
   mutating proposal.
-- [ ] Test that the fixed one-second scheduler resumes from a new current
+- [x] Test that the fixed one-second scheduler resumes from a new current
   deadline with no catch-up burst.
 
 Green/refactor:
 
-- [ ] Choose the smallest auditable Linux sleep-notification adapter. Record the
+- [x] Choose the smallest auditable Linux sleep-notification adapter. Record the
   standard-library/local-FFI/runtime-dependency decision, transitive impact,
   license, unsafe boundary, and failure behavior before adding it.
-- [ ] Acquire the delay inhibitor before steady-state sampling. On
+- [x] Acquire the delay inhibitor before steady-state sampling. On
   `PrepareForSleep(true)`, stop admission of new ticks, finish the current safe
   unit, quiesce telemetry/trace resources, then release the inhibitor so sleep
   may proceed.
-- [ ] On `PrepareForSleep(false)`, rediscover live telemetry roots/devices,
+- [x] On `PrepareForSleep(false)`, rediscover live telemetry roots/devices,
   rebuild sampler history and scheduling origin, reset policy dwell, and resume
   only after the lifecycle is internally consistent.
-- [ ] Integrate real SIGTERM/SIGHUP handling only where required to make this
+- [x] Integrate real SIGTERM/SIGHUP handling only where required to make this
   lifecycle safely stoppable/reloadable. Do not broaden the slice into general
   service hardening.
-- [ ] Fail closed if sleep coordination becomes unavailable: stop or remain
+- [x] Fail closed if sleep coordination becomes unavailable: stop or remain
   quiesced rather than continuing a daemon whose suspend safety cannot be
   guaranteed.
 
 Checkpoint: `fix: quiesce daemon across system sleep`
+
+### Slice 4.5.3 completion evidence — 2026-07-19
+
+The tick-boundary quiesce/resume contract itself (notification reordering,
+repeated `SleepEntering`, `SleepLeft` without a preceding suspend, shutdown
+while suspended, executor suppression, fresh-epoch/dwell/scheduling-origin
+resume) was specified and committed in Slice 4.5.1 (`ce20e4c`); this slice
+added the two remaining halves: the in-runtime coordination seams (4.5.3A)
+and the recorded production delivery adapter (4.5.3B).
+
+**4.5.3A — coordination seams.** `daemon::SleepInhibitor`
+(`acquire`/infallible `release`) is held before any write of any kind at
+startup — mirroring the mutation lock's startup precedent, pinned by an
+order-log test whose first seam call is the acquisition — released exactly
+once per suspend only after the sink's quiesce barrier succeeds, and
+re-acquired during resume (after telemetry reinitialization, before the
+segment decision and any post-resume record). Both acquisition points fail
+closed as the new `DaemonError::SleepCoordination` (exit `Transport` in
+both modes; startup failure writes nothing at all, resume failure appends a
+trailing `sleep_coordination` error record). `daemon::TraceSinkLifecycle`
+extends the sink seam with `quiesce()` (default: flush) and
+`begin_resume_segment()` (default: continue in place); a quiesce-barrier
+failure stops the run *before* the inhibitor is released — the daemon never
+hands the system to sleep with unpersisted evidence — and a failed segment
+begin stops without touching the unknown sink again. **Trace-across-resume
+decision (checklist item 3): rotate.** `crate::replay` rejects a mid-stream
+metadata record (`UnexpectedMetadata`), so the `--record` file sink rotates
+each resume to `OUTPUT.jsonl.resume-N` via the same owner-only,
+refuse-to-overwrite opener as the base file (`0600` verified on disk;
+pre-existing segment ⇒ structured stop, pre-existing bytes untouched; other
+open failures keep their real io kind), writing a fresh metadata header so
+every segment is independently replayable; quiesce on the file sink is a
+real durability barrier (`File::sync_all`, excluded from mutation testing
+like the existing `TraceSink>::flush` — fsync's effect is not observable
+from a userspace unit test — with the rotation logic fully covered).
+Retroactive red verification (the run-loop wiring predates its tests):
+swallowing the startup acquire, deleting the release, and deleting the
+rotated-segment metadata write were each applied temporarily and caught by
+exactly the intended new test.
+
+**4.5.3B — production delivery decision and implementation (checklist
+item 1, recorded before the adapter landed).** Decision: **sleep-ordered
+systemd hook signals + a quiesce-marker handshake**, not a local logind
+D-Bus client. Axes: *implementation class* — local FFI, one hand-declared
+libc symbol (`signal`), no new dependency (a logind client would need
+socket auth, message marshaling, and `SCM_RIGHTS` fd passing for the
+`Inhibit` fd — a large unsafe/parsing surface; a D-Bus crate would break
+the zero-dependency rule); *transitive impact* — none; *license* — no new
+code ingested; *unsafe boundary* — `crate::signal::install` only
+(`#[cfg(all(not(test), linux, x86_64))]`, arch-gated because signal
+numbers are arch-specific), handler bodies are single atomic stores,
+everything behavioral (coalesced-flag drain in priority order Terminate →
+SleepEntering → SleepLeft → ReloadConfig, marker semantics, error mapping)
+is safe, tested Rust; *failure behavior* — `SIG_ERR` at install and any
+unclearable marker fail closed at startup, while a dead/wedged daemon
+delays sleep only until the hook's bounded timeout (sleep always remains
+possible; an unquiesced daemon is the pre-4.5 status quo, never worse).
+`signal(2)` over `sigaction(2)` avoids hand-declaring glibc's
+`struct sigaction`/`sigset_t` layouts; the daemon needs neither custom
+masks nor `SA_RESETHAND`. The `SleepInhibitor` is realized as
+`crate::signal::QuiesceMarker`: the daemon clears
+`$XDG_RUNTIME_DIR/framework-fand.quiesced` while running (startup and
+resume, also removing stale markers from crashed runs) and sets it once
+quiesced. Real `SIGTERM`/`SIGHUP` landed as part of the same installer
+(checklist item 4's "only where required"): both production wrappers now
+wire the installed source plus a real `--config` re-reading
+`FileReloadReader`, so the daemon is genuinely stoppable/reloadable;
+`ProcessCancellation` stays inert per its own updated doc note. Observe's
+wrapper now resolves `XDG_RUNTIME_DIR` (marker location — previously only
+mutating needed it) and is arch-gated like mutating's.
+
+**Hook-unit deferral, honestly recorded:** `sleep.target` exists only in
+the *system* manager, and the user-vs-system service decision is Phase 5
+Slice 5.1's pending call (`docs/deployment-decision.md`), so the sleep-hook
+unit file ships with that integration, not this slice. The protocol the
+unit must implement is fixed here: before sleep, send `SIGUSR1` to the
+daemon, then wait — bounded, ≥ 3 s; signals are observed at tick
+boundaries, worst case one full one-second interval, plus quiesce fsync
+time — for the quiesce marker to appear, then proceed regardless (timeout
+⇒ proceed and log); after resume, send `SIGUSR2`. Slice 4.5.4 live
+attempts do not need the unit: each run sheet scripts the same protocol by
+hand (`kill -USR1 <pid>`, wait for the marker, suspend; `kill -USR2 <pid>`
+after resume), which also keeps the attempt's moving parts minimal.
+
+Gates: `make check` green (878 lib tests; line coverage 98.21 % ≥ 98.2);
+`make mutation-signal` (new target) 11 caught / 3 unviable / 0 missed;
+`make mutation-daemon` re-run over the reshaped runtime loop 57 caught /
+43 unviable / 0 missed. Slice 4.5.1's 13 lifecycle tests all pass
+unchanged through the new seams (the always-succeeding
+`AlwaysHeldInhibitor`/default-lifecycle `Vec<u8>` stand-ins keep every
+pre-4.5.3 spec meaningful).
 
 ## Slice 4.5.4: live read-only isolation and fix validation
 
