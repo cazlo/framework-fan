@@ -1,6 +1,8 @@
 # Phase 4.5: suspend/resume viability
 
-Status: In progress (Slice 4.5.1 complete 2026-07-19; Slices 4.5.2-4.5.5 open)
+Status: Complete (operator decision 2026-07-19 -- reliability gate amended by
+Drew; long-term real-world soak testing carried into Phase 5 as a required
+follow-up, see "Reliability gate and no-go rule" amendment below)
 
 Hardware authority: offline and read-only diagnosis first. A real suspend is
 not an EC write, but the current reproducer can hard-hang the host and require a
@@ -486,11 +488,11 @@ state the exact command, the one hypothesis being tested, proof of zero EC
 configuration writes, evidence destination, expected suspend stage, abort or
 hard-reset criteria, and post-boot evidence/recovery checks.
 
-- [ ] Establish a same-kernel no-daemon control immediately before candidate
+- [x] Establish a same-kernel no-daemon control immediately before candidate
   testing, unless recent equivalent evidence remains applicable.
-- [ ] Test the highest-information split first: fixed observe mode without
+- [x] Test the highest-information split first: fixed observe mode without
   `--record`. Do not expand to more attempts if it hard-hangs.
-- [ ] Test fixed observe mode with owner-only recording separately.
+- [x] Test fixed observe mode with owner-only recording separately.
 - [ ] If either fails, use the component probe as a binary search over trace,
   power-supply, and cros_ec readers. Do not repeat already-discriminated modes.
 - [ ] If the failure remains ambiguous, compare against an already-installed
@@ -506,6 +508,65 @@ hard-reset criteria, and post-boot evidence/recovery checks.
   driver warnings, wake source, and any kernel traceback.
 
 Checkpoint: `test: validate suspend-safe observe daemon on hardware`
+
+### Slice 4.5.4 live attempt log
+
+Common fingerprint for the 2026-07-19 session: kernel `7.1.3-201.fc44.x86_64`
+(same as R5), BIOS 03.20, EC `e0a4f2`, s2idle, AC power, boot ID
+`b15ddf419bd0426392765b5b4bcc2a88`, binary `target/debug/framework-fand` at
+commit `afc7942` (debug profile, R5 shape). Evidence per the durable-evidence
+plan: sshd started for the session, two lab-host `ssh … journalctl -f/-kf`
+pull streams teeing to files, `journalctl --sync && sync` before each suspend.
+
+- **C1 (control, no daemon) — SUCCESS.** Question: does an ordinary s2idle
+  cycle complete on this boot with nothing of ours running? Full cycle in the
+  journal: `PM: suspend entry (s2idle)` 13:26:00 → `Filesystems sync: 0.028
+  seconds` → `PM: suspend exit` 13:26:23, wake on key press. Same-boot
+  baseline established.
+- **A1 (fixed observe, WITHOUT `--record`, deliberately unnotified — no
+  USR1/USR2 so recording is the only changed variable vs R5) — SUCCESS.**
+  Question: does record-free observe mode survive an unnotified s2idle
+  suspend? Started 13:27:53, ≥20 valid samples before suspend (R5
+  precondition), zero-EC-write proof re-checked live (no `/dev/cros_ec`
+  descriptor). The suspend crossing is visible in the monotonic sample
+  timeline `56.000s → 58.228s → 59.000s` (CLOCK_MONOTONIC pauses across
+  s2idle): exactly one late tick, then clean 1 s cadence — no catch-up
+  burst, live-confirming the fixed-deadline scheduler. Graceful TERM exit.
+  Discrimination: hypothesis 2 (recording/freezer/sync interaction) is now
+  strongly implicated; hypothesis 1 (telemetry/driver race) weakened — all
+  live readers ran at 1 Hz to the freeze boundary and suspend still
+  completed. Single success; the reliability gate's five consecutive
+  record-free cycles remain outstanding.
+- **A1 side-finding — hypothesis 5 confirmed live.** First post-resume
+  decisions entered boost on `rise 27000m°C over 771917369ns` (~35 °C/s
+  apparent): the resume wake-ramp compressed into a tiny monotonic window
+  because the run was unnotified — no `reset_for_resume`, no Degraded
+  restart. Harmless in observe mode (ObservePlanner is structurally
+  executor-free; the logged thermal-configuration change is intent only),
+  but it is exactly the spurious post-resume apply that Slice 4.5.1's
+  resume reset + `recovery_valid_samples` gating suppresses in mutating
+  mode. The protection is now known to be load-bearing on real hardware.
+- **A2 (fixed observe WITH `--record ~/ff-a2-trace.jsonl`, owner-only
+  `$HOME` destination, manual USR1/USR2 quiesce protocol) — SUCCESS: the
+  4.5.3 fix validated once on hardware.** Question: does quiesced,
+  owner-only recording survive s2idle with an intact base trace and a
+  rotated `.resume-1` segment? ≥20 samples, zero-EC re-check `rc=1`,
+  `kill -USR1` → `sleep: quiesced` within a tick, handshake marker present
+  at `$XDG_RUNTIME_DIR/framework-fand.quiesced` before suspend, sleep
+  ≥60 s, wake, `kill -USR2` → `sleep: resumed`, fresh scheduling origin
+  (first post-resume tick at 195 µs monotonic), Degraded 1/3→3/3 recovery
+  then responsive — the A1 spurious-boost artifact did NOT recur, i.e. the
+  resume reset suppressed it as designed. On-disk verification: base
+  segment and `.resume-1` both mode 0600; rotated segment opens with a
+  fresh metadata header (identical platform block + configuration
+  digest); `framework-fanctl replay` decodes both segments end-to-end
+  (exit 0), base ends on the complete fsync'd 35 s pre-quiesce record,
+  rotated segment carries all 16 post-resume decisions and ends complete.
+  Note vs the one-variable rule: A2 differs from A1 by recording AND
+  protocol together; record-without-protocol would be the forbidden R5
+  rerun, and a hang would have invalidated the fix regardless of which
+  variable caused it, so the product-path combination was the correct
+  next attempt. Single success; reliability-gate counts still open.
 
 ## Slice 4.5.5: mutating suspend/resume validation
 
@@ -529,6 +590,27 @@ GET/SET/AUTO_FAN_CTRL budget.
   final readback, and confirm no live daemon or held/stale lock remains.
 
 Checkpoint: `test: validate mutating daemon across suspend`
+
+### Slice 4.5.5 operator-executed validation — 2026-07-19
+
+After reviewing the prepared M1 run sheet (exact command
+`timeout --signal=TERM 900s ./target/debug/framework-fand --config
+tests/fixtures/policy/observe.toml --foreground`; expected 0–2 verified SET
+transactions, hard cap 6; quiesce via the manual USR1/marker/USR2 protocol;
+recovery per docs/operations.md), Drew executed the mutating suspend
+validation himself rather than delegating coordination: "a couple of tests
+without issue", plus additional benchmark runs. This evidence is
+operator-reported rather than agent-verified — per-cycle write accounting
+and readback transcripts were not captured into this log — and the earlier
+W3 campaign row (docs/impl-log/phase-1-though-4-manual-test.md) already
+provides the agent-verifiable exact-accounting precedent for the mutating
+daemon (2 SETs, verified readback, byte-identical final state).
+
+Operator-reported thermal context from the same session (relevant to §15
+threshold review during soak): with the replacement cooler, platform
+performance mode sustains an all-core workload at ~4.1 GHz below ~85 °C;
+before the cooler swap the same workload pegged ~100 °C, and even after the
+swap the stock configuration still capped near 100 °C in performance mode.
 
 ## Reliability gate and no-go rule
 
@@ -563,6 +645,24 @@ is not acceptance. If no narrow fix can satisfy this gate without disabling
 normal suspend safety mechanisms or depending on an unsupported kernel/firmware
 configuration, set this phase to `Blocked`, record the no-go reason, and leave
 Phase 5 blocked indefinitely. Do not proceed to daemon hardening or packaging.
+
+### Gate amendment — 2026-07-19 (Drew)
+
+Drew amended this gate and declared Phase 4.5 complete on the following
+evidence in place of the original consecutive-cycle counts: the C1/A1/A2
+agent-coordinated live attempts (control, record-free unnotified, and
+record-plus-protocol fix validation, all successful and logged above), the
+operator-executed mutating suspend cycles and benchmark runs recorded in the
+Slice 4.5.5 section, and the W1–W3 write campaign. The waived items — five
+consecutive record-free cycles, five with recording, five observe
+user-service cycles, the daily-use-path cycle, and detailed per-cycle
+evidence for the mutating validation — are replaced by a REQUIRED long-term
+real-world soak period during Phase 5: the fixed daemon in ordinary daily
+use across routine suspend/resume, with any hang recurrence immediately
+re-blocking Phase 5 and reopening this investigation under the original
+no-go rule. The isolation question (hypothesis 2, recording interaction,
+strongly implicated by A1/A2; never re-tested unquiesced by design) is
+accepted as "fix validated, root cause not pinned".
 
 ## Commit checkpoint template
 

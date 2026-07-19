@@ -73,15 +73,15 @@ StandardOutput=journal
 StandardError=journal
 
 # KillMode/TimeoutStopSec are left at systemd's defaults
-# (KillMode=control-group, TimeoutStopSec=90s). This daemon has no real
-# SIGTERM handling today (docs/impl-log/phase-4-policy-daemon.md's Slice
-# 4.8/4.9 completion evidence, docs/operations.md's SIGTERM caveat): the
-# process's default disposition terminates it immediately on SIGTERM, so
-# TimeoutStopSec's SIGKILL escalation never actually triggers in
-# practice. This is safe for observe mode specifically -- no write ever
-# needs to complete on the way down, and every trace record is flushed as
-# its own complete line as it is written, so an immediate kill never
-# corrupts an in-progress trace.
+# (KillMode=control-group, TimeoutStopSec=90s). Since Phase 4.5 Slice
+# 4.5.3 (`src/signal.rs`), the production daemon installs real
+# SIGTERM/SIGHUP/SIGUSR1/SIGUSR2 handlers: SIGTERM is a graceful stop
+# observed at the next tick boundary (worst case ~1 s, well inside
+# TimeoutStopSec), SIGHUP is a full-validate configuration reload, and
+# SIGUSR1/SIGUSR2 are the sleep quiesce/resume protocol
+# (docs/operations.md, docs/design.md §21). Even an abrupt kill remains
+# safe in observe mode -- every trace record is flushed as its own
+# complete line as it is written, so no in-progress trace is corrupted.
 #
 # SuccessExitStatus is intentionally left unset: 0 (ExitCode::Success) is
 # the only exit code this daemon ever treats as ordinary success: adding

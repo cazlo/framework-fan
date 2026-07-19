@@ -57,17 +57,15 @@ StandardOutput=journal
 StandardError=journal
 
 # KillMode/TimeoutStopSec are left at systemd's defaults for the identical
-# reason framework-fan-observe.service's own comment records: this binary
-# has no real SIGTERM handling yet (docs/impl-log/phase-4-policy-daemon.md's
-# Slice 4.8/4.9 completion evidence), so the promised stop_behavior =
-# "baseline" graceful-stop apply (docs/operations.md) cannot execute on a
-# real SIGTERM today -- the process's default disposition terminates it
-# immediately instead, and TimeoutStopSec's SIGKILL escalation never
-# triggers. On an unexpected stop the EC keeps the last verified profile
-# (docs/operations.md's own recovery section); `framework-fanctl apply
-# responsive`/`restore` are the documented recovery commands. Real signal
-# handling needs its own unsafe/FFI design decision, deferred to Phase 5
-# (design §23) rather than attempted in this slice.
+# reason framework-fan-observe.service's own comment records: since Phase
+# 4.5 Slice 4.5.3 (`src/signal.rs`) the daemon installs real
+# SIGTERM/SIGHUP/SIGUSR1/SIGUSR2 handlers, so SIGTERM is a graceful stop
+# observed at the next tick boundary (worst case ~1 s) that honors a
+# configured stop_behavior = "baseline" apply before exiting
+# (docs/operations.md). On an abrupt, non-graceful stop the EC keeps the
+# last verified profile (docs/operations.md's own recovery section);
+# `framework-fanctl apply responsive`/`restore` are the documented
+# recovery commands.
 #
 # SuccessExitStatus is intentionally left unset; see
 # framework-fan-observe.service's identical note.

@@ -1,17 +1,22 @@
 # Phase 5: hardened deployment
 
-Status: Blocked
+Status: In progress (unblocked 2026-07-19 by Phase 4.5's completion under
+Drew's gate amendment)
 
 Hardware authority: packaging/unit analysis is offline; starting a mutating
 service requires immediate explicit permission
 
 Design source: `docs/design.md` sections 20–24
 
-Blocker: Phase 4.5 (`phase-4.5-suspend-resume-viability.md`). Two live
-observe-mode runs reproducibly hard-hung this Framework Laptop during s2idle,
-while an intervening no-daemon control suspend succeeded. Service-model,
-permission, packaging, and hardening work must not continue until Phase 4.5
-proves that a continuously running daemon can cross suspend/resume reliably.
+Carried-in requirement from Phase 4.5's gate amendment: a long-term
+real-world soak period — the fixed daemon in ordinary daily use across
+routine suspend/resume — must accumulate during this phase before any final
+release/packaging claim. Any recurrence of the R5 hard hang immediately
+re-blocks this phase and reopens the Phase 4.5 investigation under its
+original no-go rule. (Original blocker, resolved: two live observe-mode runs
+reproducibly hard-hung this laptop during s2idle; Phase 4.5's quiesce fix
+was implemented and live-validated 2026-07-19, `afc7942` plus the live
+attempt log.)
 If Phase 4.5 reaches a no-go result, this phase remains blocked; do not harden or
 package a daemon that is not viable for the laptop's ordinary suspend-heavy use.
 

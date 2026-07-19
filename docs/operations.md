@@ -146,19 +146,23 @@ To view its journal:
 journalctl --user -u framework-fan-observe.service -f
 ```
 
-**`SIGTERM` caveat:** neither unit's daemon has real `SIGTERM`/`SIGHUP`
-handling today (Phase 4 Slice 4.8/4.9's own recorded gap, restated in each
-unit file's comments) -- the process's default signal disposition
-terminates it immediately on `systemctl --user stop`/logout/shutdown, so
-`TimeoutStopSec`'s `SIGKILL` escalation never actually triggers. This is
-safe for the observe unit (no write is ever in flight, and every trace
-record is flushed as a complete line as it is written). For the mutating
-unit, it means the `stop_behavior = "baseline"` graceful-stop apply this
-project fake-tests cannot execute on a real stop today; the EC simply keeps
-the last verified profile, and the "Recovery commands" section above
-applies exactly as it would after a crash. Adding real signal handling
-needs its own `unsafe`/FFI design decision, deferred to Phase 5 (design
-§23) rather than attempted here.
+**Signal handling (since Phase 4.5 Slice 4.5.3):** both production
+invocations install real handlers via `src/signal.rs` (one hand-declared
+`signal(2)` symbol, atomic-flag handlers). `SIGTERM` is a graceful stop
+observed at the next tick boundary (worst case ~1 s): the observe daemon
+closes its trace cleanly, and the mutating daemon honors a configured
+`stop_behavior = "baseline"` apply before exiting. `SIGHUP` performs the
+full-validate configuration reload. `SIGUSR1`/`SIGUSR2` drive the sleep
+quiesce/resume protocol: on `SIGUSR1` the daemon stops sampling, syncs its
+trace to disk, rotates nothing yet, and signals readiness by writing
+`$XDG_RUNTIME_DIR/framework-fand.quiesced`; on `SIGUSR2` it reinitializes
+telemetry, clears the marker, rotates an active `--record` output to an
+owner-only `OUTPUT.jsonl.resume-N` segment, and restarts policy from the
+degraded recovery gate. A sleep hook should send `SIGUSR1`, wait a bounded
+interval (at least 3 s) for the marker, and proceed regardless -- a dead
+daemon can delay sleep only until that timeout, never block it. An abrupt,
+non-graceful kill remains safe: the EC keeps the last verified profile and
+the "Recovery commands" section above applies exactly as after a crash.
 
 Installing, enabling, or starting `framework-fan.service` (the mutating
 unit) is a hardware-write action and requires the same explicit,
