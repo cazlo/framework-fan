@@ -19,6 +19,10 @@ path = "src/bin/framework-fanctl.rs"
 name = "framework-fand"
 path = "src/bin/framework-fand.rs"
 
+[[bin]]
+name = "framework-fan-probe"
+path = "src/bin/framework-fan-probe.rs"
+
 [dependencies]
 
 [features]

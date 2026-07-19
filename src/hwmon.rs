@@ -420,18 +420,7 @@ pub fn read_sample(
     device: &HwmonDevice,
     epoch: SampleEpoch,
 ) -> Result<HwmonSample, HwmonError> {
-    let name_path = Path::new(device.directory()).join("name");
-    let current_name = reader.read_text(&name_path)?;
-    if normalize_line(&current_name) != Some(HWMON_NAME) {
-        return Err(HwmonError::ContradictoryLayout);
-    }
-    if let Err(error) = validate_layout(reader, device.directory()) {
-        if matches!(error, HwmonError::Read { .. }) {
-            return Err(error);
-        }
-        return Err(HwmonError::ContradictoryLayout);
-    }
-
+    revalidate_layout(reader, device)?;
     let temperatures = [
         read_temperature(reader, device.directory(), 1)?,
         read_temperature(reader, device.directory(), 2)?,
@@ -446,6 +435,104 @@ pub fn read_sample(
         fan_actual,
         fan_target,
     })
+}
+
+/// Shared revalidation prelude for every per-sample hwmon read: the device
+/// name and exact label layout are re-checked before any value is accepted,
+/// so a changed device or layout is contradictory rather than silently
+/// reinterpreted (design §13).
+fn revalidate_layout(
+    reader: &dyn RootedFileReader,
+    device: &HwmonDevice,
+) -> Result<(), HwmonError> {
+    let name_path = Path::new(device.directory()).join("name");
+    let current_name = reader.read_text(&name_path)?;
+    if normalize_line(&current_name) != Some(HWMON_NAME) {
+        return Err(HwmonError::ContradictoryLayout);
+    }
+    if let Err(error) = validate_layout(reader, device.directory()) {
+        if matches!(error, HwmonError::Read { .. }) {
+            return Err(error);
+        }
+        return Err(HwmonError::ContradictoryLayout);
+    }
+    Ok(())
+}
+
+/// A diagnostic hwmon sample deliberately missing the EC fan target
+/// (Phase 4.5 Slice 4.5.2): the type has no `fan_target` field at all, so a
+/// caller holding one provably never triggered a `fan1_target` read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HwmonPartialSample {
+    epoch: SampleEpoch,
+    temperatures: [MilliCelsius; 4],
+    fan_actual: Rpm,
+}
+
+impl HwmonPartialSample {
+    #[must_use]
+    pub const fn epoch(self) -> SampleEpoch {
+        self.epoch
+    }
+
+    /// Temperatures ordered by exact EC sensor index 0 through 3.
+    #[must_use]
+    pub const fn temperatures(self) -> [MilliCelsius; 4] {
+        self.temperatures
+    }
+
+    /// Actual fan tachometer reading from `fan1_input`.
+    #[must_use]
+    pub const fn fan_actual(self) -> Rpm {
+        self.fan_actual
+    }
+}
+
+/// [`read_sample`]'s split diagnostic sibling (Phase 4.5 Slice 4.5.2): the
+/// identical name/layout revalidation and temperature/`fan1_input` reads,
+/// but it never opens `fan1_target`. On the target platform the kernel's
+/// `cros_ec` hwmon temperature/tachometer paths read EC shared memory, while
+/// the fan-target path may issue a live EC host command; the Slice 4.5.4
+/// binary search needs each side in isolation.
+///
+/// # Errors
+///
+/// Returns a structured layout, read, syntax, sign, or range failure,
+/// exactly mirroring [`read_sample`].
+pub fn read_sample_without_fan_target(
+    reader: &dyn RootedFileReader,
+    device: &HwmonDevice,
+    epoch: SampleEpoch,
+) -> Result<HwmonPartialSample, HwmonError> {
+    revalidate_layout(reader, device)?;
+    let temperatures = [
+        read_temperature(reader, device.directory(), 1)?,
+        read_temperature(reader, device.directory(), 2)?,
+        read_temperature(reader, device.directory(), 3)?,
+        read_temperature(reader, device.directory(), 4)?,
+    ];
+    let fan_actual = read_rpm(reader, device.directory(), ReadingField::FanActual)?;
+    Ok(HwmonPartialSample {
+        epoch,
+        temperatures,
+        fan_actual,
+    })
+}
+
+/// The other half of the Slice 4.5.2 diagnostic split: the identical
+/// name/layout revalidation, then only the `fan1_target` read -- no
+/// temperature or tachometer file is opened.
+///
+/// # Errors
+///
+/// Returns a structured layout, read, syntax, sign, or range failure,
+/// exactly mirroring [`read_sample`].
+pub fn read_fan_target(
+    reader: &dyn RootedFileReader,
+    device: &HwmonDevice,
+) -> Result<Rpm, HwmonError> {
+    revalidate_layout(reader, device)?;
+    read_rpm(reader, device.directory(), ReadingField::FanTarget)
 }
 
 fn read_temperature(
@@ -1073,6 +1160,147 @@ mod tests {
         assert_eq!(
             io::Error::from(io::ErrorKind::PermissionDenied).kind(),
             io::ErrorKind::PermissionDenied
+        );
+    }
+
+    // ---- Phase 4.5 Slice 4.5.2: split diagnostic reads -------------------
+
+    /// Wraps a reader and records every `read_text` path, so a test can
+    /// prove exactly which host files a read path can touch.
+    struct RecordingReader<'a> {
+        inner: &'a dyn RootedFileReader,
+        reads: std::cell::RefCell<Vec<PathBuf>>,
+    }
+
+    impl<'a> RecordingReader<'a> {
+        fn new(inner: &'a dyn RootedFileReader) -> Self {
+            Self {
+                inner,
+                reads: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+
+        fn reads(&self) -> Vec<String> {
+            let mut reads: Vec<String> = self
+                .reads
+                .borrow()
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect();
+            reads.sort();
+            reads.dedup();
+            reads
+        }
+    }
+
+    impl RootedFileReader for RecordingReader<'_> {
+        fn read_text(&self, path: &Path) -> Result<String, ReadFailure> {
+            self.reads.borrow_mut().push(path.to_owned());
+            self.inner.read_text(path)
+        }
+
+        fn list_names(&self, path: &Path) -> Result<Vec<String>, ReadFailure> {
+            self.inner.list_names(path)
+        }
+    }
+
+    #[test]
+    fn read_sample_without_fan_target_never_touches_the_fan_target_attribute() {
+        let tree = hwmon_tree();
+        let root = SecureRoot::open(tree.root()).unwrap();
+        let device = discover_cros_ec(&root).unwrap();
+        let recording = RecordingReader::new(&root);
+
+        let sample =
+            read_sample_without_fan_target(&recording, &device, SampleEpoch::new(7)).unwrap();
+        assert_eq!(sample.epoch(), SampleEpoch::new(7));
+        assert_eq!(
+            sample.temperatures().map(MilliCelsius::get),
+            [41_000, 52_000, 43_000, 65_000]
+        );
+        assert_eq!(sample.fan_actual(), Rpm::new(3_210));
+
+        // The exact, closed file set: revalidation (name + labels) plus the
+        // four temperature inputs and the tachometer -- and provably never
+        // `fan1_target`.
+        assert_eq!(
+            recording.reads(),
+            [
+                "hwmon19/fan1_input",
+                "hwmon19/name",
+                "hwmon19/temp1_input",
+                "hwmon19/temp1_label",
+                "hwmon19/temp2_input",
+                "hwmon19/temp2_label",
+                "hwmon19/temp3_input",
+                "hwmon19/temp3_label",
+                "hwmon19/temp4_input",
+                "hwmon19/temp4_label",
+            ]
+        );
+    }
+
+    #[test]
+    fn read_fan_target_touches_only_revalidation_and_the_fan_target_attribute() {
+        let tree = hwmon_tree();
+        let root = SecureRoot::open(tree.root()).unwrap();
+        let device = discover_cros_ec(&root).unwrap();
+        let recording = RecordingReader::new(&root);
+
+        assert_eq!(
+            read_fan_target(&recording, &device).unwrap(),
+            Rpm::new(4_426)
+        );
+        // Revalidation (name + labels) plus exactly `fan1_target`: no
+        // temperature input and no tachometer read.
+        assert_eq!(
+            recording.reads(),
+            [
+                "hwmon19/fan1_target",
+                "hwmon19/name",
+                "hwmon19/temp1_label",
+                "hwmon19/temp2_label",
+                "hwmon19/temp3_label",
+                "hwmon19/temp4_label",
+            ]
+        );
+    }
+
+    #[test]
+    fn split_reads_share_read_sample_error_behavior() {
+        // Missing value files map to the same `MissingReading` fields.
+        let tree = hwmon_tree();
+        fs::remove_file(tree.root().join("hwmon19/fan1_target")).unwrap();
+        fs::remove_file(tree.root().join("hwmon19/temp2_input")).unwrap();
+        let root = SecureRoot::open(tree.root()).unwrap();
+        let device = discover_cros_ec(&root).unwrap();
+        assert_eq!(
+            read_fan_target(&root, &device),
+            Err(HwmonError::MissingReading {
+                field: ReadingField::FanTarget
+            })
+        );
+        assert_eq!(
+            read_sample_without_fan_target(&root, &device, SampleEpoch::new(1)),
+            Err(HwmonError::MissingReading {
+                field: ReadingField::Temperature(2)
+            })
+        );
+        // The split without a fan target still succeeds when only the
+        // target file is gone -- the exact isolation the probe needs.
+        tree.write("hwmon19/temp2_input", "52000\n");
+        assert!(read_sample_without_fan_target(&root, &device, SampleEpoch::new(1)).is_ok());
+
+        // A changed device name is contradictory for both split reads,
+        // mirroring `read_sample`.
+        tree.write("hwmon19/name", "acpitz\n");
+        assert_eq!(
+            read_fan_target(&root, &device),
+            Err(HwmonError::ContradictoryLayout)
+        );
+        assert_eq!(
+            read_sample_without_fan_target(&root, &device, SampleEpoch::new(1)),
+            Err(HwmonError::ContradictoryLayout)
         );
     }
 }

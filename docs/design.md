@@ -619,6 +619,29 @@ Slice 4.9's own job and is not implemented by Slice 4.8; the binary refuses
 to run without `--observe` with a structured, distinct exit code rather
 than silently falling through to a not-yet-implemented write path.
 
+**Diagnostic probe binary (added during Phase 4.5 Slice 4.5.2's
+implementation, recorded in
+`docs/impl-log/phase-4.5-suspend-resume-viability.md`):** a third, operator-only
+binary supports the suspend/resume investigation without enlarging the two
+production CLIs:
+
+```text
+framework-fan-probe --mode idle|proc-stat|power|hwmon-no-fan-target|fan-target \
+  [--samples N] [--record OUTPUT.jsonl]
+```
+
+Each mode exercises exactly one of the host readers the daemon's telemetry
+touches (or, for `idle`, none), on the same fixed one-second cadence, with
+trace recording orthogonal so writer activity and telemetry reads vary
+independently; `--record` reuses `framework-fanctl record`'s owner-only,
+refuse-to-overwrite opener. The mode set is closed -- there is deliberately
+no generic path-reader mode -- and the module is structurally read-only (no
+`crate::ec`/`crate::transaction` import; the hwmon split readers
+`read_sample_without_fan_target`/`read_fan_target` carry recording-reader
+tests pinning the exact file set each mode can touch). See the probe
+module's doc comment for why it ships as a checked-in binary rather than a
+feature-gated test target.
+
 Machine-readable output uses versioned schemas. Human-readable output shows
 temperatures in Celsius but includes raw Kelvin values in verbose/debug mode.
 

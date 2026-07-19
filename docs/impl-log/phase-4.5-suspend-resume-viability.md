@@ -277,22 +277,74 @@ no host configuration beyond the already-running sshd.
 
 ## Slice 4.5.2: build a bounded component-isolation probe
 
-- [ ] Provide an operator-only diagnostic path with an explicit closed set of
+- [x] Provide an operator-only diagnostic path with an explicit closed set of
   modes: idle loop, trace-only heartbeat, `/proc/stat` only, power-supply only,
   cros_ec temperatures/fan actual without fan target, and fan target only.
-- [ ] Ensure each mode's source review and tests prove exactly which host paths
+- [x] Ensure each mode's source review and tests prove exactly which host paths
   and kernel attributes it can touch; do not add a generic path reader.
-- [ ] Keep the probe structurally unable to open `/dev/cros_ec` or construct a
+- [x] Keep the probe structurally unable to open `/dev/cros_ec` or construct a
   write-capable transport.
-- [ ] Make trace output optional so recording and telemetry can be varied
+- [x] Make trace output optional so recording and telemetry can be varied
   independently.
-- [ ] Add deterministic fake tests for start, one bounded sample, quiesce, and
+- [x] Add deterministic fake tests for start, one bounded sample, quiesce, and
   exit without requiring a real suspend.
-- [ ] Decide whether the probe belongs in a checked-in diagnostic binary or a
+- [x] Decide whether the probe belongs in a checked-in diagnostic binary or a
   narrowly feature-gated test target. Do not enlarge the public production CLI
   merely for convenience.
 
 Checkpoint: `test: isolate suspend-sensitive host readers`
+
+### Slice 4.5.2 completion evidence — 2026-07-19
+
+- New `src/probe.rs` + `framework-fan-probe` binary (design §16 amendment):
+  `--mode idle|proc-stat|power|hwmon-no-fan-target|fan-target
+  [--samples N] [--record OUTPUT.jsonl]`, fixed one-second cadence on the
+  same `O(1)` fixed-deadline scheduling as `watch`/`record`/the daemon.
+  `--record` is orthogonal to mode: `idle --record` is the trace-only
+  heartbeat (writer active, zero host reads), plain `idle` the pure
+  scheduler loop, so the Slice 4.5.4 matrix can vary writer activity and
+  each telemetry reader independently. `--record` reuses
+  `crate::record::open_record_output` (owner-only, refuse-to-overwrite);
+  a failed reading is per-tick diagnostic data (the run continues), but a
+  failed record write ends the run with a transport error.
+- The hwmon split behind the two hwmon modes is new `crate::hwmon` API:
+  `read_sample_without_fan_target` (returns `HwmonPartialSample`, a type
+  with no fan-target field at all) and `read_fan_target`, both sharing
+  `read_sample`'s exact revalidation prelude (now factored as
+  `revalidate_layout`). Recording-reader tests pin the exact file set each
+  read can touch; the no-target proof was observed red first (a
+  deliberately added `fan1_target` read made
+  `read_sample_without_fan_target_never_touches_the_fan_target_attribute`
+  fail with `fan1_target` in the recorded set, then was removed).
+- Structural read-only proof: `src/probe.rs` imports neither `crate::ec`
+  nor `crate::transaction` (grep-confirmed, the established
+  `watch`/`record` precedent); each `LiveProbeSource` variant owns only
+  its mode's root(s), and `Idle` owns nothing.
+- Decision recorded (checklist item 6): checked-in diagnostic binary, not
+  a feature-gated test target — Slice 4.5.4 live attempts run prebuilt
+  binaries under the same `timeout`-wrapped foreground shape as the R5
+  reproducer, and driving the probe through `cargo test` would add the
+  cargo/libtest harness processes as an uncontrolled invocation-wrapper
+  variable (working hypothesis 3). The production `framework-fanctl`/
+  `framework-fand` CLIs are unchanged.
+- "Quiesce and exit" in this slice's fake tests means the bounded/
+  cancelled run paths: per-line flush, clean `Success` on cancellation
+  (top-of-tick and inside the inter-tick sleep), bounded `--samples`
+  exit, and structured schedule/output/record failures. The probe has no
+  sleep-notification seam of its own — during a live suspend it is frozen
+  and thawed by the kernel exactly like the R5 daemon, which is the
+  point: it reproduces the failing shape with one reader at a time.
+- `make check` green (856 tests; line coverage 98.21 % ≥ 98.2 gate; the
+  probe's own uncovered remainder is test-assertion `panic!` arms plus
+  the same tick-overflow guard line `crate::watch` already carries
+  uncovered). `make mutation-probe`'s first run caught two genuinely
+  missed mutants — the engine's backwards-clock comparison was never
+  driven with `finished_at > scheduled_at` on a non-final tick, and the
+  `--samples` digit guard's mutant would have accepted `+1` — both fixed
+  by tightening tests; final runs: `mutation-probe` 34 caught / 14
+  unviable / 0 missed, `mutation-discovery` (hwmon split additions) 126
+  caught / 36 unviable / 0 missed. The new `mutation-probe` Makefile
+  target excludes only the `#[cfg(not(test))]` production adapters.
 
 ## Slice 4.5.3: implement explicit sleep quiescence and resume reinitialization
 

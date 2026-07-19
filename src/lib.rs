@@ -14,6 +14,7 @@ pub mod hwmon;
 pub mod lock;
 pub mod platform;
 pub mod policy;
+pub mod probe;
 pub mod profile;
 pub mod record;
 pub mod replay;
