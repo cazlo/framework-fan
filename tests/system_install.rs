@@ -61,7 +61,7 @@ fn sleep_hook() -> PathBuf {
 }
 
 fn source_config() -> PathBuf {
-    manifest_dir().join("tests/fixtures/policy/observe.toml")
+    manifest_dir().join("config/framework-fan.toml")
 }
 
 fn run_installer(root: &Path, config: &Path) -> std::process::Output {
@@ -239,10 +239,10 @@ fn installer_rejects_relative_or_live_root_overrides() {
 }
 
 #[test]
-fn manual_make_target_requires_an_explicit_config_and_never_starts_the_service() {
+fn manual_make_target_has_a_config_source_and_never_starts_the_service() {
     let makefile = fs::read_to_string(manifest_dir().join("Makefile")).unwrap();
     assert!(makefile.contains("install-systemd:"));
-    assert!(makefile.contains("SYSTEM_CONFIG"));
+    assert!(makefile.contains("SYSTEM_CONFIG ?= $(CURDIR)/config/framework-fan.toml"));
 
     let script = fs::read_to_string(installer()).expect("installer script");
     assert!(!script.contains("systemctl enable"));
@@ -251,6 +251,22 @@ fn manual_make_target_requires_an_explicit_config_and_never_starts_the_service()
     assert!(!script.contains("systemctl enable --now"));
     assert!(script.contains("systemctl is-active --quiet framework-fan.service"));
     assert!(script.contains("pgrep -x framework-fand"));
+}
+
+#[test]
+fn manual_make_target_uses_the_shipped_config_by_default() {
+    let shipped = source_config();
+    let config = fs::read_to_string(&shipped).expect("shipped system configuration");
+    assert!(config.contains("stop_behavior = \"baseline\""));
+    assert!(config.contains("[policy]"));
+
+    let output = Command::new("make")
+        .args(["-n", "install-systemd", "CARGO=/bin/true", "SUDO=/bin/true"])
+        .current_dir(manifest_dir())
+        .output()
+        .expect("dry-run default Make install");
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains(shipped.to_str().unwrap()));
 }
 
 #[test]

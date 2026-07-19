@@ -142,15 +142,22 @@ repeating an identical failure.
 ## Manual system-service installation
 
 The Phase 5 soak deployment is intentionally a local, operator-run install,
-not an RPM or a GitHub release. From a clean checkout, select the exact
-configuration to deploy and pass its absolute path:
+not an RPM or a GitHub release. From a clean checkout, install the checked-in
+`config/framework-fan.toml` soak policy with:
+
+```text
+make install-systemd
+```
+
+To select a different policy, override the source explicitly:
 
 ```text
 make install-systemd SYSTEM_CONFIG=/absolute/path/to/config.toml
 ```
 
 The target builds release versions of both binaries, validates the selected
-configuration, and then asks for `sudo` before changing the host. The root
+configuration (the shipped soak policy by default), and then asks for `sudo`
+before changing the host. The root
 installer:
 
 - creates the dedicated `framework-fan` account through `systemd-sysusers`;

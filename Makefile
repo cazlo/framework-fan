@@ -5,7 +5,7 @@ COVERAGE_MIN_LINES ?= 98.2
 MUTANTS_VERSION ?= 27.1.0
 MUTANTS_JOBS ?= 8
 ARGS ?=
-SYSTEM_CONFIG ?=
+SYSTEM_CONFIG ?= $(CURDIR)/config/framework-fan.toml
 SUDO ?= sudo
 
 .DEFAULT_GOAL := help
@@ -53,8 +53,9 @@ help:
 	@echo "  make check              Run all green-checkpoint checks"
 	@echo "  make run-fanctl ARGS=…  Run framework-fanctl"
 	@echo "  make run-fand-observe   Run the daemon in write-free observe mode"
-	@echo "  make install-systemd SYSTEM_CONFIG=/absolute/config.toml"
-	@echo "                          Build and manually install system-service assets"
+	@echo "  make install-systemd    Build and manually install system-service assets"
+	@echo "                          using config/framework-fan.toml by default"
+	@echo "                          (override with SYSTEM_CONFIG=/absolute/config.toml)"
 	@echo "                          with sudo; never enables or starts the service"
 
 build:
@@ -344,8 +345,9 @@ run-fand-observe:
 
 # Explicit operator action only. This target builds the two binaries needed
 # for service operation/recovery, then asks sudo to install the checked-in
-# unit, sysusers rule, udev rule, and a caller-selected configuration. The
-# installer deliberately never enables or starts the mutating service.
+# unit, sysusers rule, udev rule, and the shipped soak configuration (or a
+# caller-selected override). The installer deliberately never enables or starts
+# the mutating service.
 install-systemd:
 	@test -n "$(SYSTEM_CONFIG)" || { \
 		echo "usage: make install-systemd SYSTEM_CONFIG=/absolute/path/config.toml" >&2; \

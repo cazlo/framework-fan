@@ -47,10 +47,12 @@ make run-fand-observe ARGS="--config framework-fan.toml"
 Phase 5's local system-service soak uses an explicitly manual installer:
 
 ```text
-make install-systemd SYSTEM_CONFIG=/absolute/path/to/config.toml
+make install-systemd
 ```
 
-It prompts through `sudo` but deliberately does not enable or start the
+It installs the checked-in Phase 5 soak configuration by default; pass
+`SYSTEM_CONFIG=/absolute/path/to/config.toml` to select a different one. It
+prompts through `sudo` but deliberately does not enable or start the
 write-capable service. Read [docs/operations.md](docs/operations.md) before
 using it; activation remains a separately reviewed hardware-write action.
 

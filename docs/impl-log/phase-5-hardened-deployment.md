@@ -108,12 +108,14 @@ Green/refactor:
 
 Checkpoint: `feat: package least-privilege service identity`
 
-Offline install evidence (2026-07-19): `make install-systemd` now requires an
-explicit absolute, regular, non-symlink configuration, builds both release
-binaries, validates the config, and hands an explicit asset installer to
-`sudo`. Seven filesystem-only integration tests exercise a temporary staging
-root: exact file contents and modes, config preservation across reinstall,
-unsafe root override rejection, and the suspend hook's pre/post/timeout paths.
+Offline install evidence (2026-07-19): `make install-systemd` selects the
+checked-in, Phase 4-validated `config/framework-fan.toml` soak policy by default
+(an explicit absolute, regular, non-symlink `SYSTEM_CONFIG` may override it),
+builds both release binaries, validates the config, and hands an explicit asset
+installer to `sudo`. Eight filesystem-only integration tests exercise a
+temporary staging root: the shipped-default selection, exact file contents and
+modes, config preservation across reinstall, unsafe root override rejection,
+and the suspend hook's pre/post/timeout paths.
 The installer refuses a live upgrade while any daemon is running and contains
 no enable/start/restart operation. It installs the Phase 4.5 sleep protocol as
 an executable system-sleep hook: `SIGUSR1`, a four-second marker wait that

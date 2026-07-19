@@ -1,0 +1,30 @@
+# Phase 5 soak configuration.
+#
+# These thresholds are the candidate policy validated during the Phase 4
+# observe/replay campaign. They are configuration, not compiled-in defaults.
+# Reinstalling preserves /etc/framework-fan/config.toml, so edit the installed
+# copy deliberately after the first installation rather than expecting a later
+# `make install-systemd` to overwrite local tuning.
+
+version = 1
+baseline_profile = "responsive"
+stop_behavior = "baseline"
+
+[profiles.responsive.apu]
+fan_off_c = 55
+fan_max_c = 85
+
+[profiles.boost.apu]
+fan_off_c = 50
+fan_max_c = 80
+
+[policy]
+sample_interval_ms = 1000
+enter_cpu_percent = 20.0
+enter_apu_rise_c_per_second = 4.0
+minimum_boost_seconds = 5
+exit_cpu_percent = 10.0
+exit_apu_below_c = 65
+exit_valid_samples = 3
+recovery_valid_samples = 3
+boost_profile = "boost"
