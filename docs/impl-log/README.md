@@ -32,7 +32,7 @@ correspond to code, tests, or recorded evidence in the repository history.
 | 1. Protocol and inspection | [phase-1-protocol-and-inspection.md](phase-1-protocol-and-inspection.md) | Complete | Read-only only |
 | 2. Safe profile transactions | [phase-2-safe-profile-transactions.md](phase-2-safe-profile-transactions.md) | Complete | Write-capable code; gated hardware-write test approved and passed with verified restoration (2026-07-18) |
 | 3. Observability and replay | [phase-3-observability-and-replay.md](phase-3-observability-and-replay.md) | Complete | Read-only/observe only (live read-only captures 2026-07-19; zero hardware writes) |
-| 4. Policy daemon | [phase-4-policy-daemon.md](phase-4-policy-daemon.md) | In progress | Writes only after explicit review and permission |
+| 4. Policy daemon | [phase-4-policy-daemon.md](phase-4-policy-daemon.md) | Complete | Read-only observe-mode live runs only (2026-07-19); mutating path implemented and fake-proven with ZERO hardware writes; the real non-observe invocation gate remains closed |
 | 5. Hardened deployment | [phase-5-hardened-deployment.md](phase-5-hardened-deployment.md) | Not started | Deployment-specific approval |
 
 Allowed status values are `Not started`, `In progress`, `Blocked`, and

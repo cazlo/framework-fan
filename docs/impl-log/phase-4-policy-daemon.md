@@ -1,6 +1,6 @@
 # Phase 4: policy daemon
 
-Status: In progress
+Status: Complete
 
 Hardware authority: observe-only first; daemon hardware writes require reviewed
 traces plus immediate explicit permission
@@ -3499,6 +3499,30 @@ Parent broad gate and mutation (2026-07-19, orchestrator-run):
   the reserved checkpoint `test: validate policy switching on supported
   hardware` was NOT created.
 
+**Reviewer fix (Phase 4 consolidated review, trace-fidelity, minor,
+2026-07-19):** `run_loop` advanced `current_profile_name` to the attempted
+profile on every `PlannedAction::ApplyProfile`, even when the executor
+outcome was `Refused`/`Ambiguous` -- unlike `MutatingPlanner`'s own
+`last_confirmed_profile`, which correctly does not advance then. A later
+tick's `previous_endpoints_guess` could therefore document a
+never-applied profile as the "previous" endpoints of a `ProposedAction`
+record. Fixed by gating the advance on
+`executor_outcome.as_ref().is_none_or(ExecutorOutcome::confirms_profile)`
+(`None` preserves observe mode's existing "track the last proposed
+profile" behavior; `Some` requires the same confirmation predicate
+`MutatingPlanner` already uses, now `pub(crate)`). RED-first test:
+`daemon::tests::mutating_proposed_action_previous_endpoints_do_not_advance_past_a_refused_apply`
+(three ticks -- `responsive` confirmed, `boost` refused, `boost` refused
+again -- asserting the third `ProposedAction`'s previous endpoints stay
+`responsive`'s, not `boost`'s); it failed against the pre-fix code
+(323 vs the expected 328 milliKelvin-equivalent Kelvin value) and passed
+after the fix. No existing test asserted the buggy value, so none needed
+updating. Full requoted gate: `cargo fmt --all --check`, `cargo clippy
+--all-targets --all-features -- -D warnings`, `cargo test --all-targets
+--all-features` (826 hardware-independent tests, up from 825; both
+hardware integration tests remained ignored), and `cargo +1.85.0 check
+--all-targets --all-features` all passed.
+
 ## Slice 4.10: user service and lifecycle tests
 
 - [x] Decide the initial user-service format and document required device access.
@@ -3803,16 +3827,86 @@ Completion evidence (2026-07-19):
   §20 explicitly defers that to Phase 5, and this slice's own units are
   both user services as instructed.
 
+## Slice 4.11: consolidated correctness/safety review
+
+Phase 2 validated the consolidated review cadence (Slice 2.10); Phase 3
+followed it (Slice 3.9); Phase 4 does the same. One read-only reviewer
+examined the complete phase diff `b176732..858ccc1` (slices 4.1-4.10, ten
+implementation checkpoints plus two docs checkpoints) after all slices were
+checkpointed.
+
+Review record (2026-07-19):
+
+- **Reviewer scope/conduct:** independent read of the complete diff with
+  the phase log treated as claims to verify; one full default-suite run
+  (826 lib + 11 service-unit tests green, both hardware tests ignored);
+  findings required severity, file:line, concrete failure scenario, and
+  demonstrating evidence; style/naming/speculative items out of bounds.
+- **Result: no blocker or major findings.** One MINOR finding, accepted by
+  the orchestrator and fixed: `run_loop` advanced `current_profile_name`
+  on every `PlannedAction::ApplyProfile` even when the executor refused or
+  was ambiguous, so a later tick's `ProposedAction` record could document
+  never-applied "previous" endpoints (trace fidelity only -- no EC write,
+  suppression, or replay-validity impact). Fixed red-first
+  (`mutating_proposed_action_previous_endpoints_do_not_advance_past_a_refused_apply`,
+  failing 323-vs-328 Kelvin against the old code) by gating the advance on
+  the same `ExecutorOutcome::confirms_profile` predicate
+  `MutatingPlanner::last_confirmed_profile` uses; observe mode's
+  track-last-proposed behavior preserved exactly. Post-fix parent gate:
+  `make check` 826 tests, 98.23% lines, exit 0; `MUTANTS_JOBS=1 make
+  mutation-daemon` 89 mutants and `make mutation-action` 36 mutants, both
+  0 missed / 0 timeouts.
+- **Explicitly verified claims:** (a) observe mode structurally write-free
+  (module-level import proof for `action::observe` and `daemon::observe`,
+  plus the Phase 3 record path unchanged); (b) the reserved Slice 4.9
+  live-hardware checkpoint was never created and no hardware-write
+  test/command appears anywhere in `git log b176732..858ccc1`;
+  (c) both modes' emitted trace sequences pass
+  `replay::replay_records` structural validation (dedicated round-trip
+  tests); (d) the empty-string `desired_profile` sentinel cannot collide
+  with a real profile name (the TOML parser rejects empty/quoted keys);
+  (e) the systemd units are inert text -- no build/test command installs,
+  enables, or starts anything.
+- **Relayed production gaps (documented, not defects):** real
+  SIGTERM/SIGHUP handling absent (`NoSignalSource`/`ProcessCancellation`
+  never fire; deferred to Phase 5's decision record) and
+  `PreAcquiredMutationLock::poll_lost` always `false` (runtime lock loss
+  undetectable in production; fake-proven only).
+
+Checkpoint: folded into the exit-gate docs checkpoint below.
+
 ## Phase exit gate
 
-- [ ] Reducer has exhaustive boundary/property tests and no unexplained
-  safety-relevant mutation survivors.
-- [ ] Runtime orchestration meets coverage target using fakes.
-- [ ] Observe binary is structurally write-free.
-- [ ] Trace review and threshold rationale are recorded.
-- [ ] Mutating behavior reuses Phase 2 transactions and is disabled until its
-  prerequisites are satisfied.
-- [ ] Any hardware writes have current approval and verified final-state evidence.
-- [ ] Format, clippy, all-target default tests, and coverage are green.
-- [ ] Every checkpoint commit is signed and reviewable.
-- [ ] Update this status and the phase index to `Complete`.
+- [x] Reducer has exhaustive boundary/property tests and no unexplained
+  safety-relevant mutation survivors. (Every boundary rule
+  inclusive/exclusive direction is named-tested; two deterministic bounded
+  property grids pin write suppression and aggressiveness;
+  `make mutation-policy` ended 0 missed / 0 timeouts at every slice, final
+  run 66 mutants.)
+- [x] Runtime orchestration meets coverage target using fakes. (Final
+  `make check`: 98.23% workspace lines against the 98.2% floor; every
+  remaining daemon/action miss is an accepted `?`-sink-propagation line,
+  never-called test seam, or the one documented pre-empted defensive arm.)
+- [x] Observe binary is structurally write-free. (Slice 4.11 verification
+  (a); `--observe` dispatch reaches only executor-free modules.)
+- [x] Trace review and threshold rationale are recorded. (Slice 4.8's live
+  evidence + Drew's explicit 2026-07-19 acceptance of the design §15
+  candidate thresholds; battery/suspend legs explicitly kept deferred by
+  Drew.)
+- [x] Mutating behavior reuses Phase 2 transactions and is disabled until its
+  prerequisites are satisfied. (`apply_profile_with_lock` is purely
+  additive with the full §11 chain intact; every startup prerequisite
+  refuses before EC open; the real non-observe invocation gate -- Slice
+  4.9's mandatory-stop checklist -- remains open and untriggered.)
+- [x] Any hardware writes have current approval and verified final-state
+  evidence. (Vacuously satisfied: ZERO hardware writes occurred in Phase 4;
+  the only live runs were the reviewed read-only observe captures.)
+- [x] Format, clippy, all-target default tests, and coverage are green.
+  (Final exit-gate `make check`: 826 hardware-independent lib tests + 11
+  service-unit tests, ignored hardware tests not selected, 98.23% lines,
+  exit 0, run 2026-07-19.)
+- [x] Every checkpoint commit is signed and reviewable. (`git verify-commit`
+  passed for all twelve Phase 4 commits 2cd91f8, e8a360f, 9115cca, 39e9680,
+  e02f162, 4384865, cfab5b8, 1157ecc, 4f01ef9, 01d045d, ba6bb20, 858ccc1;
+  the exit-gate docs checkpoint is signed the same way.)
+- [x] Update this status and the phase index to `Complete`.

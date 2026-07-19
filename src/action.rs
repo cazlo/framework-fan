@@ -672,9 +672,14 @@ pub mod mutating {
 
     impl ExecutorOutcome {
         /// Whether this outcome means the planner may treat `profile_name`
-        /// as the confirmed, last-applied profile.
+        /// as the confirmed, last-applied profile. `pub(crate)` so
+        /// [`crate::daemon`]'s runtime loop can apply the exact same rule
+        /// to its own `current_profile_name` bookkeeping (the documentary
+        /// "previous" endpoints for the next tick's `ProposedAction`) that
+        /// this planner already applies to `last_confirmed_profile` --
+        /// see `crate::daemon::run_loop`'s own call site.
         #[must_use]
-        const fn confirms_profile(&self) -> bool {
+        pub(crate) const fn confirms_profile(&self) -> bool {
             matches!(
                 self,
                 Self::Applied(_)

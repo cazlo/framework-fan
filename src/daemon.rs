@@ -567,13 +567,19 @@ fn next_epoch(epoch: u64) -> Result<u64, ScheduleError> {
 /// [`crate::action`]'s own `trace_action_for_profile` doc comment,
 /// "observe mode has no live read of its own; a future runtime loop
 /// supplies its own already-sampled value"). This is that runtime-supplied
-/// value: the last profile this runtime itself proposed/applied, or the
-/// configured baseline before the first ever action (the assumed starting
-/// point). Only the *candidate* endpoints participate in
-/// [`crate::replay::replay_records`]'s proposed/completed matching rule
-/// (`sensor_index` + candidate Kelvin only -- verified against
-/// `src/replay.rs`'s `validate_trace_structure`), so this guess never needs
-/// to be exact for replay validity, only documentary.
+/// value: the last profile this runtime itself proposed (observe mode) or
+/// had *confirmed* applied (mutating mode -- `current_profile_name` only
+/// advances on an [`action::mutating::ExecutorOutcome::confirms_profile`]
+/// outcome, exactly mirroring [`action::mutating::MutatingPlanner`]'s own
+/// `last_confirmed_profile`; a `Refused`/`Ambiguous` attempt leaves the EC
+/// unchanged, so it must not advance this guess either -- see the call site
+/// in [`run_loop`]), or the configured baseline before the first ever
+/// action/confirmation (the assumed starting point). Only the *candidate*
+/// endpoints participate in [`crate::replay::replay_records`]'s
+/// proposed/completed matching rule (`sensor_index` + candidate Kelvin only
+/// -- verified against `src/replay.rs`'s `validate_trace_structure`), so
+/// this guess never needs to be exact for replay validity, only
+/// documentary.
 fn previous_endpoints_guess(
     configuration: &Configuration,
     current_profile_name: Option<&str>,
@@ -955,7 +961,24 @@ fn run_loop<P: TickPlanner, H: ModeHooks<P>>(
                 profile_name,
                 previous,
             );
-            current_profile_name = Some(profile_name.to_owned());
+            // Advance the runtime's own "last profile" bookkeeping only
+            // when this tick's attempt is trustworthy: observe mode never
+            // has an `executor_outcome` at all (its `ProposeProfile` is
+            // documentary only, so tracking the last *proposed* profile is
+            // the intended behavior, preserved here by the `None` arm);
+            // mutating mode's `ApplyProfile` must advance only on the same
+            // `ExecutorOutcome::confirms_profile` outcomes that
+            // `MutatingPlanner::last_confirmed_profile` itself advances
+            // on -- a `Refused`/`Ambiguous` outcome leaves the EC
+            // unchanged, so `current_profile_name` must stay put too, or a
+            // later tick's `previous_endpoints_guess` documents a profile
+            // that was never actually applied.
+            let advance = executor_outcome
+                .as_ref()
+                .is_none_or(action::mutating::ExecutorOutcome::confirms_profile);
+            if advance {
+                current_profile_name = Some(profile_name.to_owned());
+            }
         }
         if let Some(outcome) = &executor_outcome {
             let profile_name = planned_action_profile_name(&taken_action)
@@ -5116,6 +5139,86 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    /// Reviewer finding (Phase 4 consolidated review, trace-fidelity,
+    /// minor): `current_profile_name` must not advance past a `boost` apply
+    /// attempt the executor refused -- mirroring `MutatingPlanner`'s own
+    /// `last_confirmed_profile`, which correctly stays put on exactly the
+    /// outcomes `ExecutorOutcome::confirms_profile` rejects. Scenario: tick
+    /// 1 confirms `responsive` (the baseline) applied; tick 2's `boost`
+    /// apply is refused (transient), so the EC is still at `responsive`;
+    /// tick 3's decision still desires `boost` (`minimum_boost_seconds`
+    /// hasn't elapsed) and the planner retries the executor since `boost`
+    /// was never confirmed -- but *before* that retry, this tick's own
+    /// `ProposedAction` record's documentary "previous" endpoints must
+    /// still reflect `responsive`, not the never-applied `boost` profile.
+    #[test]
+    fn mutating_proposed_action_previous_endpoints_do_not_advance_past_a_refused_apply() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut executor = FakeActionExecutor::new();
+        executor.queue(ExecutorOutcome::Applied(diff(3, (55, 85), (55, 85))));
+        executor.queue(ExecutorOutcome::Refused(RefusalKind {
+            category: RefusalCategory::Transient,
+            detail: "candidate rejected".to_owned(),
+        }));
+        executor.queue(ExecutorOutcome::Refused(RefusalKind {
+            category: RefusalCategory::Transient,
+            detail: "candidate rejected".to_owned(),
+        }));
+        let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+        let dropped = Rc::new(RefCell::new(false));
+        let lock = FakeMutationLock::acquires_ok(dropped);
+        let first = valid_sample(0, 0);
+        let boosting = boost_triggering_sample(1, 1, &first);
+        let still_boosting = boost_triggering_sample(2, 2, &boosting);
+        let mut telemetry = FakeTelemetrySource::new([Ok(first), Ok(boosting), Ok(still_boosting)]);
+        let mut clock = FakeScheduleClock::new([0, 1, 2, 3]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([
+            false, false, false, false, false, false, false, false, false, true,
+        ]);
+        let mut signals = FakeSignalSource::new([None, None, None]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = mutating::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            lock,
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        let records = decode(&sink);
+        let proposed: Vec<_> = records
+            .iter()
+            .filter_map(|record| match record {
+                TraceRecord::ProposedAction(action) => Some(action),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            proposed.len(),
+            3,
+            "one proposal per tick: responsive confirmed, then boost refused twice"
+        );
+        assert_eq!(
+            proposed[2].previous_fan_off_kelvin,
+            kelvin_c(55).get(),
+            "boost was refused on tick 2, never confirmed applied -- tick \
+             3's documentary previous endpoints must still be responsive's \
+             (the baseline), not the never-applied boost profile's"
+        );
+        assert_eq!(proposed[2].previous_fan_max_kelvin, kelvin_c(85).get());
     }
 
     #[test]
