@@ -961,20 +961,221 @@ Completion evidence (2026-07-19):
 
 Red tests:
 
-- [ ] Format every structured decision reason, threshold comparison, dwell
+- [x] Format every structured decision reason, threshold comparison, dwell
   counter, validity failure, and proposed action consistently.
-- [ ] Assert live and replay explanation for the same sample/decision are equal.
-- [ ] Snapshot concise human and versioned machine explanation output.
-- [ ] Test sensitive/unrelated platform data is excluded.
-- [ ] Test `explain` rejects incomplete context rather than inventing a reason.
+- [x] Assert live and replay explanation for the same sample/decision are equal.
+- [x] Snapshot concise human and versioned machine explanation output.
+- [x] Test sensitive/unrelated platform data is excluded.
+- [x] Test `explain` rejects incomplete context rather than inventing a reason.
 
 Green/refactor:
 
-- [ ] Implement one library explanation model used by live logs, replay, and
+- [x] Implement one library explanation model used by live logs, replay, and
   `framework-fanctl explain`.
-- [ ] Preserve raw evaluated values and configured thresholds in reasons.
+- [x] Preserve raw evaluated values and configured thresholds in reasons.
 
 Checkpoint: `feat: explain live and replayed decisions`
+
+Completion evidence (2026-07-19):
+
+- **Red:** `src/explain.rs` was created with only its `#[cfg(test)] mod
+  tests` populated (35 tests referencing not-yet-existing production
+  symbols) and `pub mod explain;` added to `src/lib.rs`. `timeout 120s cargo
+  test --lib explain:: -- --nocapture` failed to compile as intended with
+  118 unresolved-symbol errors (`E0422`/`E0425`), including `cannot find
+  struct ThresholdComparison`, `DwellCounter`, `ValidityFailure`,
+  `ActionReason`, `Explanation`, `ExplainedTrace`, and `cannot find function
+  format_human`/`encode_json_lines` (the last resolving to the wrong,
+  inaccessible `status.rs`/`watch.rs` private functions of the same name,
+  confirming the test module's own namespacing). This established the
+  module's complete API surface and behavior before any production code
+  existed.
+- **Design/API:** `src/explain.rs` defines one structured, typed
+  `ExplainedReason` sum type -- `Decision { previous_state, next_state,
+  desired_profile, reason }`, `Threshold(ThresholdComparison)`,
+  `Dwell(DwellCounter)`, `Invalid(ValidityFailure)`,
+  `ProposedAction(ActionReason)`, `CompletedAction(ActionReason)` -- and one
+  `Explanation { monotonic_ns, reasons: Vec<ExplainedReason> }` wrapper
+  grouping every reason contributing to one tick. `ThresholdComparison`
+  holds a raw evaluated `RawTemperature` (`MilliCelsius` or `Kelvin`, never
+  reparsed from a formatted string), a raw `configured_threshold`
+  (`RawTemperature` again), and a `ComparisonDirection`
+  (`AtOrAbove`/`Below`). `DwellCounter` holds a closed `DwellSubject`
+  (`BoostMinimumDuration`/`LowLoadExit`/`DegradedRecovery` -- design §14's
+  three named dwell requirements, chosen as a closed enum rather than free
+  text so the shared formatter never depends on caller-supplied wording),
+  `current_count`, and `required_count`. `ValidityFailure` reuses
+  `crate::trace::TraceIssue` directly rather than inventing a second
+  category/detail/context shape. `ActionReason` holds a sensor and both
+  previous and candidate `Kelvin` fan-curve endpoints; proposed-vs-completed
+  stays distinct at the `ExplainedReason` enum-variant level (mirroring
+  `TraceRecord::ProposedAction`/`CompletedAction`'s own convention) rather
+  than a same-shaped variant with an easy-to-miss boolean field. Every type
+  in the model is `Eq`-comparable (no `f64` anywhere), and none carries a
+  `TraceContext`/`TracePlatformFingerprint` field.
+- **One shared formatter, two presentations:** `ExplainedReason`/
+  `Explanation` each implement `fmt::Display` for concise human text (one
+  block per tick, one indented line per reason); `format_human(&ExplainedTrace)`
+  wraps that with a versioned header and an explicit "(no explainable
+  decisions, actions, or validity failures)" line for an empty trace rather
+  than printing nothing. `encode_json_lines(&ExplainedTrace)` is the
+  versioned machine presentation: a `explain_header` line, then one
+  `explanation` line per tick with a `reasons` array whose elements carry a
+  `kind` discriminator (`decision`/`threshold_comparison`/`dwell_counter`/
+  `validity_failure`/`proposed_action`/`completed_action`) and that kind's
+  own typed fields (`RawTemperature` becomes `{"unit":...,"value":...}`),
+  reusing `status::push_json_string`'s escaping. Both presentations are
+  golden-string-tested for every reason kind in one call
+  (`encode_json_lines_encodes_every_reason_kind_with_a_stable_shape`,
+  `format_human_produces_a_versioned_header_then_one_block_per_entry`).
+- **Live vs. replay equality:** `explain_recorded_decision(&TraceDecision)`
+  is the "live" entry point -- the exact struct a live daemon's own decision
+  logging (design §18) would write. `explain_computed_decision(&ComputedDecision)`
+  is the replay-derived entry point, from `crate::replay::DecisionConsumer`.
+  Both build an identical `Explanation` shape and both are formatted only
+  through `format_human`/`encode_json_lines`, so
+  `explain_recorded_and_explain_computed_produce_byte_identical_output_for_equivalent_facts`
+  constructs equivalent-valued `TraceDecision`/`ComputedDecision` values and
+  asserts the formatted human and JSON output is byte-for-byte identical
+  between the two entry points.
+- **Reuse, not duplication:** `explain_records(records, consumer)` calls
+  `crate::replay::replay_records` for every structural trace validation
+  (leading metadata, non-decreasing timestamps, action consistency) and
+  simply maps any `ReplayError` into `ExplainError::Trace` --
+  `explain_records_maps_replay_structural_errors_through` proves an
+  out-of-order-timestamp trace surfaces the identical `ReplayError::TimestampOutOfOrder`
+  replay itself would report. It then walks the already-validated
+  `ReplayRecord` sequence: `Metadata` and a healthy (valid) `Sample` produce
+  no entry (nothing happened, not an error); an invalid `Sample` becomes one
+  `Explanation` with one `ExplainedReason::Invalid` per recorded
+  `TraceIssue`; `Decision`/`ProposedAction`/`CompletedAction`/`Error` records
+  and any `ReplayRecord::Computed` decision each become their own
+  `Explanation`. A recorded `TraceError` is presented as a validity failure
+  (documented in `explain_trace_error`'s doc comment as the closest existing
+  structured shape, avoiding a sixth reason kind). `explain_trace(input,
+  consumer)` mirrors `replay_trace`'s own shape (decode, then explain) for
+  library callers.
+- **Incomplete-context rejection (defined precisely):** two distinct levels.
+  Trace-level: `explain`'s CLI rejects a trace failing replay's own
+  structural validation (missing/duplicate metadata, malformed JSON,
+  non-monotonic timestamps, orphaned actions) before ever attempting an
+  explanation, via the reused `ReplayError`
+  (`cli_requires_leading_metadata_before_touching_config`,
+  `cli_maps_trace_decode_failure_to_verification_before_touching_config`).
+  Decision-level: `explain_decision(monotonic_ns, recorded: Option<&TraceDecision>,
+  computed: Option<&ComputedDecision>)` is a focused pure function pairing
+  one tick with what (if anything) explains it; when both are `None` it
+  returns `ExplainError::NoDecisionForSample { monotonic_ns }` rather than
+  inventing a placeholder reason
+  (`explain_decision_rejects_a_sample_with_no_recorded_or_computed_decision`).
+  This is deliberately distinct from `explain_validity` returning `None` for
+  an already-valid sample, which is not an error -- a healthy tick
+  genuinely has nothing to explain. `explain_records`'s own trace-walk never
+  calls `explain_decision` for a tick that produced neither kind of
+  decision (it simply emits no decision entry for that tick), so the
+  rejection rule is proven as a focused, directly reusable library function
+  without conflating "nothing happened" with "something happened but
+  couldn't be explained."
+- **Sensitive data excluded (structural, not filtered):** no type in this
+  module -- `ThresholdComparison`, `DwellCounter`, `ValidityFailure`,
+  `ActionReason`, `ExplainedReason`, `Explanation`, `ExplainedTrace` --
+  carries a `TraceContext` or `TracePlatformFingerprint` field at all,
+  mirroring `replay.rs`'s own documented choice not to repeat a full
+  `TraceContext` in `ComputedDecision`.
+  `explain_output_never_contains_platform_fingerprint_fields` feeds
+  `explain_records` a full context-bearing trace (realistic `sys_vendor`,
+  `board_name`, `bios_vendor`, `ec_build`, `bios_version`,
+  `product_version`, and a real-shaped `fnv1a64:` digest) containing a
+  decision, a proposed action, a completed action, and an error record, then
+  asserts neither the human nor the JSON output of the full explained trace
+  contains any of `"Framework"`, `"FRANMDCP07"`, `"INSYDE"`, `"e0a4f2"`,
+  `"03.20"`, `"A7"`, or `"fnv1a64"`.
+- **CLI:** `framework-fanctl explain INPUT.jsonl [--config FILE] [--json]`
+  mirrors `replay`'s argument-validation-before-any-read convention
+  (`cli_validates_arguments_before_touching_input_or_config`,
+  `cli_maps_input_read_failure_to_a_stable_exit_code_before_touching_config`).
+  Unlike `replay`, `explain` has no `--allow-alternate-config`: a `--config`
+  whose digest differs from the trace's own recorded digest is
+  unconditionally `ExplainError::ConfigDigestMismatch`
+  (`cli_digest_mismatch_is_a_structured_error_and_never_explains`), since
+  `explain` presents what actually happened, never a what-if. `--json`
+  selects `encode_json_lines`; its absence selects `format_human`
+  (`cli_happy_path_without_config_prints_human_output_by_default`,
+  `cli_json_flag_prints_versioned_machine_output`). `design.md` §16 was
+  amended from `explain INPUT.jsonl [--config FILE]` to `explain
+  INPUT.jsonl [--config FILE] [--json]` to keep the design and
+  implementation from silently diverging, mirroring Slices 3.5/3.6's own
+  precedent of amending the planned CLI when a concrete flag is needed;
+  §18's existing "a single `explain` presentation path should format both
+  live and replayed policy decisions" sentence already matched this slice's
+  design and needed no change.
+- **Structural read-only, no-write-executor proof:** `src/explain.rs` has no
+  `use` of `crate::ec`, `crate::transaction`, or `crate::sampler`'s live
+  observer, and no clock trait of any kind (confirmed by source review of
+  every `use` in the file, mirroring `replay.rs`'s own established review
+  style) -- every input is either a caller-supplied structured value (tests,
+  `explain_decision`) or an already-decoded/replayed `TraceRecord`/
+  `ComputedDecision`. The `#[cfg(not(test))] run_production_cli` reads only
+  the two caller-named files (`INPUT.jsonl` and, if given, `--config FILE`)
+  through `std::fs::read_to_string` and reuses `crate::replay::NullDecisionConsumer`
+  (matching `record.rs`'s/`replay.rs`'s own documented absence of a real
+  Phase 4 policy layer) -- it opens no `/proc`, `/sys`, hwmon,
+  power-supply, DMI, or `/dev/cros_ec` path, and constructs no EC transport
+  or write executor of any kind.
+- **Green/focused checks:** `timeout 60s cargo fmt --all --check`,
+  `timeout 120s cargo clippy --lib --all-features -- -D warnings`, and
+  `timeout 120s cargo test --lib explain:: -- --nocapture` (35 tests)
+  passed. `timeout 240s cargo clippy --all-targets --all-features --
+  -D warnings`, `timeout 240s cargo test --all-targets --all-features`
+  (537 hardware-independent tests, up from 502; both hardware integration
+  tests remained ignored and were not selected), and `timeout 120s cargo
+  +1.85.0 check --all-targets --all-features` all passed.
+- **CLI wiring:** `framework-fanctl explain INPUT.jsonl [--config FILE]
+  [--json]` is wired into `src/bin/framework-fanctl.rs` via
+  `framework_fan::explain::run_production_cli`, following the exact
+  `watch`/`record`/`replay` dispatch pattern already in that file, placed
+  before the catch-all `status` arm. A `make mutation-explain` target was
+  added mirroring `mutation-replay` (pinned `cargo-mutants` version guard,
+  `--file src/explain.rs`, `--exclude-re 'run_production_cli'` for the sole
+  `cfg(not(test))` adapter); it was deliberately **not run** -- the parent
+  runs mutation once the slice is stable.
+- **Not validated here (parent-owned):** coverage and mutation testing were
+  deliberately not run; `make mutation-explain` is defined but unexecuted.
+- **Safety:** no real `/proc`, `/sys`, DMI, hwmon, power-supply path, or
+  `/dev/cros_ec` was opened; no ignored/hardware test, write-capable
+  command, or git write command ran. No Cargo dependency or `unsafe` code
+  was added. `docs/impl-log/prompts/phase-3-claude.md` was not touched.
+- **Follow-up coverage fix:** the parent's workspace-level coverage gate
+  passed (98.21%, barely above the 98.2% floor), but `src/explain.rs` alone
+  reported 95.36% lines with 17 uncovered production lines and 9/34 missed
+  branches: `ComparisonDirection::Below`'s and `DwellSubject::DegradedRecovery`'s
+  human `Display` arms, the JSON `Below`/`BoostMinimumDuration`/`LowLoadExit`
+  arms, `explain_trace`'s success continuation into `explain_records`, the
+  `--config FILE --json` five-argument shape in `parse_explain_arguments`,
+  `leading_metadata_digest`'s non-metadata-first `MissingMetadata` arm, and
+  `run_cli`'s error path when that arm fires. Six focused tests were added to
+  close every one of those arms with exact-string/golden assertions rather
+  than loose `matches!` checks: `comparison_direction_display_covers_both_variants`,
+  `dwell_subject_display_covers_every_variant`,
+  `encode_json_lines_encodes_the_below_direction_and_the_remaining_dwell_subjects`,
+  `explain_trace_decodes_and_explains_a_well_formed_trace`,
+  `cli_config_flag_reports_missing_leading_metadata_before_reading_config`, and
+  `cli_config_and_json_flags_together_print_versioned_machine_output`. No
+  production code changed -- every arm was already correct, just unexercised.
+  `cargo test --lib explain:: -- --nocapture` now reports 41 tests (up from
+  35), and `cargo test --all-targets --all-features` still reports the full
+  hardware-independent suite green (543 tests, up from 537, both hardware
+  integration tests still ignored).
+
+- **Parent broad gate and mutation (2026-07-19):** after independently
+  inspecting the slice and coverage-fix diffs, the orchestrator's canonical
+  `timeout 500s make check` passed (543 hardware-independent tests, ignored
+  hardware tests not selected, 98.27% workspace lines against the 98.2%
+  floor; `explain.rs`'s only remaining listed line misses are test-module
+  never-called guard seams, the accepted pattern). The single-worker
+  `MUTANTS_JOBS=1 timeout 580s make mutation-explain` run completed all 67
+  mutants in 73 seconds: 48 caught, 19 compile-time unviable, 0 missed,
+  0 timeouts.
 
 ## Slice 3.8: representative trace collection and fixture review
 

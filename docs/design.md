@@ -526,7 +526,7 @@ framework-fanctl restore [--dry-run]
 framework-fanctl watch [--json]
 framework-fanctl record OUTPUT.jsonl --config FILE
 framework-fanctl replay INPUT.jsonl [--config FILE [--allow-alternate-config]]
-framework-fanctl explain INPUT.jsonl [--config FILE]
+framework-fanctl explain INPUT.jsonl [--config FILE] [--json]
 framework-fanctl validate [--config FILE]
 ```
 

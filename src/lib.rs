@@ -6,6 +6,7 @@
 pub mod config;
 pub mod cpu;
 pub mod ec;
+pub mod explain;
 pub mod host;
 pub mod hwmon;
 pub mod lock;
