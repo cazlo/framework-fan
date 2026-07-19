@@ -816,23 +816,289 @@ refactors):
 
 Red tests:
 
-- [ ] Remain in Boost immediately before/at/after minimum boost duration.
-- [ ] Count low-load samples below/at/above exit CPU threshold according to the
+- [x] Remain in Boost immediately before/at/after minimum boost duration.
+- [x] Count low-load samples below/at/above exit CPU threshold according to the
   documented inclusive/exclusive rule.
-- [ ] Require APU temperature below/at/above the configured exit ceiling.
-- [ ] Reset dwell on intervening high load, high temperature, invalid sample, or
+- [x] Require APU temperature below/at/above the configured exit ceiling.
+- [x] Reset dwell on intervening high load, high temperature, invalid sample, or
   configured discontinuity.
-- [ ] Exit only when minimum duration, consecutive low-load dwell, and maximum
+- [x] Exit only when minimum duration, consecutive low-load dwell, and maximum
   exit temperature conditions all hold.
-- [ ] Test large time jumps, repeated timestamps, and counter overflow behavior.
-- [ ] Emit structured reasons identifying every condition preventing exit.
+- [x] Test large time jumps, repeated timestamps, and counter overflow behavior.
+- [x] Emit structured reasons identifying every condition preventing exit.
 
 Green/refactor:
 
-- [ ] Implement Boost evolution with explicit state rather than runtime timers.
-- [ ] Mutation-test boolean conjunctions, comparisons, and dwell reset logic.
+- [x] Implement Boost evolution with explicit state rather than runtime timers.
+- [ ] Mutation-test boolean conjunctions, comparisons, and dwell reset logic
+  (parent-owned: `make mutation-policy`).
 
 Checkpoint: `feat: leave boost after safe dwell`
+
+Completion evidence (2026-07-19):
+
+- **Red (carry-in fix, done first, separately):**
+  `policy_input_from_trace_sample_rejects_a_zero_elapsed_apu_rise_interval`
+  was added to `src/policy.rs`'s `mod tests` referencing the not-yet-existing
+  `PolicyInputConversionError::ApuRiseZeroInterval` variant. `timeout 120s
+  cargo test --lib policy:: -- --nocapture` failed to compile with
+  `error[E0599]: no variant, associated function, or constant named
+  ApuRiseZeroInterval found for enum policy::PolicyInputConversionError`
+  before the variant existed.
+- **Carry-in fix:** `PolicyInput::from_trace_sample` previously built a
+  `PolicyApuRise` directly from a recorded `TraceApuTemperatureRise` with no
+  interval check. `crate::sampler::apu_rise` (`src/sampler.rs` line ~374)
+  returns `IntervalError::Zero` before an `ApuTemperatureRise` with a zero
+  interval can ever be constructed, so live sampling can never produce one --
+  but a recorded/hand-edited trace's raw `elapsed_nanos` field carries no
+  such protection, and
+  `PolicyApuRise::is_at_least_millidegrees_per_second`'s zero-divisor
+  comparison (`delta * 1_000_000_000 >= threshold * 0`) is trivially
+  satisfied by any non-negative threshold, which could spuriously trigger
+  `Responsive` -> `Boost` entry logic on replay of a corrupt trace. The fix
+  adds `PolicyInputConversionError::ApuRiseZeroInterval` and makes
+  `from_trace_sample` return it when `elapsed_nanos == 0`, with a Display
+  golden (`"recorded APU rise: elapsed interval was zero
+  (crate::sampler::apu_rise never produces this from live sampling)"`)
+  proven by the same red test once green. Re-ran `timeout 120s cargo test
+  --lib policy:: -- --nocapture`: 49 tests (up from the Slice 4.3 baseline
+  of 48), all passing.
+- **Red (Slice 4.4 proper):** the reducer rewrite and its ~25 new tests were
+  developed together (mirroring Slice 4.3's own `policy.rs` RED-capture
+  style): the first new production-referencing test
+  (`step_from_boost_evaluates_dwell_and_stays_boost_when_conditions_not_met`,
+  which destructures `Reason::RemainingBoost`'s new `duration`/`dwell`/
+  `temperature`/`dwell_outcome` fields and references
+  `DurationRequirement`/`DwellProgress`/`ExitTemperatureStatus`/
+  `DwellOutcome`/`BoostDwellResetReason`, none of which existed yet) and the
+  pre-existing `reason_equality_is_field_sensitive`/
+  `step_is_pure_identical_inputs_produce_identical_decisions` (both built
+  against Slice 4.2's old two-field `RemainingBoost` shape) were run before
+  any of the new production types were added: `timeout 120s cargo test --lib
+  policy:: -- --nocapture` failed to compile with `error[E0559]: variant
+  policy::Reason::RemainingBoost has no field named low_load_dwell_samples`
+  (2 occurrences, the two pre-existing tests) once the enum's fields had
+  been redeclared, exercised exactly the same way Slice 4.1/4.3 captured
+  their own struct-literal-shape RED evidence.
+- **Design/API -- new structured types (design §14, decided rules recorded
+  here and in `src/policy.rs`'s module doc comment):**
+  - `DurationRequirement { elapsed: Duration, required: Duration, satisfied:
+    bool }` -- **decided rule: INCLUSIVE**, `elapsed >= required` satisfies,
+    mirroring Slice 4.3's entry-comparison precedent. `elapsed` is computed
+    with `Duration::saturating_sub`, never
+    `MonotonicTime::elapsed_since` (which instead *errors* on a backwards
+    timestamp) -- a sample timestamp before `boost_started_at` (defensive
+    only: a live sampler's monotonic clock cannot go backwards past a
+    state's own recorded entry time, but a hand-edited/corrupt trace could
+    replay one) yields exactly zero elapsed, never a panic or an
+    unrepresentable negative duration. Boundary-tested at 4.999s/5.000s/
+    5.001s against a 5s `minimum_boost_seconds`
+    (`duration_strictly_before_minimum_does_not_exit`/
+    `duration_exactly_at_minimum_exits_inclusive`/
+    `duration_strictly_after_minimum_exits`); the "before boost_started_at"
+    defensive case is exercised directly by
+    `step_from_boost_evaluates_dwell_and_stays_boost_when_conditions_not_met`
+    (a sample at 1s timestamped against a `boost_started_at` of 5s).
+  - `DwellProgress { samples: u32, required: u32, satisfied: bool }` --
+    **decided rule: INCLUSIVE**, `samples >= required` satisfies. `samples`
+    is always the counter's value *after* this sample's own evolution.
+  - `ExitTemperatureStatus { BelowCeiling | AtOrAboveCeiling | Missing }` --
+    **decided rule: "below_c" is literal**, `measured_millidegrees <
+    ceiling_millidegrees` (exact `i64` arithmetic, `ceiling_millidegrees =
+    exit_apu_below_c.get() as i64 * 1000`, never a float ratio); exactly at
+    the ceiling is `AtOrAboveCeiling`, not `BelowCeiling`. Boundary-tested
+    at 64999/65000/65001 against a 65 °C ceiling
+    (`temperature_strictly_below_ceiling_increments_dwell`/
+    `temperature_exactly_at_ceiling_resets_dwell`/
+    `temperature_strictly_above_ceiling_resets_dwell`).
+  - `BoostDwellResetReason { InvalidSample | MissingCpu | HighLoad {
+    measured, threshold } | MissingTemperature |
+    TemperatureAtOrAboveCeiling { .. } }` and `DwellOutcome { Incremented |
+    Reset(BoostDwellResetReason) }` -- every dwell-reset cause named
+    explicitly and tested individually
+    (`high_load_strictly_above_exit_threshold_resets_dwell`,
+    `temperature_exactly_at_ceiling_resets_dwell`,
+    `dwell_resets_on_missing_cpu`, `dwell_resets_on_missing_temperature`,
+    `dwell_resets_on_invalid_sample_but_stays_in_boost`). Precedence when
+    more than one cause could apply at once (documented on
+    `BoostDwellResetReason` and `evaluate_boost_dwell_sample`'s own doc
+    comments and exercised implicitly by
+    `step_from_boost_evaluates_dwell_and_stays_boost_when_conditions_not_met`,
+    whose fixture is both high-load and hot): invalid sample first (its
+    other fields are untrustworthy), then missing CPU, then high load, then
+    missing temperature, then at/above-ceiling temperature.
+  - **Missing-value resets are defensive (verified, not assumed):**
+    `crate::sampler::convert_observation` (`src/sampler.rs` lines ~473-567)
+    marks a sample `TelemetryValidity::Invalid` whenever any source read
+    fails or an epoch mismatches -- proven by that module's own
+    `classifies_invalid_components_and_never_combines_epochs` and
+    `conversion_classifies_interval_cpu_and_power_failure_paths` tests -- so
+    a live *valid* sample missing its CPU or temperature measurement should
+    not normally occur. `PolicyInput` itself carries no such guarantee
+    (a recorded/crafted trace can report `valid: true` with an absent
+    field), so `MissingCpu`/`MissingTemperature` are handled explicitly by
+    `evaluate_boost_dwell_sample` rather than assumed impossible; this
+    citation is recorded in both the module doc comment and
+    `evaluate_boost_dwell_sample`'s own doc comment, per the task's
+    instruction to verify and cite it rather than merely assert it.
+  - **Counter overflow:** `low_load_dwell_samples.saturating_add(1)` --
+    tested at `u32::MAX`
+    (`dwell_counter_saturates_at_u32_max_without_panicking`: dwell starts at
+    `u32::MAX`, a qualifying sample arrives, the counter stays at
+    `u32::MAX` with no panic or wraparound).
+  - **Interim gap, honestly carried forward from Slice 4.3 (unchanged):** an
+    invalid sample resets dwell but the state stays in `Boost`, not
+    `Degraded` (`dwell_resets_on_invalid_sample_but_stays_in_boost`) --
+    Slice 4.5 will redirect invalid samples to `Degraded` instead, exactly
+    as Slice 4.3's own doc comment already promised.
+  - **Discontinuity decision (adjudicated, per the task's instruction):** no
+    separate configured-discontinuity rule was added at the reducer level.
+    Stale telemetry already surfaces as sample invalidity upstream (the same
+    `convert_observation` classification cited above), which resets dwell
+    via `BoostDwellResetReason::InvalidSample` -- that *is* the
+    discontinuity mechanism, recorded in `step_boost`'s own doc comment with
+    a pointer to the sampler's staleness tests. A large forward time jump
+    only affects the elapsed-duration check (it can satisfy minimum
+    duration early); this is acceptable because exit still separately
+    requires `exit_valid_samples` *consecutive* qualifying samples, which a
+    single jumped sample can never satisfy alone
+    (`large_forward_time_jump_satisfies_duration_early_but_exit_still_requires_dwell`,
+    a 1000-second jump on an otherwise-fresh `Boost` entry: duration becomes
+    satisfied immediately but dwell is still only 1/3). Repeated timestamps
+    leave `elapsed` unchanged (zero) but do not block dwell from
+    incrementing on a qualifying sample
+    (`repeated_timestamps_leave_elapsed_unchanged_and_still_count_dwell`).
+  - **Exit gate, "by construction" (per the task's explicit either/or
+    instruction):** exit requires all three of `duration.satisfied`,
+    `dwell.satisfied`, and the current sample's temperature strictly below
+    the ceiling. The third condition is proven true by construction rather
+    than re-checked: `exit_valid_samples` is validated strictly positive
+    (`config.rs`'s pre-existing `exit_valid_samples_zero_is_rejected`), and
+    the dwell counter only becomes nonzero via `DwellOutcome::Incremented`
+    on the *current* sample (every `Reset` zeroes it), so
+    `dwell.satisfied` necessarily means this sample's own outcome was
+    `Incremented`, which itself only happens when temperature is
+    `BelowCeiling`. `step_boost` extracts
+    `measured_temperature_millidegrees` via `sample.apu_temperature().expect(..)`
+    with the argument spelled out inline at the call site (mirroring
+    `thermal.rs`'s existing `.expect("validated Celsius converts to u32
+    Kelvin")`-style precedent for a type-level invariant proven elsewhere)
+    rather than a second temperature comparison or an `unreachable!` match
+    arm. `step_exits_boost_when_all_three_conditions_hold` proves the full
+    `Reason::ExitingBoost` payload with exact evaluated values; the three
+    duration-boundary tests above double as exit tests once dwell is also
+    satisfied.
+  - **No-exit reason:** `Reason::RemainingBoost` was upgraded from Slice
+    4.2's two-field shell to `{ boost_started_at, duration: DurationRequirement,
+    dwell: DwellProgress, temperature: ExitTemperatureStatus, dwell_outcome:
+    DwellOutcome }` -- every currently-failing condition named with its
+    exact evaluated values, structured data throughout, never a re-derived
+    string. `remaining_boost_reason_identifies_every_currently_failing_condition`
+    proves a sample where neither duration nor dwell is yet satisfied
+    carries both facts accurately. The `Display` goldens
+    (`duration_requirement_golden_encoding`, `dwell_progress_golden_encoding`,
+    `exit_temperature_status_golden_encoding_for_every_variant`,
+    `boost_dwell_reset_reason_golden_encoding_for_every_variant`,
+    `dwell_outcome_golden_encoding`, `remaining_boost_reason_golden_encoding`,
+    `exiting_boost_reason_golden_encoding`) were extended for every new
+    variant/shape, keeping the same nanosecond/percent/millidegree encoding
+    style Slice 4.3's `CpuEntryTrigger`/`RiseEntryTrigger` already
+    established.
+  - **No-oscillation guarantee (documented, not prevented, per the task's
+    explicit instruction):** `exit_cpu_percent` is validated strictly below
+    `enter_cpu_percent`
+    (`config.rs`'s pre-existing `exit_cpu_percent_must_be_strictly_below_enter_cpu_percent`),
+    so a single sample can never simultaneously satisfy `Boost`'s exit
+    low-load rule and `Responsive`'s entry CPU rule
+    (`single_sample_cannot_both_exit_boost_and_trigger_reentry_by_construction`:
+    the exact exiting sample, hypothetically fed to `Responsive`, does not
+    re-enter). A rise-triggered re-entry on the very next sample after an
+    exit is still possible and is correct, expected behavior -- design §14
+    has no cooldown/anti-oscillation period -- proven and documented rather
+    than prevented by
+    `boost_exit_followed_by_rise_triggered_reentry_on_the_next_sample_is_correct`.
+- **Refactor (clippy-driven, no behavior change):** the initial `step_boost`
+  logic was written inline inside `step`'s `PolicyState::Boost` match arm;
+  clippy's `too_many_lines` (>100 in `step`) and `missing_panics_doc` (the
+  `.expect` reachable directly from a `pub fn`) findings were fixed by
+  extracting the entire Boost branch into a private `step_boost` helper
+  (which is not `pub`, so `missing_panics_doc` no longer applies, and
+  carries its own `# Panics` doc section documenting why the one `.expect`
+  is unreachable in practice) rather than suppressing either lint.
+  `evaluate_boost_dwell_sample`'s `if sample.validity() != PolicyValidity::Valid
+  { .. } else { .. }` was also flipped to `if ... == Valid { .. } else { ..
+  }` per clippy's `if_not_else` finding. Re-ran `timeout 120s cargo test
+  --lib policy:: -- --nocapture` after each fix: 75 tests, all passing
+  throughout (no test needed to change for either refactor).
+- **Reuse, not duplication:** `evaluate_boost_dwell_sample`/`step_boost`
+  read `PolicyConfig::exit_cpu_percent`/`exit_apu_below_c`/`minimum_boost`/
+  `exit_valid_samples`/`boost_profile_name`/`baseline_profile_name` through
+  their existing accessors with no reparsing; `CpuUtilization`'s derived
+  `PartialOrd` is used directly for the low-load `<=` comparison, mirroring
+  Slice 4.3's entry-criteria precedent exactly. No new percent- or
+  temperature-bounds-checking code was written anywhere in `config.rs` or
+  `thermal.rs` for this slice.
+- **Green:** `timeout 120s cargo test --lib policy:: -- --nocapture` (75
+  tests, up from the Slice 4.3 baseline of 48 -- 1 carry-in-fix test + 26
+  Boost dwell/exit tests, all passing). `timeout 60s cargo fmt --all --
+  --check` clean after one `cargo fmt --all` pass (reflowed several
+  `let ... else` destructuring patterns and one long match arm).
+  `timeout 240s cargo clippy --all-targets --all-features -- -D warnings`
+  clean after the three fixes above (`if_not_else`, `missing_panics_doc`,
+  `too_many_lines`) -- zero warnings on the following run. `timeout 300s
+  cargo test --all-targets --all-features`: 667 hardware-independent tests
+  passed (up from Slice 4.3's 640; both hardware integration tests remained
+  ignored and were not selected), 0 failed. `timeout 120s cargo +1.85.0
+  check --all-targets --all-features` passed.
+- **Safety:** `grep`-confirmed the only `crate::ec`/`crate::transaction`
+  mentions anywhere in `src/policy.rs` remain inside its own doc comment
+  (never an import). No `unsafe` anywhere in `src/policy.rs`. No real
+  `/proc`, `/sys`, DMI, hwmon, power-supply path, or `/dev/cros_ec` was
+  opened -- every new test uses the existing `TraceSample`-based fixture
+  pattern (`boost_input`, a new local helper mirroring Slice 4.3's
+  `trace_input` exactly, extended to independently control validity,
+  aggregate CPU percent, and raw APU millidegree temperature -- the three
+  fields `Boost`'s dwell/exit evaluation reads) rather than driving the real
+  hwmon/`/proc/stat` pipeline for every threshold boundary. No ignored/
+  hardware test, write-capable command, or git write command ran. No Cargo
+  dependency, `unsafe` code, or new binary was added.
+  `docs/impl-log/prompts/phase-3-claude.md` was not read or touched this
+  session (confirmed via `git diff` showing only its pre-existing,
+  already-uncommitted single-line addition, unchanged by this session).
+- **Not validated here (parent-owned):** coverage
+  (`cargo +nightly-2026-07-18 llvm-cov`) and `make mutation-policy`/`make
+  mutation-config` were deliberately not run.
+- **Not yet satisfied / honest scope note:** `Degraded`'s recovery criteria
+  remain entirely unimplemented (Slice 4.5's own scope, untouched here
+  except that this slice's own doc comments repeatedly point forward to it
+  for the invalid-sample-stays-in-Boost interim behavior). No test exists
+  for "temperature at/above ceiling is the *only* blocker while duration and
+  dwell are both otherwise satisfied" -- this combination is structurally
+  impossible given this slice's own design: a temperature failure always
+  also resets dwell to zero on the same sample (`TemperatureAtOrAboveCeiling`
+  is one of `DwellOutcome::Reset`'s five causes), so dwell can never be
+  simultaneously satisfied when the current sample's own temperature check
+  just failed. This is recorded here as a deliberate non-gap rather than a
+  missed test.
+
+Parent broad gate and mutation (2026-07-19, orchestrator-run):
+
+- After independently inspecting the diff (the `step_boost` gate's
+  by-construction temperature invariant -- dwell satisfaction implies this
+  sample's own outcome was `Incremented`, which requires a present
+  below-ceiling temperature -- the dwell-evaluation ordering, the exact
+  integer millidegree ceiling comparison, and the `from_trace_sample`
+  zero-interval carry-in fix), the orchestrator's canonical `timeout 500s
+  make check` passed: 667 hardware-independent tests (ignored hardware
+  tests not selected), pinned-nightly coverage at 98.40% workspace lines
+  against the 98.2% floor. `policy.rs`'s eleven listed line misses are all
+  test-module `panic!` guard bodies (the accepted
+  never-called-unless-the-test-already-failed pattern), verified
+  individually by the orchestrator.
+- `MUTANTS_JOBS=1 timeout 580s make mutation-policy`: 63 mutants tested in
+  66 seconds, 48 caught, 15 compile-time-unviable `Default::default()`
+  substitutions, 0 missed, 0 timeouts -- the boost dwell/exit comparisons,
+  conjunctions, and reset logic all have killing tests.
 
 ## Slice 4.5: degraded transitions and write suppression
 

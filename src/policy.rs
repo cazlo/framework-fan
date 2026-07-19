@@ -9,15 +9,128 @@
 //! `crate::ec`/`crate::transaction`. This module imports neither.
 //!
 //! Slice 4.2 defined the reducer's state/decision/reason *shapes* and a
-//! no-I/O shell with no transition threshold logic. Slice 4.3 (this change)
-//! implements the first real transition: `Responsive` -> `Boost` entry on
-//! measured CPU utilization and/or APU temperature rise (design §14).
-//! `Boost` -> `Responsive` dwell/exit (Slice 4.4) and `Degraded` transitions
-//! (Slice 4.5) are still unimplemented: `Boost` and `Degraded` samples still
+//! no-I/O shell with no transition threshold logic. Slice 4.3 implemented
+//! the first real transition: `Responsive` -> `Boost` entry on measured CPU
+//! utilization and/or APU temperature rise (design §14). Slice 4.4 (this
+//! change) implements `Boost` -> `Responsive` dwell/exit. `Degraded`
+//! transitions (Slice 4.5) are still unimplemented: `Degraded` samples still
 //! return the unchanged "remaining" shell decision Slice 4.2 established,
-//! carrying an explicit [`Reason::RemainingBoost`] or
-//! [`Reason::RemainingDegraded`] variant -- never a placeholder "not yet
-//! implemented" value.
+//! carrying an explicit [`Reason::RemainingDegraded`] variant -- never a
+//! placeholder "not yet implemented" value.
+//!
+//! # Boost dwell/exit (Slice 4.4, design §14)
+//!
+//! While in `Boost`, every sample is evaluated by
+//! `evaluate_boost_dwell_sample` and folded into the dwell counter
+//! (`PolicyState::Boost::low_load_dwell_samples`) via [`DwellOutcome`]:
+//!
+//! - **Low-load rule (decided, INCLUSIVE, mirroring entry):** a sample is
+//!   low-load when [`PolicyInput::aggregate_cpu_percent`] is present and
+//!   `measured <= exit_cpu_percent`. Boundary-tested strictly-below/
+//!   exactly-at/strictly-above (`low_load_strictly_below_exit_threshold_increments_dwell`/
+//!   `low_load_exactly_at_exit_threshold_increments_dwell_inclusive`/
+//!   `high_load_strictly_above_exit_threshold_resets_dwell`).
+//! - **Temperature rule (decided):** exit requires the sample's
+//!   [`PolicyInput::apu_temperature`] present and strictly below
+//!   `exit_apu_below_c * 1000` millidegrees, compared in exact `i64`
+//!   arithmetic (`measured_millidegrees < ceiling_millidegrees`), never a
+//!   float ratio. "Below" is literal: exactly at the ceiling does not
+//!   qualify. Boundary-tested at 64999/65000/65001 against a 65 °C ceiling
+//!   (`temperature_strictly_below_ceiling_increments_dwell`/
+//!   `temperature_exactly_at_ceiling_resets_dwell`/
+//!   `temperature_strictly_above_ceiling_resets_dwell`).
+//! - **Minimum duration rule (decided, INCLUSIVE):** `elapsed =
+//!   sample.timestamp() - boost_started_at`, computed with
+//!   [`Duration::saturating_sub`] (never [`crate::telemetry::MonotonicTime::elapsed_since`],
+//!   which errors on a backwards timestamp instead of saturating) --
+//!   defensive only: a live sampler's monotonic clock never goes backwards
+//!   past a state's own recorded entry time, but a hand-edited/corrupt
+//!   trace could replay one, and this reducer must never panic on it.
+//!   Satisfied when `elapsed >= minimum_boost`. Boundary-tested at
+//!   4.999s/5.000s/5.001s against a 5s minimum
+//!   (`duration_strictly_before_minimum_does_not_exit`/
+//!   `duration_exactly_at_minimum_exits_inclusive`/
+//!   `duration_strictly_after_minimum_exits`).
+//! - **Dwell evolution:** a valid, low-load, strictly-below-ceiling sample
+//!   increments the dwell counter with [`u32::saturating_add`] (tested at
+//!   `u32::MAX`, `dwell_counter_saturates_at_u32_max_without_panicking`);
+//!   every other case (high load, at/above-ceiling temperature, missing
+//!   CPU, missing temperature, or an invalid sample --
+//!   [`BoostDwellResetReason`]'s five variants) resets it to zero. The
+//!   missing-CPU/missing-temperature resets are defensive: a *valid* sample
+//!   with either field absent should not normally occur --
+//!   `crate::sampler::convert_observation` marks a sample invalid whenever
+//!   any component read fails or its epoch is stale
+//!   (`sampler.rs::tests::classifies_invalid_components_and_never_combines_epochs`/
+//!   `conversion_classifies_interval_cpu_and_power_failure_paths`) -- but
+//!   [`PolicyInput`] itself carries no such guarantee, so both are handled
+//!   explicitly rather than assumed impossible. **Interim, honest gap
+//!   (unchanged from Slice 4.3):** an invalid sample resets dwell but the
+//!   state stays in `Boost` rather than moving to `Degraded`
+//!   (`dwell_resets_on_invalid_sample_but_stays_in_boost`) -- Slice 4.5 will
+//!   redirect invalid samples there instead.
+//! - **Discontinuity decision (adjudicated):** no separate
+//!   configured-discontinuity rule is added at this reducer level. Stale
+//!   telemetry already surfaces as sample invalidity upstream (the same
+//!   `convert_observation` classification cited above), which resets dwell
+//!   via `BoostDwellResetReason::InvalidSample` -- that *is* the
+//!   discontinuity mechanism. A large forward time jump only affects the
+//!   elapsed-duration check (it can satisfy minimum duration early); this
+//!   is acceptable since exit still separately requires
+//!   `exit_valid_samples` *consecutive* qualifying samples, which a single
+//!   jumped sample can never satisfy alone
+//!   (`large_forward_time_jump_satisfies_duration_early_but_exit_still_requires_dwell`).
+//!   Repeated timestamps leave `elapsed` unchanged (zero, relative to the
+//!   still-current `boost_started_at`) but do not block dwell from
+//!   incrementing on a qualifying sample
+//!   (`repeated_timestamps_leave_elapsed_unchanged_and_still_count_dwell`).
+//! - **Exit:** only when all three conditions hold on the *current* sample
+//!   -- minimum duration, post-evolution dwell `>= exit_valid_samples`, and
+//!   this sample's own temperature strictly below the ceiling. The third
+//!   condition is proven true **by construction, not a redundant
+//!   re-check**: `exit_valid_samples` is validated strictly positive
+//!   (`config.rs`'s `exit_valid_samples_zero_is_rejected`), and the dwell
+//!   counter only becomes nonzero via `DwellOutcome::Incremented` on the
+//!   *current* sample (every `Reset` zeroes it), so satisfying the dwell
+//!   requirement necessarily means the current sample's own outcome was
+//!   `Incremented`, which itself only happens when temperature is
+//!   `BelowCeiling`. `step`'s own comment at the `Boost` exit branch
+//!   documents this argument inline via a `.expect(..)` rather than a
+//!   second temperature comparison. Exit produces `next_state:
+//!   Responsive`, `disposition: DesiredProfile(baseline)`, and
+//!   [`Reason::ExitingBoost`] carrying the exact evaluated values.
+//! - **No-exit reason:** [`Reason::RemainingBoost`] identifies every
+//!   currently-failing condition with its exact evaluated values --
+//!   [`DurationRequirement`] (elapsed/required/satisfied),
+//!   [`DwellProgress`] (samples/required/satisfied),
+//!   [`ExitTemperatureStatus`] (measured-vs-ceiling or missing), and
+//!   [`DwellOutcome`] (whether *this* sample's own evolution incremented or
+//!   reset the counter, and why) -- structured data throughout, never a
+//!   re-derived string.
+//! - **No-oscillation guarantee:** `exit_cpu_percent` is validated strictly
+//!   below `enter_cpu_percent`
+//!   (`exit_cpu_percent_must_be_strictly_below_enter_cpu_percent` in
+//!   `config.rs`), so a single sample can never simultaneously satisfy
+//!   `Boost`'s exit low-load rule and `Responsive`'s entry CPU rule
+//!   (`single_sample_cannot_both_exit_boost_and_trigger_reentry_by_construction`).
+//!   A rise-triggered re-entry on the very *next* sample after an exit is
+//!   still possible and is correct, expected behavior -- design §14 has no
+//!   cooldown/anti-oscillation period, and this is documented rather than
+//!   prevented (`boost_exit_followed_by_rise_triggered_reentry_on_the_next_sample_is_correct`).
+//!
+//! # Carry-in fix: zero-interval recorded APU rise (Slice 4.4)
+//!
+//! [`PolicyInput::from_trace_sample`] now rejects a recorded APU rise whose
+//! `elapsed_nanos` is zero
+//! ([`PolicyInputConversionError::ApuRiseZeroInterval`]). Live sampling can
+//! never produce this: `crate::sampler::apu_rise` returns
+//! `IntervalError::Zero` before an `ApuTemperatureRise` with a zero interval
+//! can ever be constructed. But a recorded trace's raw `elapsed_nanos` field
+//! has no such protection, and a zero interval made
+//! [`PolicyApuRise::is_at_least_millidegrees_per_second`]'s comparison
+//! trivially true for any non-negative threshold (`delta * 1_000_000_000 >=
+//! threshold * 0`) -- a crafted or corrupt trace could otherwise spuriously
+//! trigger `Responsive` -> `Boost` entry logic on replay.
 //!
 //! # Entry criteria (Slice 4.3, design §14)
 //!
@@ -201,6 +314,18 @@ pub enum PolicyInputConversionError {
     /// The recorded APU temperature is not a valid [`MilliCelsius`] (below
     /// absolute zero).
     ApuTemperature(TemperatureError),
+    /// The recorded APU rise's `elapsed_nanos` is zero (Phase 4 Slice 4.4
+    /// carry-in fix). Live sampling can never produce this:
+    /// [`crate::sampler::apu_rise`] returns `IntervalError::Zero` before an
+    /// [`crate::sampler::ApuTemperatureRise`] with a zero interval can ever
+    /// be constructed. But a recorded trace's raw `elapsed_nanos` field has
+    /// no such protection, and
+    /// [`PolicyApuRise::is_at_least_millidegrees_per_second`]'s zero-divisor
+    /// comparison (`delta * 1_000_000_000 >= threshold * 0`) is trivially
+    /// satisfied by any non-negative threshold -- a crafted or corrupt trace
+    /// could otherwise spuriously trigger `Responsive` -> `Boost` entry
+    /// logic on replay.
+    ApuRiseZeroInterval,
 }
 
 impl fmt::Display for PolicyInputConversionError {
@@ -210,6 +335,9 @@ impl fmt::Display for PolicyInputConversionError {
                 write!(formatter, "recorded aggregate CPU utilization: {error}")
             }
             Self::ApuTemperature(error) => write!(formatter, "recorded APU temperature: {error}"),
+            Self::ApuRiseZeroInterval => formatter.write_str(
+                "recorded APU rise: elapsed interval was zero (crate::sampler::apu_rise never produces this from live sampling)",
+            ),
         }
     }
 }
@@ -287,10 +415,19 @@ impl PolicyInput {
             .map(|temperatures| MilliCelsius::new(temperatures[3]))
             .transpose()
             .map_err(PolicyInputConversionError::ApuTemperature)?;
-        let apu_rise = sample.apu_rise.map(|rise| PolicyApuRise {
-            delta_millidegrees: rise.delta_millidegrees,
-            elapsed_nanos: rise.elapsed_nanos,
-        });
+        let apu_rise = sample
+            .apu_rise
+            .map(|rise| {
+                if rise.elapsed_nanos == 0 {
+                    Err(PolicyInputConversionError::ApuRiseZeroInterval)
+                } else {
+                    Ok(PolicyApuRise {
+                        delta_millidegrees: rise.delta_millidegrees,
+                        elapsed_nanos: rise.elapsed_nanos,
+                    })
+                }
+            })
+            .transpose()?;
         let validity = if sample.validity.valid {
             PolicyValidity::Valid
         } else {
@@ -466,6 +603,193 @@ impl fmt::Display for RiseEntryTrigger {
     }
 }
 
+/// Whether `Boost`'s minimum-duration exit criterion is satisfied (design
+/// §14, Phase 4 Slice 4.4). `elapsed` is `sample.timestamp() -
+/// boost_started_at`, computed with [`Duration::saturating_sub`] rather than
+/// [`MonotonicTime::elapsed_since`] (which would instead *error* on a
+/// backwards timestamp): a sample timestamp before `boost_started_at`
+/// (defensive only -- a live sampler's monotonic clock never goes backwards,
+/// but a hand-edited/corrupt trace could still replay one) yields exactly
+/// zero elapsed time rather than a reducer panic or an unrepresentable
+/// negative duration. **Decided rule: INCLUSIVE at the boundary** --
+/// `elapsed == required` satisfies the criterion, mirroring Slice 4.3's
+/// entry-comparison precedent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DurationRequirement {
+    pub elapsed: Duration,
+    pub required: Duration,
+    pub satisfied: bool,
+}
+
+impl fmt::Display for DurationRequirement {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "elapsed {}ns >= minimum {}ns: {}",
+            self.elapsed.as_nanos(),
+            self.required.as_nanos(),
+            self.satisfied
+        )
+    }
+}
+
+/// Whether `Boost`'s consecutive-low-load-dwell exit criterion is satisfied
+/// (design §14, Phase 4 Slice 4.4). `samples` is the dwell counter's value
+/// *after* this sample's evolution (see [`DwellOutcome`]) has already been
+/// applied. **Decided rule: INCLUSIVE** -- `samples >= required` satisfies
+/// the criterion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DwellProgress {
+    pub samples: u32,
+    pub required: u32,
+    pub satisfied: bool,
+}
+
+impl fmt::Display for DwellProgress {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "dwell {}/{} samples: {}",
+            self.samples, self.required, self.satisfied
+        )
+    }
+}
+
+/// This sample's APU temperature compared against `Boost`'s exit ceiling
+/// (design §14, Phase 4 Slice 4.4): `exit_apu_below_c * 1000` compared to
+/// [`PolicyInput::apu_temperature`]'s raw millidegrees in exact `i64`
+/// arithmetic -- never a float-rounded comparison. **Decided rule: "below"
+/// is literal** -- a measurement exactly at the ceiling is `AtOrAboveCeiling`,
+/// not `BelowCeiling`; only a *missing* measurement is distinguished from a
+/// measurement that failed the comparison, since [`Reason::RemainingBoost`]
+/// must be able to say which happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitTemperatureStatus {
+    BelowCeiling {
+        measured_millidegrees: i64,
+        ceiling_millidegrees: i64,
+    },
+    AtOrAboveCeiling {
+        measured_millidegrees: i64,
+        ceiling_millidegrees: i64,
+    },
+    Missing {
+        ceiling_millidegrees: i64,
+    },
+}
+
+impl fmt::Display for ExitTemperatureStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BelowCeiling {
+                measured_millidegrees,
+                ceiling_millidegrees,
+            } => write!(
+                formatter,
+                "temperature {measured_millidegrees}m\u{b0}C < ceiling {ceiling_millidegrees}m\u{b0}C"
+            ),
+            Self::AtOrAboveCeiling {
+                measured_millidegrees,
+                ceiling_millidegrees,
+            } => write!(
+                formatter,
+                "temperature {measured_millidegrees}m\u{b0}C >= ceiling {ceiling_millidegrees}m\u{b0}C"
+            ),
+            Self::Missing {
+                ceiling_millidegrees,
+            } => write!(
+                formatter,
+                "temperature missing (ceiling {ceiling_millidegrees}m\u{b0}C)"
+            ),
+        }
+    }
+}
+
+/// Exactly why a `Boost` sample's dwell counter was reset to zero rather
+/// than incremented (design §14, Phase 4 Slice 4.4). Evaluated in this
+/// declared precedence order when more than one condition holds at once
+/// (`evaluate_boost_dwell_sample`'s own doc comment repeats this order):
+/// [`InvalidSample`] first (an invalid sample's other fields are
+/// untrustworthy, so no more specific reason is derived from them), then
+/// [`MissingCpu`], then [`HighLoad`], then [`MissingTemperature`], then
+/// [`TemperatureAtOrAboveCeiling`].
+///
+/// [`InvalidSample`]: Self::InvalidSample
+/// [`MissingCpu`]: Self::MissingCpu
+/// [`HighLoad`]: Self::HighLoad
+/// [`MissingTemperature`]: Self::MissingTemperature
+/// [`TemperatureAtOrAboveCeiling`]: Self::TemperatureAtOrAboveCeiling
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BoostDwellResetReason {
+    /// The sample itself was invalid ([`PolicyValidity::Invalid`]). This is
+    /// an honest interim behavior (Slice 4.4): the dwell counter resets but
+    /// the state stays in `Boost` rather than moving to `Degraded` --
+    /// Slice 4.5 will redirect invalid samples there instead.
+    InvalidSample,
+    /// The sample had no aggregate CPU utilization measurement. Defensive:
+    /// `crate::sampler::convert_observation` normally marks a sample with a
+    /// missing source invalid anyway (see this module's completion log for
+    /// the citation), so this is reachable only through a trace/fixture
+    /// that reports `valid: true` without an aggregate CPU measurement.
+    MissingCpu,
+    /// Measured CPU utilization was strictly above `exit_cpu_percent` (the
+    /// low-load rule's inclusive boundary, mirrored here: `measured <=
+    /// threshold` is low-load, so only strictly-above resets).
+    HighLoad {
+        measured: CpuUtilization,
+        threshold: CpuUtilization,
+    },
+    /// The sample had no APU temperature measurement. Defensive, for the
+    /// same reason as [`MissingCpu`](Self::MissingCpu).
+    MissingTemperature,
+    /// Measured APU temperature was at or above the exit ceiling (the
+    /// temperature rule's literal "below" boundary).
+    TemperatureAtOrAboveCeiling {
+        measured_millidegrees: i64,
+        ceiling_millidegrees: i64,
+    },
+}
+
+impl fmt::Display for BoostDwellResetReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSample => formatter.write_str("sample invalid"),
+            Self::MissingCpu => formatter.write_str("cpu measurement missing"),
+            Self::HighLoad {
+                measured,
+                threshold,
+            } => write!(formatter, "cpu {measured} > threshold {threshold}"),
+            Self::MissingTemperature => formatter.write_str("temperature measurement missing"),
+            Self::TemperatureAtOrAboveCeiling {
+                measured_millidegrees,
+                ceiling_millidegrees,
+            } => write!(
+                formatter,
+                "temperature {measured_millidegrees}m\u{b0}C >= ceiling {ceiling_millidegrees}m\u{b0}C"
+            ),
+        }
+    }
+}
+
+/// What happened to `Boost`'s dwell counter on this sample (design §14,
+/// Phase 4 Slice 4.4): either it was incremented (this sample qualified --
+/// valid, low-load, and strictly below the exit temperature ceiling), or it
+/// was reset to zero for exactly one of [`BoostDwellResetReason`]'s causes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DwellOutcome {
+    Incremented,
+    Reset(BoostDwellResetReason),
+}
+
+impl fmt::Display for DwellOutcome {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Incremented => formatter.write_str("dwell incremented"),
+            Self::Reset(reason) => write!(formatter, "dwell reset ({reason})"),
+        }
+    }
+}
+
 /// A structured reason [`step`] reached its [`Decision`], carrying the exact
 /// values it was decided on. Every variant carries only already-typed data
 /// -- never a re-derived string -- and (Slice 4.3 onward) [`EnteringBoost`]
@@ -492,11 +816,37 @@ pub enum Reason {
         cpu_triggered: Option<CpuEntryTrigger>,
         rise_triggered: Option<RiseEntryTrigger>,
     },
-    /// Slice 4.2's shell: `Boost` has no dwell/exit criteria implemented
-    /// yet (Slice 4.4).
+    /// `Boost` remains `Boost` (Phase 4 Slice 4.4): at least one of the
+    /// three exit conditions did not hold on this sample. Every condition
+    /// currently preventing exit is carried with its exact evaluated
+    /// values -- `duration`/`dwell` each say whether *that* condition alone
+    /// is satisfied, `temperature` says this sample's own measured-vs-
+    /// ceiling status, and `dwell_outcome` says whether this sample's own
+    /// dwell counter was incremented or reset (and why).
     RemainingBoost {
         boost_started_at: MonotonicTime,
-        low_load_dwell_samples: u32,
+        duration: DurationRequirement,
+        dwell: DwellProgress,
+        temperature: ExitTemperatureStatus,
+        dwell_outcome: DwellOutcome,
+    },
+    /// `Boost` -> `Responsive` (Phase 4 Slice 4.4): all three exit
+    /// conditions held on this sample -- minimum duration, (post-evolution)
+    /// dwell, and this sample's own temperature strictly below the exit
+    /// ceiling. `duration`/`dwell` are both necessarily `satisfied: true`;
+    /// `measured_temperature_millidegrees`/`ceiling_millidegrees` are
+    /// carried directly (not `ExitTemperatureStatus`) because this variant
+    /// is only ever constructed when the status is `BelowCeiling` -- by
+    /// construction, dwell can only satisfy `exit_valid_samples` (validated
+    /// strictly positive) when *this* sample's own outcome was
+    /// `DwellOutcome::Incremented`, which itself requires a present
+    /// temperature strictly below the ceiling. See `step`'s own comment at
+    /// the `Boost` exit branch for the full argument.
+    ExitingBoost {
+        duration: DurationRequirement,
+        dwell: DwellProgress,
+        measured_temperature_millidegrees: i64,
+        ceiling_millidegrees: i64,
     },
     /// Slice 4.2's shell: `Degraded` has no recovery criteria implemented
     /// yet (Slice 4.5).
@@ -527,11 +877,23 @@ impl fmt::Display for Reason {
             }
             Self::RemainingBoost {
                 boost_started_at,
-                low_load_dwell_samples,
+                duration,
+                dwell,
+                temperature,
+                dwell_outcome,
             } => write!(
                 formatter,
-                "remaining boost (started at {}ns, low-load dwell {low_load_dwell_samples} samples): no exit criteria implemented until slice 4.4",
+                "remaining boost (started at {}ns, {duration}, {dwell}, {temperature}, {dwell_outcome})",
                 boost_started_at.get().as_nanos()
+            ),
+            Self::ExitingBoost {
+                duration,
+                dwell,
+                measured_temperature_millidegrees,
+                ceiling_millidegrees,
+            } => write!(
+                formatter,
+                "exiting boost ({duration}, {dwell}, temperature {measured_temperature_millidegrees}m\u{b0}C < ceiling {ceiling_millidegrees}m\u{b0}C)"
             ),
             Self::RemainingDegraded {
                 consecutive_valid_samples,
@@ -584,18 +946,214 @@ fn evaluate_entry_criteria(
     (cpu_triggered, rise_triggered)
 }
 
+/// Evaluates one `Boost` sample's dwell/temperature qualification (design
+/// §14, Phase 4 Slice 4.4). Returns the exact [`DwellOutcome`] (whether the
+/// dwell counter should be incremented or reset, and why) and this sample's
+/// own [`ExitTemperatureStatus`].
+///
+/// **Precedence order when disqualifying** (matches
+/// [`BoostDwellResetReason`]'s own doc comment): an invalid sample is
+/// reported as [`BoostDwellResetReason::InvalidSample`] outright -- its
+/// other fields are not trusted enough to derive a more specific reason
+/// from. Otherwise, a missing CPU measurement, then high load, then a
+/// missing temperature, then an at/above-ceiling temperature are checked in
+/// that order. **Defensive note:** a *valid* sample with a missing CPU or
+/// temperature measurement should not normally occur --
+/// `crate::sampler::convert_observation` marks a sample invalid whenever any
+/// of its component reads fails or its epoch is stale (see this module's
+/// completion log for the exact citation) -- but `PolicyInput` itself makes
+/// no such guarantee (a recorded/crafted trace can report `valid: true`
+/// with an absent field), so both are handled explicitly rather than
+/// assumed impossible.
+///
+/// **Low-load rule (inclusive):** a sample is low-load when
+/// `aggregate_cpu_percent` is present and `measured <= exit_cpu_percent`;
+/// only strictly-above resets.
+///
+/// **Temperature rule:** the exit ceiling is `exit_apu_below_c * 1000`
+/// millidegrees, compared against the sample's raw millidegree
+/// `apu_temperature` in exact `i64` arithmetic (never a float ratio).
+/// "Below" is literal: `measured < ceiling`, so a measurement exactly at the
+/// ceiling does not qualify.
+fn evaluate_boost_dwell_sample(
+    config: &PolicyConfig,
+    sample: &PolicyInput,
+) -> (DwellOutcome, ExitTemperatureStatus) {
+    let ceiling_millidegrees = i64::from(config.exit_apu_below_c().get()) * 1_000;
+    let temperature = match sample.apu_temperature() {
+        None => ExitTemperatureStatus::Missing {
+            ceiling_millidegrees,
+        },
+        Some(measured) => {
+            let measured_millidegrees = measured.get();
+            if measured_millidegrees < ceiling_millidegrees {
+                ExitTemperatureStatus::BelowCeiling {
+                    measured_millidegrees,
+                    ceiling_millidegrees,
+                }
+            } else {
+                ExitTemperatureStatus::AtOrAboveCeiling {
+                    measured_millidegrees,
+                    ceiling_millidegrees,
+                }
+            }
+        }
+    };
+
+    let outcome = if sample.validity() == PolicyValidity::Valid {
+        match sample.aggregate_cpu_percent() {
+            None => DwellOutcome::Reset(BoostDwellResetReason::MissingCpu),
+            Some(measured) => {
+                let threshold = config.exit_cpu_percent();
+                if measured > threshold {
+                    DwellOutcome::Reset(BoostDwellResetReason::HighLoad {
+                        measured,
+                        threshold,
+                    })
+                } else {
+                    match temperature {
+                        ExitTemperatureStatus::Missing { .. } => {
+                            DwellOutcome::Reset(BoostDwellResetReason::MissingTemperature)
+                        }
+                        ExitTemperatureStatus::AtOrAboveCeiling {
+                            measured_millidegrees,
+                            ceiling_millidegrees,
+                        } => DwellOutcome::Reset(
+                            BoostDwellResetReason::TemperatureAtOrAboveCeiling {
+                                measured_millidegrees,
+                                ceiling_millidegrees,
+                            },
+                        ),
+                        ExitTemperatureStatus::BelowCeiling { .. } => DwellOutcome::Incremented,
+                    }
+                }
+            }
+        }
+    } else {
+        DwellOutcome::Reset(BoostDwellResetReason::InvalidSample)
+    };
+
+    (outcome, temperature)
+}
+
+/// `Boost`'s dwell/exit evaluation for one sample (design §14, Phase 4
+/// Slice 4.4), factored out of [`step`] only to keep that function short;
+/// see this module's top-of-file "Boost dwell/exit" doc section for the
+/// decided rules this implements (minimum duration, low-load/temperature
+/// dwell evolution, the discontinuity decision, and the exit/no-exit
+/// conditions).
+///
+/// # Panics
+///
+/// Never in practice: the single `.expect` below is guarded by an argument
+/// documented inline at its call site (`dwell.satisfied` can only be true
+/// when this sample's own [`DwellOutcome`] was `Incremented`, which itself
+/// requires a present APU temperature).
+fn step_boost(
+    config: &PolicyConfig,
+    boost_started_at: MonotonicTime,
+    low_load_dwell_samples: u32,
+    sample: &PolicyInput,
+) -> Decision {
+    // Discontinuity decision (Phase 4 Slice 4.4, adjudicated): no separate
+    // configured-discontinuity rule is added at this reducer level. Stale
+    // telemetry already surfaces as sample invalidity upstream
+    // (`crate::sampler::convert_observation`'s epoch-mismatch/interval
+    // classification, proven by `sampler.rs`'s own staleness tests
+    // `classifies_invalid_components_and_never_combines_epochs`/
+    // `conversion_classifies_interval_cpu_and_power_failure_paths`), which
+    // resets dwell here via `BoostDwellResetReason::InvalidSample` -- that
+    // *is* the discontinuity mechanism. A large forward time jump only
+    // affects `duration` (it can satisfy the minimum-duration check early);
+    // this is acceptable because exit still separately requires
+    // `exit_valid_samples` consecutive qualifying samples, which a single
+    // jumped sample can never satisfy alone. Repeated timestamps leave
+    // `duration.elapsed` at zero but do not block dwell from still
+    // incrementing on a qualifying sample -- both are exercised directly in
+    // this module's test suite.
+    let elapsed = sample
+        .timestamp()
+        .get()
+        .saturating_sub(boost_started_at.get());
+    let minimum_boost = config.minimum_boost();
+    let duration = DurationRequirement {
+        elapsed,
+        required: minimum_boost,
+        satisfied: elapsed >= minimum_boost,
+    };
+
+    let (outcome, temperature) = evaluate_boost_dwell_sample(config, sample);
+    let low_load_dwell_samples = match outcome {
+        DwellOutcome::Incremented => low_load_dwell_samples.saturating_add(1),
+        DwellOutcome::Reset(_) => 0,
+    };
+    let required_dwell_samples = config.exit_valid_samples();
+    let dwell = DwellProgress {
+        samples: low_load_dwell_samples,
+        required: required_dwell_samples,
+        satisfied: low_load_dwell_samples >= required_dwell_samples,
+    };
+
+    if duration.satisfied && dwell.satisfied {
+        // By construction, not a redundant re-check: `dwell.satisfied`
+        // means `low_load_dwell_samples >= required_dwell_samples`.
+        // `exit_valid_samples` is validated strictly positive (`config.rs`'s
+        // `exit_valid_samples_zero_is_rejected`), so `required_dwell_samples
+        // >= 1`. `low_load_dwell_samples` only became nonzero above via
+        // `DwellOutcome::Incremented` on *this* sample (every `Reset` sets
+        // it to exactly zero, and it started this call at some prior value
+        // that this function's own logic either incremented by one or
+        // zeroed) -- so satisfying the dwell requirement here necessarily
+        // means this sample's own outcome was `Incremented`, which itself
+        // only happens when `temperature` is `BelowCeiling`. The `.expect`
+        // below documents this invariant directly instead of re-deriving it
+        // with a second temperature comparison.
+        let measured_temperature_millidegrees = sample
+            .apu_temperature()
+            .expect(
+                "dwell.satisfied implies this sample's own DwellOutcome was Incremented, \
+                 which requires a present APU temperature strictly below the exit ceiling",
+            )
+            .get();
+        Decision {
+            next_state: PolicyState::Responsive,
+            disposition: WriteDisposition::DesiredProfile(
+                config.baseline_profile_name().to_owned(),
+            ),
+            reason: Reason::ExitingBoost {
+                duration,
+                dwell,
+                measured_temperature_millidegrees,
+                ceiling_millidegrees: i64::from(config.exit_apu_below_c().get()) * 1_000,
+            },
+        }
+    } else {
+        Decision {
+            next_state: PolicyState::Boost {
+                boost_started_at,
+                low_load_dwell_samples,
+            },
+            disposition: WriteDisposition::DesiredProfile(config.boost_profile_name().to_owned()),
+            reason: Reason::RemainingBoost {
+                boost_started_at,
+                duration,
+                dwell,
+                temperature,
+                dwell_outcome: outcome,
+            },
+        }
+    }
+}
+
 /// The pure policy reducer (design §14).
 ///
-/// `Responsive` -> `Boost` entry is implemented (Phase 4 Slice 4.3, see this
-/// module's top-of-file doc comment for the decided entry-criteria and
-/// disposition rules). `Boost`'s dwell/exit criteria (Slice 4.4) and
-/// `Degraded`'s recovery criteria (Slice 4.5) remain unimplemented: those
-/// two states still return their Slice-4.2-era "remaining" shell decision,
-/// unchanged except `Boost`'s disposition now also names the boost profile
-/// (a declarative fact that required no new dwell logic to add). This
-/// function never reads a clock or file, sleeps, logs, or executes an
-/// action -- its signature (only shared references in, one owned value out)
-/// is the proof.
+/// `Responsive` -> `Boost` entry (Phase 4 Slice 4.3) and `Boost` dwell/exit
+/// (Phase 4 Slice 4.4) are implemented -- see this module's top-of-file doc
+/// comment for the decided rules. `Degraded`'s recovery criteria (Slice 4.5)
+/// remain unimplemented: that state still returns its Slice-4.2-era
+/// "remaining" shell decision. This function never reads a clock or file,
+/// sleeps, logs, or executes an action -- its signature (only shared
+/// references in, one owned value out) is the proof.
 #[must_use]
 pub fn step(config: &PolicyConfig, state: &PolicyState, sample: &PolicyInput) -> Decision {
     match *state {
@@ -632,17 +1190,7 @@ pub fn step(config: &PolicyConfig, state: &PolicyState, sample: &PolicyInput) ->
         PolicyState::Boost {
             boost_started_at,
             low_load_dwell_samples,
-        } => Decision {
-            next_state: PolicyState::Boost {
-                boost_started_at,
-                low_load_dwell_samples,
-            },
-            disposition: WriteDisposition::DesiredProfile(config.boost_profile_name().to_owned()),
-            reason: Reason::RemainingBoost {
-                boost_started_at,
-                low_load_dwell_samples,
-            },
-        },
+        } => step_boost(config, boost_started_at, low_load_dwell_samples, sample),
         PolicyState::Degraded {
             consecutive_valid_samples,
             previous,
@@ -923,17 +1471,13 @@ mod tests {
 
     #[test]
     fn reason_golden_encoding_for_every_variant() {
+        // `RemainingBoost`/`ExitingBoost`'s (Slice 4.4) golden encodings live
+        // in their own dedicated tests below, alongside the sub-structures
+        // they carry (`DurationRequirement`/`DwellProgress`/
+        // `ExitTemperatureStatus`/`DwellOutcome`).
         assert_eq!(
             Reason::RemainingResponsive.to_string(),
             "remaining responsive: no entry criteria satisfied"
-        );
-        assert_eq!(
-            Reason::RemainingBoost {
-                boost_started_at: seconds(7),
-                low_load_dwell_samples: 2,
-            }
-            .to_string(),
-            "remaining boost (started at 7000000000ns, low-load dwell 2 samples): no exit criteria implemented until slice 4.4"
         );
         assert_eq!(
             Reason::RemainingDegraded {
@@ -1005,13 +1549,37 @@ mod tests {
 
     #[test]
     fn reason_equality_is_field_sensitive() {
+        let base_duration = DurationRequirement {
+            elapsed: Duration::from_secs(1),
+            required: Duration::from_secs(5),
+            satisfied: false,
+        };
+        let base_dwell = DwellProgress {
+            samples: 0,
+            required: 3,
+            satisfied: false,
+        };
+        let base_temperature = ExitTemperatureStatus::BelowCeiling {
+            measured_millidegrees: 50_000,
+            ceiling_millidegrees: 65_000,
+        };
         let a = Reason::RemainingBoost {
             boost_started_at: seconds(1),
-            low_load_dwell_samples: 0,
+            duration: base_duration,
+            dwell: base_dwell,
+            temperature: base_temperature,
+            dwell_outcome: DwellOutcome::Incremented,
         };
         let b = Reason::RemainingBoost {
             boost_started_at: seconds(1),
-            low_load_dwell_samples: 1,
+            duration: base_duration,
+            dwell: DwellProgress {
+                samples: 1,
+                required: 3,
+                satisfied: false,
+            },
+            temperature: base_temperature,
+            dwell_outcome: DwellOutcome::Incremented,
         };
         assert_ne!(a, b);
         assert_ne!(Reason::RemainingResponsive, a);
@@ -1201,6 +1769,33 @@ mod tests {
     }
 
     #[test]
+    fn policy_input_from_trace_sample_rejects_a_zero_elapsed_apu_rise_interval() {
+        // Carry-in fix (Phase 4 Slice 4.4): `crate::sampler::apu_rise` can
+        // never produce a zero elapsed interval from live sampling (it
+        // returns `IntervalError::Zero` first), but a recorded/crafted
+        // trace's raw `elapsed_nanos` field carries no such protection.
+        // Before this fix, `is_at_least_millidegrees_per_second`'s zero
+        // interval would trivially satisfy any non-negative threshold
+        // (`delta * 1e9 >= threshold * 0` is always true), spuriously
+        // triggering entry logic on replay.
+        let mut sample = valid_trace_sample();
+        sample.apu_rise = Some(TraceApuTemperatureRise {
+            delta_millidegrees: 4_000,
+            elapsed_nanos: 0,
+        });
+        let error = PolicyInput::from_trace_sample(&sample)
+            .expect_err("zero elapsed interval must be rejected");
+        assert!(matches!(
+            error,
+            PolicyInputConversionError::ApuRiseZeroInterval
+        ));
+        assert_eq!(
+            error.to_string(),
+            "recorded APU rise: elapsed interval was zero (crate::sampler::apu_rise never produces this from live sampling)"
+        );
+    }
+
+    #[test]
     fn policy_input_from_trace_sample_absent_optional_fields_convert_to_none() {
         let mut sample = valid_trace_sample();
         sample.cpu_utilization = None;
@@ -1220,29 +1815,73 @@ mod tests {
     }
 
     #[test]
-    fn step_from_boost_stays_boost_and_preserves_dwell_data() {
-        // Slice 4.4 still owns Boost's dwell/exit criteria: the state and
-        // reason are unchanged from Slice 4.2's shell. Only the
-        // disposition changes in this slice, from `NoWrite` to the
-        // declarative `DesiredProfile(boost)` (this slice's adjudicated
-        // disposition decision) -- reading `config.boost_profile_name()`
-        // required no new dwell logic.
+    fn step_from_boost_evaluates_dwell_and_stays_boost_when_conditions_not_met() {
+        // `arbitrary_input()`'s sample (40% CPU, APU 84C) is both high-load
+        // (above `policy_config()`'s 10% `exit_cpu_percent`) and hot (above
+        // its 65C `exit_apu_below_c` ceiling), and its own timestamp (1s) is
+        // *before* `boost_started_at` (5s) -- the defensive "a sample
+        // timestamp before boost_started_at yields zero elapsed" rule,
+        // exercised directly. None of the three exit conditions hold, so the
+        // decision stays in `Boost` with the dwell counter reset to zero (a
+        // high-load valid sample never increments dwell) and the
+        // declarative `boost` disposition (unchanged from Slice 4.3).
         let state = PolicyState::Boost {
             boost_started_at: seconds(5),
             low_load_dwell_samples: 2,
         };
-        let decision = step(&policy_config(), &state, &arbitrary_input());
-        assert_eq!(decision.next_state, state);
+        let input = arbitrary_input();
+        let decision = step(&policy_config(), &state, &input);
+        assert_eq!(
+            decision.next_state,
+            PolicyState::Boost {
+                boost_started_at: seconds(5),
+                low_load_dwell_samples: 0,
+            }
+        );
         assert_eq!(
             decision.disposition,
             WriteDisposition::DesiredProfile("boost".to_owned())
         );
+        let Reason::RemainingBoost {
+            boost_started_at,
+            duration,
+            dwell,
+            temperature,
+            dwell_outcome,
+        } = decision.reason
+        else {
+            panic!("expected RemainingBoost, got {:?}", decision.reason);
+        };
+        assert_eq!(boost_started_at, seconds(5));
         assert_eq!(
-            decision.reason,
-            Reason::RemainingBoost {
-                boost_started_at: seconds(5),
-                low_load_dwell_samples: 2,
+            duration,
+            DurationRequirement {
+                elapsed: Duration::ZERO,
+                required: Duration::from_secs(5),
+                satisfied: false,
             }
+        );
+        assert_eq!(
+            dwell,
+            DwellProgress {
+                samples: 0,
+                required: 3,
+                satisfied: false,
+            }
+        );
+        assert_eq!(
+            temperature,
+            ExitTemperatureStatus::AtOrAboveCeiling {
+                measured_millidegrees: 84_000,
+                ceiling_millidegrees: 65_000,
+            }
+        );
+        assert_eq!(
+            dwell_outcome,
+            DwellOutcome::Reset(BoostDwellResetReason::HighLoad {
+                measured: CpuUtilization::new(40.0).unwrap(),
+                threshold: CpuUtilization::new(10.0).unwrap(),
+            })
         );
     }
 
@@ -1270,6 +1909,11 @@ mod tests {
 
     #[test]
     fn step_is_pure_identical_inputs_produce_identical_decisions() {
+        // Slice 4.4 makes `Boost` genuinely consult `sample` (dwell/exit
+        // evaluation), unlike Slice 4.2/4.3's shell -- so purity is now
+        // proven the same way `Responsive`'s is: identical inputs called
+        // twice produce identical decisions, not "any sample produces the
+        // same decision" (which is no longer true, by design).
         let config = policy_config();
         let state = PolicyState::Boost {
             boost_started_at: seconds(9),
@@ -1279,15 +1923,6 @@ mod tests {
         let first = step(&config, &state, &input);
         let second = step(&config, &state, &input);
         assert_eq!(first, second);
-        // `Boost`'s shell still does not read `sample` at all in this
-        // slice (dwell/exit criteria are Slice 4.4): a distinct sample,
-        // state held fixed, still produces the identical decision.
-        let other_input = {
-            let (first_sample, _) = valid_telemetry_pair();
-            PolicyInput::from_telemetry_sample(&first_sample)
-        };
-        let third = step(&config, &state, &other_input);
-        assert_eq!(first, third);
     }
 
     fn other_policy_config() -> PolicyConfig {
@@ -1676,6 +2311,555 @@ mod tests {
             .find(|(name, _)| name == policy.boost_profile_name())
             .expect("policy.boost_profile always resolves once validate() succeeds");
         assert!(boost.is_at_least_as_aggressive_as(baseline));
+    }
+
+    // ---- step: Boost -> dwell/exit transitions (Slice 4.4) --------------
+
+    /// Builds a `Boost` state with the given `boost_started_at`/dwell.
+    fn boost_state(started_at_seconds: u64, low_load_dwell_samples: u32) -> PolicyState {
+        PolicyState::Boost {
+            boost_started_at: seconds(started_at_seconds),
+            low_load_dwell_samples,
+        }
+    }
+
+    /// Builds a `PolicyInput` with independently controlled validity,
+    /// aggregate CPU percent, and raw APU millidegree temperature -- exactly
+    /// the three fields `Boost`'s dwell/exit evaluation reads.
+    /// `apu_rise` is always absent (`Boost` never consults it).
+    fn boost_input(
+        monotonic_ns: u64,
+        valid: bool,
+        cpu_percent: Option<f64>,
+        temperature_millidegrees: Option<i64>,
+    ) -> PolicyInput {
+        let mut sample = valid_trace_sample();
+        sample.monotonic_ns = monotonic_ns;
+        sample.validity = if valid {
+            TraceValidity {
+                valid: true,
+                issues: Vec::new(),
+            }
+        } else {
+            TraceValidity {
+                valid: false,
+                issues: vec![TraceIssue {
+                    category: "hwmon".into(),
+                    detail: "stale epoch".into(),
+                    context: "temp4_input".into(),
+                }],
+            }
+        };
+        sample.cpu_utilization = cpu_percent.map(|percent| TraceCpuUtilization {
+            aggregate_percent: Some(percent),
+            cores: Vec::new(),
+        });
+        sample.temperatures_millicelsius =
+            temperature_millidegrees.map(|apu| [40_000, 50_000, 51_000, apu]);
+        sample.apu_rise = None;
+        PolicyInput::from_trace_sample(&sample).expect("test fixture is a valid recorded sample")
+    }
+
+    // -- low-load rule boundary (exit_cpu_percent = 10.0%, inclusive) --
+
+    #[test]
+    fn low_load_strictly_below_exit_threshold_increments_dwell() {
+        let state = boost_state(0, 0);
+        let input = boost_input(1_000_000_000, true, Some(9.999), Some(50_000));
+        let decision = step(&policy_config(), &state, &input);
+        assert_eq!(decision.next_state, boost_state(0, 1));
+    }
+
+    #[test]
+    fn low_load_exactly_at_exit_threshold_increments_dwell_inclusive() {
+        // Decided rule: low-load is INCLUSIVE -- measured == threshold
+        // qualifies, mirroring Slice 4.3's entry-comparison precedent.
+        let state = boost_state(0, 0);
+        let input = boost_input(1_000_000_000, true, Some(10.0), Some(50_000));
+        let decision = step(&policy_config(), &state, &input);
+        assert_eq!(decision.next_state, boost_state(0, 1));
+    }
+
+    #[test]
+    fn high_load_strictly_above_exit_threshold_resets_dwell() {
+        let state = boost_state(0, 2);
+        let input = boost_input(1_000_000_000, true, Some(10.001), Some(50_000));
+        let decision = step(&policy_config(), &state, &input);
+        assert_eq!(decision.next_state, boost_state(0, 0));
+        let Reason::RemainingBoost { dwell_outcome, .. } = decision.reason else {
+            panic!("expected RemainingBoost, got {:?}", decision.reason);
+        };
+        assert_eq!(
+            dwell_outcome,
+            DwellOutcome::Reset(BoostDwellResetReason::HighLoad {
+                measured: CpuUtilization::new(10.001).unwrap(),
+                threshold: CpuUtilization::new(10.0).unwrap(),
+            })
+        );
+    }
+
+    // -- temperature rule boundary (exit_apu_below_c = 65 -> 65000 m°C,
+    // "below" is literal) --
+
+    #[test]
+    fn temperature_strictly_below_ceiling_increments_dwell() {
+        let state = boost_state(0, 0);
+        let input = boost_input(1_000_000_000, true, Some(5.0), Some(64_999));
+        let decision = step(&policy_config(), &state, &input);
+        assert_eq!(decision.next_state, boost_state(0, 1));
+    }
+
+    #[test]
+    fn temperature_exactly_at_ceiling_resets_dwell() {
+        // Decided rule: "below_c" is literal -- measured == ceiling does NOT
+        // satisfy "strictly below", so this resets dwell rather than merely
+        // failing to increment it.
+        let state = boost_state(0, 2);
+        let input = boost_input(1_000_000_000, true, Some(5.0), Some(65_000));
+        let decision = step(&policy_config(), &state, &input);
+        assert_eq!(decision.next_state, boost_state(0, 0));
+        let Reason::RemainingBoost {
+            temperature,
+            dwell_outcome,
+            ..
+        } = decision.reason
+        else {
+            panic!("expected RemainingBoost, got {:?}", decision.reason);
+        };
+        assert_eq!(
+            temperature,
+            ExitTemperatureStatus::AtOrAboveCeiling {
+                measured_millidegrees: 65_000,
+                ceiling_millidegrees: 65_000,
+            }
+        );
+        assert_eq!(
+            dwell_outcome,
+            DwellOutcome::Reset(BoostDwellResetReason::TemperatureAtOrAboveCeiling {
+                measured_millidegrees: 65_000,
+                ceiling_millidegrees: 65_000,
+            })
+        );
+    }
+
+    #[test]
+    fn temperature_strictly_above_ceiling_resets_dwell() {
+        let state = boost_state(0, 2);
+        let input = boost_input(1_000_000_000, true, Some(5.0), Some(65_001));
+        let decision = step(&policy_config(), &state, &input);
+        assert_eq!(decision.next_state, boost_state(0, 0));
+    }
+
+    // -- minimum duration rule boundary (minimum_boost_seconds = 5,
+    // inclusive; also doubles as the full exit-condition test at the
+    // boundary, since dwell/temperature are held qualifying throughout) --
+
+    #[test]
+    fn duration_strictly_before_minimum_does_not_exit() {
+        let state = boost_state(0, 2);
+        let input = boost_input(4_999_000_000, true, Some(5.0), Some(50_000));
+        let decision = step(&policy_config(), &state, &input);
+        // Dwell reaches the required 3 on this sample, but duration alone
+        // is not yet satisfied -- exit requires all three conditions.
+        assert_eq!(decision.next_state, boost_state(0, 3));
+        let Reason::RemainingBoost {
+            duration, dwell, ..
+        } = decision.reason
+        else {
+            panic!("expected RemainingBoost, got {:?}", decision.reason);
+        };
+        assert!(!duration.satisfied);
+        assert!(dwell.satisfied);
+    }
+
+    #[test]
+    fn duration_exactly_at_minimum_exits_inclusive() {
+        // Decided rule: minimum duration is INCLUSIVE -- elapsed ==
+        // required satisfies it.
+        let state = boost_state(0, 2);
+        let input = boost_input(5_000_000_000, true, Some(5.0), Some(50_000));
+        let decision = step(&policy_config(), &state, &input);
+        assert_eq!(decision.next_state, PolicyState::Responsive);
+    }
+
+    #[test]
+    fn duration_strictly_after_minimum_exits() {
+        let state = boost_state(0, 2);
+        let input = boost_input(5_001_000_000, true, Some(5.0), Some(50_000));
+        let decision = step(&policy_config(), &state, &input);
+        assert_eq!(decision.next_state, PolicyState::Responsive);
+    }
+
+    // -- dwell reset causes --
+
+    #[test]
+    fn dwell_resets_on_missing_cpu() {
+        let state = boost_state(0, 2);
+        let input = boost_input(1_000_000_000, true, None, Some(50_000));
+        let decision = step(&policy_config(), &state, &input);
+        assert_eq!(decision.next_state, boost_state(0, 0));
+        let Reason::RemainingBoost { dwell_outcome, .. } = decision.reason else {
+            panic!("expected RemainingBoost, got {:?}", decision.reason);
+        };
+        assert_eq!(
+            dwell_outcome,
+            DwellOutcome::Reset(BoostDwellResetReason::MissingCpu)
+        );
+    }
+
+    #[test]
+    fn dwell_resets_on_missing_temperature() {
+        let state = boost_state(0, 2);
+        let input = boost_input(1_000_000_000, true, Some(5.0), None);
+        let decision = step(&policy_config(), &state, &input);
+        assert_eq!(decision.next_state, boost_state(0, 0));
+        let Reason::RemainingBoost {
+            dwell_outcome,
+            temperature,
+            ..
+        } = decision.reason
+        else {
+            panic!("expected RemainingBoost, got {:?}", decision.reason);
+        };
+        assert_eq!(
+            dwell_outcome,
+            DwellOutcome::Reset(BoostDwellResetReason::MissingTemperature)
+        );
+        assert_eq!(
+            temperature,
+            ExitTemperatureStatus::Missing {
+                ceiling_millidegrees: 65_000
+            }
+        );
+    }
+
+    #[test]
+    fn dwell_resets_on_invalid_sample_but_stays_in_boost() {
+        // Defensive: the sampler normally marks a sample invalid whenever
+        // any component read fails or its epoch is stale
+        // (`crate::sampler::convert_observation`,
+        // `sampler.rs::tests::classifies_invalid_components_and_never_combines_epochs`),
+        // so an invalid-but-otherwise-qualifying sample is not expected from
+        // live telemetry -- only from a crafted/recorded trace. Interim
+        // behavior (Slice 4.4): dwell resets but the state stays in `Boost`
+        // rather than moving to `Degraded`; Slice 4.5 will redirect invalid
+        // samples there instead.
+        let state = boost_state(0, 2);
+        let input = boost_input(1_000_000_000, false, Some(0.0), Some(0));
+        let decision = step(&policy_config(), &state, &input);
+        assert_eq!(decision.next_state, boost_state(0, 0));
+        let Reason::RemainingBoost { dwell_outcome, .. } = decision.reason else {
+            panic!("expected RemainingBoost, got {:?}", decision.reason);
+        };
+        assert_eq!(
+            dwell_outcome,
+            DwellOutcome::Reset(BoostDwellResetReason::InvalidSample)
+        );
+    }
+
+    #[test]
+    fn dwell_counter_saturates_at_u32_max_without_panicking() {
+        // boost_started_at is far in the sample's future, so duration is
+        // trivially unsatisfied (via the defensive saturating-zero rule)
+        // and this isolates only the counter arithmetic.
+        let state = boost_state(1_000, u32::MAX);
+        let input = boost_input(1_000_000_000, true, Some(5.0), Some(50_000));
+        let decision = step(&policy_config(), &state, &input);
+        assert_eq!(decision.next_state, boost_state(1_000, u32::MAX));
+    }
+
+    // -- discontinuity: large forward jumps and repeated timestamps --
+
+    #[test]
+    fn large_forward_time_jump_satisfies_duration_early_but_exit_still_requires_dwell() {
+        // A huge forward jump only affects the elapsed-duration check; it
+        // does not let a single sample skip the exit_valid_samples
+        // consecutive-dwell requirement, so this stays in Boost even though
+        // duration is (trivially) satisfied.
+        let state = boost_state(0, 0);
+        let input = boost_input(1_000_000_000_000, true, Some(5.0), Some(50_000));
+        let decision = step(&policy_config(), &state, &input);
+        assert_eq!(decision.next_state, boost_state(0, 1));
+        let Reason::RemainingBoost {
+            duration, dwell, ..
+        } = decision.reason
+        else {
+            panic!("expected RemainingBoost, got {:?}", decision.reason);
+        };
+        assert!(duration.satisfied);
+        assert!(!dwell.satisfied);
+    }
+
+    #[test]
+    fn repeated_timestamps_leave_elapsed_unchanged_and_still_count_dwell() {
+        let state = boost_state(5, 0);
+        let input = boost_input(5_000_000_000, true, Some(5.0), Some(50_000));
+        let decision = step(&policy_config(), &state, &input);
+        assert_eq!(decision.next_state, boost_state(5, 1));
+        let Reason::RemainingBoost {
+            duration, dwell, ..
+        } = decision.reason
+        else {
+            panic!("expected RemainingBoost, got {:?}", decision.reason);
+        };
+        assert_eq!(duration.elapsed, Duration::ZERO);
+        assert_eq!(dwell.samples, 1);
+    }
+
+    // -- exit: all three conditions must hold --
+
+    #[test]
+    fn step_exits_boost_when_all_three_conditions_hold() {
+        let state = boost_state(0, 2);
+        let input = boost_input(5_000_000_000, true, Some(5.0), Some(50_000));
+        let decision = step(&policy_config(), &state, &input);
+        assert_eq!(decision.next_state, PolicyState::Responsive);
+        assert_eq!(
+            decision.disposition,
+            WriteDisposition::DesiredProfile("responsive".to_owned())
+        );
+        assert_eq!(
+            decision.reason,
+            Reason::ExitingBoost {
+                duration: DurationRequirement {
+                    elapsed: Duration::from_secs(5),
+                    required: Duration::from_secs(5),
+                    satisfied: true,
+                },
+                dwell: DwellProgress {
+                    samples: 3,
+                    required: 3,
+                    satisfied: true,
+                },
+                measured_temperature_millidegrees: 50_000,
+                ceiling_millidegrees: 65_000,
+            }
+        );
+    }
+
+    #[test]
+    fn remaining_boost_reason_identifies_every_currently_failing_condition() {
+        let state = boost_state(0, 0);
+        let input = boost_input(1_000_000_000, true, Some(5.0), Some(50_000));
+        let decision = step(&policy_config(), &state, &input);
+        let Reason::RemainingBoost {
+            duration,
+            dwell,
+            temperature,
+            dwell_outcome,
+            ..
+        } = decision.reason
+        else {
+            panic!("expected RemainingBoost, got {:?}", decision.reason);
+        };
+        assert!(!duration.satisfied);
+        assert_eq!(duration.elapsed, Duration::from_secs(1));
+        assert_eq!(duration.required, Duration::from_secs(5));
+        assert!(!dwell.satisfied);
+        assert_eq!(dwell.samples, 1);
+        assert_eq!(dwell.required, 3);
+        assert_eq!(
+            temperature,
+            ExitTemperatureStatus::BelowCeiling {
+                measured_millidegrees: 50_000,
+                ceiling_millidegrees: 65_000,
+            }
+        );
+        assert_eq!(dwell_outcome, DwellOutcome::Incremented);
+    }
+
+    // -- no-oscillation: config-validated exit < enter guarantee --
+
+    #[test]
+    fn single_sample_cannot_both_exit_boost_and_trigger_reentry_by_construction() {
+        // `exit_cpu_percent` (10%) is validated strictly below
+        // `enter_cpu_percent` (20%, `exit_cpu_percent_must_be_strictly_below_enter_cpu_percent`
+        // in config.rs), so any sample whose CPU is low enough to qualify
+        // for boost's low-load dwell can never simultaneously be at or
+        // above the entry threshold. This test proves the exact exiting
+        // sample, hypothetically fed to `Responsive`'s entry evaluation,
+        // does not re-trigger entry: its CPU is far below the entry
+        // threshold and it carries no rise signal.
+        let config = policy_config();
+        let state = boost_state(0, 2);
+        let input = boost_input(5_000_000_000, true, Some(5.0), Some(50_000));
+        let decision = step(&config, &state, &input);
+        assert_eq!(decision.next_state, PolicyState::Responsive);
+
+        let would_be_reentry = step(&config, &PolicyState::Responsive, &input);
+        assert_eq!(would_be_reentry.next_state, PolicyState::Responsive);
+        assert_eq!(would_be_reentry.reason, Reason::RemainingResponsive);
+    }
+
+    #[test]
+    fn boost_exit_followed_by_rise_triggered_reentry_on_the_next_sample_is_correct() {
+        // A cooling-down low-CPU sample exits boost; a DIFFERENT, later
+        // sample with a rise-triggered signal re-enters boost immediately.
+        // This is correct, expected behavior -- design §14 has no
+        // cooldown/anti-oscillation period, and this test documents that
+        // deliberately rather than attempting to prevent it.
+        let config = policy_config();
+        let exit_state = boost_state(0, 2);
+        let exit_input = boost_input(5_000_000_000, true, Some(5.0), Some(50_000));
+        let exit_decision = step(&config, &exit_state, &exit_input);
+        assert_eq!(exit_decision.next_state, PolicyState::Responsive);
+
+        let reentry_input = trace_input(5_000_000_001, true, None, Some((5_000, 1_000_000_000)));
+        let reentry_decision = step(&config, &exit_decision.next_state, &reentry_input);
+        assert!(matches!(
+            reentry_decision.next_state,
+            PolicyState::Boost { .. }
+        ));
+        assert!(matches!(
+            reentry_decision.reason,
+            Reason::EnteringBoost {
+                rise_triggered: Some(_),
+                ..
+            }
+        ));
+    }
+
+    // -- golden encodings: DurationRequirement/DwellProgress/
+    // ExitTemperatureStatus/BoostDwellResetReason/DwellOutcome and the
+    // composed RemainingBoost/ExitingBoost Reason variants --
+
+    #[test]
+    fn duration_requirement_golden_encoding() {
+        let requirement = DurationRequirement {
+            elapsed: Duration::from_millis(4_999),
+            required: Duration::from_secs(5),
+            satisfied: false,
+        };
+        assert_eq!(
+            requirement.to_string(),
+            "elapsed 4999000000ns >= minimum 5000000000ns: false"
+        );
+    }
+
+    #[test]
+    fn dwell_progress_golden_encoding() {
+        let progress = DwellProgress {
+            samples: 2,
+            required: 3,
+            satisfied: false,
+        };
+        assert_eq!(progress.to_string(), "dwell 2/3 samples: false");
+    }
+
+    #[test]
+    fn exit_temperature_status_golden_encoding_for_every_variant() {
+        assert_eq!(
+            ExitTemperatureStatus::BelowCeiling {
+                measured_millidegrees: 50_000,
+                ceiling_millidegrees: 65_000,
+            }
+            .to_string(),
+            "temperature 50000m\u{b0}C < ceiling 65000m\u{b0}C"
+        );
+        assert_eq!(
+            ExitTemperatureStatus::AtOrAboveCeiling {
+                measured_millidegrees: 65_000,
+                ceiling_millidegrees: 65_000,
+            }
+            .to_string(),
+            "temperature 65000m\u{b0}C >= ceiling 65000m\u{b0}C"
+        );
+        assert_eq!(
+            ExitTemperatureStatus::Missing {
+                ceiling_millidegrees: 65_000,
+            }
+            .to_string(),
+            "temperature missing (ceiling 65000m\u{b0}C)"
+        );
+    }
+
+    #[test]
+    fn boost_dwell_reset_reason_golden_encoding_for_every_variant() {
+        assert_eq!(
+            BoostDwellResetReason::InvalidSample.to_string(),
+            "sample invalid"
+        );
+        assert_eq!(
+            BoostDwellResetReason::MissingCpu.to_string(),
+            "cpu measurement missing"
+        );
+        assert_eq!(
+            BoostDwellResetReason::HighLoad {
+                measured: CpuUtilization::new(15.0).unwrap(),
+                threshold: CpuUtilization::new(10.0).unwrap(),
+            }
+            .to_string(),
+            "cpu 15% > threshold 10%"
+        );
+        assert_eq!(
+            BoostDwellResetReason::MissingTemperature.to_string(),
+            "temperature measurement missing"
+        );
+        assert_eq!(
+            BoostDwellResetReason::TemperatureAtOrAboveCeiling {
+                measured_millidegrees: 65_000,
+                ceiling_millidegrees: 65_000,
+            }
+            .to_string(),
+            "temperature 65000m\u{b0}C >= ceiling 65000m\u{b0}C"
+        );
+    }
+
+    #[test]
+    fn dwell_outcome_golden_encoding() {
+        assert_eq!(DwellOutcome::Incremented.to_string(), "dwell incremented");
+        assert_eq!(
+            DwellOutcome::Reset(BoostDwellResetReason::MissingCpu).to_string(),
+            "dwell reset (cpu measurement missing)"
+        );
+    }
+
+    #[test]
+    fn remaining_boost_reason_golden_encoding() {
+        let reason = Reason::RemainingBoost {
+            boost_started_at: seconds(0),
+            duration: DurationRequirement {
+                elapsed: Duration::from_secs(1),
+                required: Duration::from_secs(5),
+                satisfied: false,
+            },
+            dwell: DwellProgress {
+                samples: 1,
+                required: 3,
+                satisfied: false,
+            },
+            temperature: ExitTemperatureStatus::BelowCeiling {
+                measured_millidegrees: 50_000,
+                ceiling_millidegrees: 65_000,
+            },
+            dwell_outcome: DwellOutcome::Incremented,
+        };
+        assert_eq!(
+            reason.to_string(),
+            "remaining boost (started at 0ns, elapsed 1000000000ns >= minimum 5000000000ns: false, dwell 1/3 samples: false, temperature 50000m\u{b0}C < ceiling 65000m\u{b0}C, dwell incremented)"
+        );
+    }
+
+    #[test]
+    fn exiting_boost_reason_golden_encoding() {
+        let reason = Reason::ExitingBoost {
+            duration: DurationRequirement {
+                elapsed: Duration::from_secs(5),
+                required: Duration::from_secs(5),
+                satisfied: true,
+            },
+            dwell: DwellProgress {
+                samples: 3,
+                required: 3,
+                satisfied: true,
+            },
+            measured_temperature_millidegrees: 50_000,
+            ceiling_millidegrees: 65_000,
+        };
+        assert_eq!(
+            reason.to_string(),
+            "exiting boost (elapsed 5000000000ns >= minimum 5000000000ns: true, dwell 3/3 samples: true, temperature 50000m\u{b0}C < ceiling 65000m\u{b0}C)"
+        );
     }
 
     // ---- PolicyApuRise::is_at_least_millidegrees_per_second -------------
