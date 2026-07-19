@@ -276,6 +276,9 @@ impl TelemetrySource for NeverCalled {
     fn sample(&mut self, _epoch: SampleEpoch) -> Result<TelemetrySample, TelemetrySourceError> {
         panic!("telemetry seam reached: config read should have failed first")
     }
+    fn reinitialize(&mut self) -> Result<(), TelemetrySourceError> {
+        panic!("telemetry seam reached: config read should have failed first")
+    }
 }
 
 impl ScheduleClock for NeverCalled {

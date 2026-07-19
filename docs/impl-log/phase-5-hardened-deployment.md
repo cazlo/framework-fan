@@ -1,11 +1,19 @@
 # Phase 5: hardened deployment
 
-Status: In progress
+Status: Blocked
 
 Hardware authority: packaging/unit analysis is offline; starting a mutating
 service requires immediate explicit permission
 
 Design source: `docs/design.md` sections 20–24
+
+Blocker: Phase 4.5 (`phase-4.5-suspend-resume-viability.md`). Two live
+observe-mode runs reproducibly hard-hung this Framework Laptop during s2idle,
+while an intervening no-daemon control suspend succeeded. Service-model,
+permission, packaging, and hardening work must not continue until Phase 4.5
+proves that a continuously running daemon can cross suspend/resume reliably.
+If Phase 4.5 reaches a no-go result, this phase remains blocked; do not harden or
+package a daemon that is not viable for the laptop's ordinary suspend-heavy use.
 
 ## Outcome
 

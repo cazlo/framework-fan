@@ -189,7 +189,7 @@ use crate::action::{self, PlannedAction, PlannerConstructionError};
 use crate::config::Configuration;
 use crate::hwmon::SampleEpoch;
 use crate::platform::ProfilePolicy;
-use crate::policy::{self, Decision, PolicyInput, PolicyState, Reason};
+use crate::policy::{self, Decision, PolicyInput, PolicyState, PreviousPolicyState, Reason};
 use crate::record::StandardIssueMapper;
 use crate::sampler::TelemetrySample;
 use crate::telemetry::MonotonicTime;
@@ -221,6 +221,20 @@ pub trait TelemetrySource {
     /// Returns [`TelemetrySourceError`] when the source itself failed --
     /// never for an ordinary invalid-but-classified sample.
     fn sample(&mut self, epoch: SampleEpoch) -> Result<TelemetrySample, TelemetrySourceError>;
+
+    /// Discards every retained observation (CPU counter history, APU-rise
+    /// pairing, cached sysfs discovery) and re-establishes the source from
+    /// scratch, so the next [`Self::sample`] call behaves exactly like a
+    /// first-ever sample. Called once per completed resume (Phase 4.5
+    /// Slice 4.5.1): pre-suspend counters, deltas, and device discovery
+    /// must never be reused as fresh post-resume input.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetrySourceError`] when the source cannot be
+    /// re-established; the runtime fails closed rather than sampling
+    /// through a source of unproven post-resume validity.
+    fn reinitialize(&mut self) -> Result<(), TelemetrySourceError>;
 }
 
 /// A hard, source-level telemetry failure (see [`TelemetrySource`]'s doc
@@ -237,6 +251,19 @@ pub struct TelemetrySourceError {
 pub enum Signal {
     Terminate,
     ReloadConfig,
+    /// The host announced an imminent system sleep (the injected analog of
+    /// logind's `PrepareForSleep(true)`; Phase 4.5 Slice 4.5.1). The runtime
+    /// must quiesce: finish nothing new -- no sample, decision, log event,
+    /// trace record, or executor call -- until [`Signal::SleepLeft`].
+    /// Production delivery is deliberately unchosen at this seam (see
+    /// `docs/impl-log/phase-4.5-suspend-resume-viability.md` Slice 4.5.3).
+    SleepEntering,
+    /// The host announced a completed resume (the injected analog of
+    /// logind's `PrepareForSleep(false)`). Received while quiesced, it
+    /// triggers full resume reinitialization; received while running (no
+    /// preceding [`Signal::SleepEntering`]), nothing was quiesced, so it is
+    /// deliberately ignored (tested).
+    SleepLeft,
 }
 
 /// Injected signal boundary, polled once per tick.
@@ -330,6 +357,20 @@ pub enum LogEvent {
     /// Mutating mode only: the lock seam reported loss; all further applies
     /// are suppressed for the remainder of this run.
     MutationLockLost,
+    /// [`Signal::SleepEntering`] was observed and quiescing completed: the
+    /// trace sink is flushed and no further sample, decision, trace record,
+    /// non-lifecycle log event, or executor call will begin until resume
+    /// (Phase 4.5 Slice 4.5.1). Emitted after the flush so its presence in
+    /// captured stderr/journald is itself evidence the daemon reached a
+    /// safe boundary before the kernel entered sleep.
+    SleepQuiesced,
+    /// [`Signal::SleepLeft`] was observed while quiesced and resume
+    /// reinitialization completed: telemetry was rediscovered, planner and
+    /// policy state reset (the reducer restarts in `Degraded` so fresh
+    /// consecutive valid samples are required before any write-permitting
+    /// state), and the scheduling origin restarted from the current clock
+    /// (no catch-up burst).
+    SleepResumed,
     /// Graceful shutdown, with what (if anything) the stop-time path did.
     GracefulShutdown {
         reason: ShutdownReasonLog,
@@ -369,6 +410,12 @@ pub enum StopAction {
     /// suppression rule applied to every ordinary tick's applies extends to
     /// the stop-time action too.
     LockLostSuppressed,
+    /// Mutating mode, but the stop arrived while quiesced for system sleep
+    /// (Phase 4.5 Slice 4.5.1): post-quiesce telemetry and EC state are
+    /// unproven, so the stop-time apply is suppressed exactly like every
+    /// other write between [`Signal::SleepEntering`] and a completed
+    /// resume.
+    SuspendedSuppressed,
     /// Mutating mode, `stop_behavior = "baseline"`, lock held: the planner
     /// was asked to apply the baseline but returned
     /// [`PlannedAction::NoAction`] (already confirmed as the baseline, or
@@ -608,6 +655,11 @@ trait TickPlanner {
     ) -> (PlannedAction, Option<action::mutating::ExecutorOutcome>);
     fn configuration(&self) -> &Configuration;
     fn reload(&mut self, configuration: &Configuration) -> Result<(), PlannerConstructionError>;
+    /// Infallible post-resume reset (Phase 4.5 Slice 4.5.1): forget every
+    /// tracked proposal/confirmation/suppression so the next decision
+    /// re-establishes desired state from scratch, exactly the state part of
+    /// [`Self::reload`] without a configuration swap.
+    fn reset_for_resume(&mut self);
 }
 
 impl TickPlanner for action::observe::ObservePlanner {
@@ -623,6 +675,9 @@ impl TickPlanner for action::observe::ObservePlanner {
     }
     fn reload(&mut self, configuration: &Configuration) -> Result<(), PlannerConstructionError> {
         self.reload(configuration)
+    }
+    fn reset_for_resume(&mut self) {
+        self.reset_for_resume();
     }
 }
 
@@ -643,6 +698,9 @@ impl<X: action::mutating::ActionExecutor> TickPlanner for action::mutating::Muta
     }
     fn reload(&mut self, configuration: &Configuration) -> Result<(), PlannerConstructionError> {
         self.reload(configuration)
+    }
+    fn reset_for_resume(&mut self) {
+        self.reset_for_resume();
     }
 }
 
@@ -678,6 +736,11 @@ trait ModeHooks<P: TickPlanner> {
     /// Called once at graceful stop, after the ordinary loop ends. May
     /// plan+execute a final action through `planner` and write its trace
     /// records to `sink` (mirroring the ordinary per-tick recording path).
+    /// `suspended` is `true` when the stop arrived while quiesced for
+    /// system sleep (Phase 4.5 Slice 4.5.1): a mode whose stop-time path
+    /// can write must suppress that write, since post-quiesce telemetry
+    /// and EC state are unproven.
+    #[allow(clippy::too_many_arguments)]
     fn on_stop<W: Write>(
         &mut self,
         planner: &mut P,
@@ -685,6 +748,7 @@ trait ModeHooks<P: TickPlanner> {
         context: &TraceContext,
         last_timestamp: u64,
         current_profile_name: Option<&str>,
+        suspended: bool,
         sink: &mut W,
     ) -> Result<StopAction, DaemonError>;
 }
@@ -787,6 +851,62 @@ fn attempt_reload<P: TickPlanner>(
     }
 }
 
+/// How a quiesced-for-sleep wait ended (Phase 4.5 Slice 4.5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SuspendedOutcome {
+    /// [`Signal::SleepLeft`] arrived; the caller must reinitialize before
+    /// admitting any new tick.
+    Resumed,
+    Cancelled,
+    Terminated,
+}
+
+/// Blocks tick admission while quiesced for system sleep (Phase 4.5 Slice
+/// 4.5.1). Only cancellation, signals, the scheduler clock, and the sleeper
+/// are touched -- no telemetry, policy, planner, log, or trace access of
+/// any kind, so nothing observable can begin while suspended. A
+/// [`Signal::ReloadConfig`] received here is deferred (reported through the
+/// returned flag, applied by the caller after resume) rather than dropped
+/// or applied against a quiesced runtime; a repeated
+/// [`Signal::SleepEntering`] is idempotent.
+fn wait_while_suspended(
+    clock: &mut impl ScheduleClock,
+    sleeper: &mut impl Sleeper,
+    cancellation: &mut impl Cancellation,
+    signals: &mut impl SignalSource,
+    interval: Duration,
+) -> Result<(SuspendedOutcome, bool), DaemonError> {
+    let mut pending_reload = false;
+    loop {
+        if cancellation.is_cancelled() {
+            return Ok((SuspendedOutcome::Cancelled, pending_reload));
+        }
+        match signals.poll() {
+            Some(Signal::Terminate) => {
+                return Ok((SuspendedOutcome::Terminated, pending_reload));
+            }
+            Some(Signal::ReloadConfig) => pending_reload = true,
+            Some(Signal::SleepEntering) => {}
+            Some(Signal::SleepLeft) => return Ok((SuspendedOutcome::Resumed, pending_reload)),
+            None => {
+                let now = clock.now().map_err(DaemonError::Schedule)?;
+                let deadline = now
+                    .get()
+                    .checked_add(interval)
+                    .map(MonotonicTime::new)
+                    .ok_or(DaemonError::Schedule(ScheduleError::ClockOverflow))?;
+                match sleeper.sleep_until(deadline) {
+                    // An interrupted wait re-polls exactly like a completed
+                    // one; promptness, not cadence, is all that matters
+                    // while suspended.
+                    Ok(SleepOutcome::Slept | SleepOutcome::Interrupted) => {}
+                    Err(error) => return Err(DaemonError::Schedule(error)),
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_loop<P: TickPlanner, H: ModeHooks<P>>(
     mut context: TraceContext,
@@ -831,6 +951,7 @@ fn run_loop<P: TickPlanner, H: ModeHooks<P>>(
                 SampleEpoch::new(epoch),
                 last_timestamp,
                 current_profile_name.as_deref(),
+                false,
             );
         }
         match signals.poll() {
@@ -845,6 +966,7 @@ fn run_loop<P: TickPlanner, H: ModeHooks<P>>(
                     SampleEpoch::new(epoch),
                     last_timestamp,
                     current_profile_name.as_deref(),
+                    false,
                 );
             }
             Some(Signal::ReloadConfig) => {
@@ -858,7 +980,98 @@ fn run_loop<P: TickPlanner, H: ModeHooks<P>>(
                     last_timestamp,
                 )?;
             }
-            None => {}
+            Some(Signal::SleepEntering) => {
+                // Quiesce (Phase 4.5 Slice 4.5.1): the previous tick already
+                // completed its full all-or-nothing record set, so flushing
+                // here leaves the trace at a well-defined boundary; after
+                // the `SleepQuiesced` log event, no sample, decision, trace
+                // record, non-lifecycle log event, or executor call begins
+                // until a completed resume.
+                if let Err(error) = sink.flush() {
+                    return Err(DaemonError::Sink(error.kind()));
+                }
+                log.log(LogEvent::SleepQuiesced);
+                let (suspended_outcome, pending_reload) =
+                    wait_while_suspended(clock, sleeper, cancellation, signals, interval)?;
+                match suspended_outcome {
+                    SuspendedOutcome::Cancelled => {
+                        return graceful_stop(
+                            DaemonOutcome::Cancelled,
+                            planner,
+                            hooks,
+                            log,
+                            sink,
+                            &context,
+                            SampleEpoch::new(epoch),
+                            last_timestamp,
+                            current_profile_name.as_deref(),
+                            true,
+                        );
+                    }
+                    SuspendedOutcome::Terminated => {
+                        return graceful_stop(
+                            DaemonOutcome::Terminated,
+                            planner,
+                            hooks,
+                            log,
+                            sink,
+                            &context,
+                            SampleEpoch::new(epoch),
+                            last_timestamp,
+                            current_profile_name.as_deref(),
+                            true,
+                        );
+                    }
+                    SuspendedOutcome::Resumed => {}
+                }
+                // Resume reinitialization: nothing sampled, decided,
+                // discovered, or scheduled before the suspend may be reused
+                // as fresh input. Telemetry rediscovers from scratch (fail
+                // closed on error), the planner forgets proposals/
+                // confirmations, the reducer restarts in `Degraded` so
+                // fresh consecutive valid samples are required before any
+                // write-permitting state, and the scheduling origin
+                // restarts from the current clock so an expired pre-suspend
+                // deadline cannot produce a catch-up burst.
+                if let Err(error) = telemetry.reinitialize() {
+                    return Err(stop_with_error_record(
+                        sink,
+                        &context,
+                        last_timestamp,
+                        "resume_reinitialize",
+                        &format!("{:?}", error.kind),
+                        DaemonError::TelemetrySource(error.kind),
+                    ));
+                }
+                planner.reset_for_resume();
+                policy_state = PolicyState::Degraded {
+                    consecutive_valid_samples: 0,
+                    previous: PreviousPolicyState::Responsive,
+                };
+                current_profile_name = None;
+                log.log(LogEvent::SleepResumed);
+                scheduled_at = clock.now().map_err(DaemonError::Schedule)?;
+                if pending_reload {
+                    attempt_reload(
+                        &mut context,
+                        planner,
+                        policy_profile,
+                        reload_reader,
+                        log,
+                        sink,
+                        last_timestamp,
+                    )?;
+                }
+                // Back to the top-of-loop checkpoint rather than falling
+                // through: cancellation/terminate arriving with resume is
+                // observed before the first post-resume sample begins.
+                continue;
+            }
+            // `SleepLeft` here is a resume without a preceding suspend
+            // notification: nothing was quiesced, so there is nothing to
+            // reinitialize; deliberately ignored (tested) rather than
+            // treated as a fresh epoch.
+            Some(Signal::SleepLeft) | None => {}
         }
 
         let sample_epoch = SampleEpoch::new(epoch);
@@ -908,6 +1121,7 @@ fn run_loop<P: TickPlanner, H: ModeHooks<P>>(
                 sample_epoch,
                 last_timestamp,
                 current_profile_name.as_deref(),
+                false,
             );
         }
 
@@ -1046,6 +1260,7 @@ fn run_loop<P: TickPlanner, H: ModeHooks<P>>(
                     SampleEpoch::new(epoch),
                     last_timestamp,
                     current_profile_name.as_deref(),
+                    false,
                 );
             }
             match sleeper.sleep_until(deadline) {
@@ -1069,6 +1284,7 @@ fn graceful_stop<P: TickPlanner, H: ModeHooks<P>>(
     epoch: SampleEpoch,
     last_timestamp: u64,
     current_profile_name: Option<&str>,
+    suspended: bool,
 ) -> Result<DaemonOutcome, DaemonError> {
     let stop_action = hooks.on_stop(
         planner,
@@ -1076,6 +1292,7 @@ fn graceful_stop<P: TickPlanner, H: ModeHooks<P>>(
         context,
         last_timestamp,
         current_profile_name,
+        suspended,
         sink,
     )?;
     log.log(LogEvent::GracefulShutdown {
@@ -1115,6 +1332,7 @@ pub mod observe {
             _context: &TraceContext,
             _last_timestamp: u64,
             _current_profile_name: Option<&str>,
+            _suspended: bool,
             _sink: &mut W,
         ) -> Result<StopAction, DaemonError> {
             Ok(StopAction::ObserveWriteFree)
@@ -1234,6 +1452,14 @@ pub mod observe {
             }
             LogEvent::MutationLockLost => {
                 "mutation lock lost; suppressing further applies".to_owned()
+            }
+            LogEvent::SleepQuiesced => {
+                "sleep: quiesced (trace flushed; no sampling, decisions, or writes until resume)"
+                    .to_owned()
+            }
+            LogEvent::SleepResumed => {
+                "sleep: resumed (telemetry rediscovered; policy state and scheduling origin reset)"
+                    .to_owned()
             }
             LogEvent::GracefulShutdown { reason, action } => {
                 format!("graceful shutdown: {reason:?}: {action:?}")
@@ -1581,6 +1807,7 @@ pub mod observe {
                 crate::hwmon::discover_default_cros_ec().map_err(|error| LiveOpenError {
                     code: crate::status::exit_code(crate::status::hwmon_error_category(&error)),
                     message: format!("cannot open read-only hwmon telemetry: {error}"),
+                    io_kind: io::ErrorKind::NotFound,
                 })?;
             let proc_root = crate::host::SecureRoot::open("/proc")
                 .map_err(|error| LiveOpenError::from_io(&error))?;
@@ -1619,12 +1846,32 @@ pub mod observe {
             // future source that genuinely can hard-fail.
             Ok(self.sampler.sample(&mut observer, epoch).sample)
         }
+
+        fn reinitialize(&mut self) -> Result<(), super::TelemetrySourceError> {
+            // Full rediscovery, not a partial reset: hwmon device numbering
+            // and power-supply topology may legitimately differ after a
+            // resume, and the fresh `TelemetrySampler` inside `open()`
+            // guarantees no pre-suspend CPU counter, APU-rise pairing, or
+            // discovery survives into post-resume samples. A failure keeps
+            // the previous (now-distrusted) source in place, but the caller
+            // fails closed before sampling it again.
+            match Self::open() {
+                Ok(reopened) => {
+                    *self = reopened;
+                    Ok(())
+                }
+                Err(error) => Err(super::TelemetrySourceError {
+                    kind: error.io_kind,
+                }),
+            }
+        }
     }
 
     #[cfg(not(test))]
     struct LiveOpenError {
         code: ExitCode,
         message: String,
+        io_kind: io::ErrorKind,
     }
 
     #[cfg(not(test))]
@@ -1637,6 +1884,7 @@ pub mod observe {
                     ExitCode::Transport
                 },
                 message: format!("cannot open read-only telemetry root: {error}"),
+                io_kind: error.kind(),
             }
         }
     }
@@ -1913,8 +2161,16 @@ pub mod mutating {
             context: &TraceContext,
             last_timestamp: u64,
             current_profile_name: Option<&str>,
+            suspended: bool,
             sink: &mut W,
         ) -> Result<StopAction, DaemonError> {
+            // Checked before the lock: quiesced-for-sleep is the broader
+            // safety condition (Phase 4.5 Slice 4.5.1) -- even a held lock
+            // must not authorize a stop-time write against post-quiesce EC
+            // state of unproven validity.
+            if suspended {
+                return Ok(StopAction::SuspendedSuppressed);
+            }
             if self.lock_lost {
                 return Ok(StopAction::LockLostSuppressed);
             }
@@ -2461,6 +2717,7 @@ pub mod mutating {
                 crate::hwmon::discover_default_cros_ec().map_err(|error| LiveOpenError {
                     code: crate::status::exit_code(crate::status::hwmon_error_category(&error)),
                     message: format!("cannot open read-only hwmon telemetry: {error}"),
+                    io_kind: io::ErrorKind::NotFound,
                 })?;
             let proc_root = crate::host::SecureRoot::open("/proc")
                 .map_err(|error| LiveOpenError::from_io(&error))?;
@@ -2494,12 +2751,29 @@ pub mod mutating {
             // Infallible in practice, mirroring `observe::LiveDaemonTelemetrySource`.
             Ok(self.sampler.sample(&mut observer, epoch).sample)
         }
+
+        fn reinitialize(&mut self) -> Result<(), super::TelemetrySourceError> {
+            // Mirrors `observe::LiveDaemonTelemetrySource::reinitialize`
+            // exactly: full rediscovery plus a fresh sampler, so no
+            // pre-suspend history or discovery survives into post-resume
+            // samples; the caller fails closed on error.
+            match Self::open() {
+                Ok(reopened) => {
+                    *self = reopened;
+                    Ok(())
+                }
+                Err(error) => Err(super::TelemetrySourceError {
+                    kind: error.io_kind,
+                }),
+            }
+        }
     }
 
     #[cfg(not(test))]
     struct LiveOpenError {
         code: ExitCode,
         message: String,
+        io_kind: io::ErrorKind,
     }
 
     #[cfg(not(test))]
@@ -2512,6 +2786,7 @@ pub mod mutating {
                     ExitCode::Transport
                 },
                 message: format!("cannot open read-only telemetry root: {error}"),
+                io_kind: error.kind(),
             }
         }
     }
@@ -2957,6 +3232,8 @@ mod tests {
     struct FakeTelemetrySource {
         results: VecDeque<Result<TelemetrySample, TelemetrySourceError>>,
         epochs: Vec<SampleEpoch>,
+        reinitialize_results: VecDeque<Result<(), TelemetrySourceError>>,
+        reinitialize_calls: usize,
         order: Option<OrderLog>,
     }
     impl FakeTelemetrySource {
@@ -2966,11 +3243,20 @@ mod tests {
             Self {
                 results: results.into_iter().collect(),
                 epochs: Vec::new(),
+                reinitialize_results: VecDeque::new(),
+                reinitialize_calls: 0,
                 order: None,
             }
         }
         fn with_order(mut self, order: OrderLog) -> Self {
             self.order = Some(order);
+            self
+        }
+        fn with_reinitialize_results(
+            mut self,
+            results: impl IntoIterator<Item = Result<(), TelemetrySourceError>>,
+        ) -> Self {
+            self.reinitialize_results = results.into_iter().collect();
             self
         }
     }
@@ -2983,6 +3269,13 @@ mod tests {
             self.results
                 .pop_front()
                 .expect("telemetry source exhausted")
+        }
+        fn reinitialize(&mut self) -> Result<(), TelemetrySourceError> {
+            self.reinitialize_calls += 1;
+            if let Some(order) = &self.order {
+                order.borrow_mut().push("reinitialize".to_owned());
+            }
+            self.reinitialize_results.pop_front().unwrap_or(Ok(()))
         }
     }
 
@@ -3135,6 +3428,8 @@ mod tests {
             LogEvent::ConfigurationReloadSucceeded { .. } => "ConfigurationReloadSucceeded",
             LogEvent::ConfigurationReloadFailed { .. } => "ConfigurationReloadFailed",
             LogEvent::MutationLockLost => "MutationLockLost",
+            LogEvent::SleepQuiesced => "SleepQuiesced",
+            LogEvent::SleepResumed => "SleepResumed",
             LogEvent::GracefulShutdown { .. } => "GracefulShutdown",
         }
     }
@@ -3893,6 +4188,9 @@ mod tests {
         fn sample(&mut self, _: SampleEpoch) -> Result<TelemetrySample, TelemetrySourceError> {
             panic!("telemetry must not be sampled before mode/usage validation succeeds")
         }
+        fn reinitialize(&mut self) -> Result<(), TelemetrySourceError> {
+            panic!("telemetry must not be reinitialized before mode/usage validation succeeds")
+        }
     }
     struct NeverScheduleClock;
     impl ScheduleClock for NeverScheduleClock {
@@ -4200,9 +4498,15 @@ mod tests {
                 detail: "bad config".to_owned(),
             },
             LogEvent::MutationLockLost,
+            LogEvent::SleepQuiesced,
+            LogEvent::SleepResumed,
             LogEvent::GracefulShutdown {
                 reason: ShutdownReasonLog::Cancelled,
                 action: StopAction::ObserveWriteFree,
+            },
+            LogEvent::GracefulShutdown {
+                reason: ShutdownReasonLog::Terminated,
+                action: StopAction::SuspendedSuppressed,
             },
         ];
         for event in events {
@@ -6456,6 +6760,8 @@ mod tests {
                 "ConfigurationReloadFailed",
             ),
             (LogEvent::MutationLockLost, "MutationLockLost"),
+            (LogEvent::SleepQuiesced, "SleepQuiesced"),
+            (LogEvent::SleepResumed, "SleepResumed"),
             (
                 LogEvent::GracefulShutdown {
                     reason: ShutdownReasonLog::Cancelled,
@@ -7302,6 +7608,845 @@ mod tests {
         assert!(
             text.starts_with("framework-fand: error\n"),
             "unexpected presentation: {text}"
+        );
+    }
+
+    // ---- Phase 4.5 Slice 4.5.1: suspend/resume lifecycle contract --------
+    //
+    // These tests are the regression specification for
+    // `docs/impl-log/phase-4.5-suspend-resume-viability.md` Slice 4.5.1:
+    // once quiescing starts, no new sample, policy decision, trace record,
+    // non-lifecycle log event, or executor call may begin, and resume must
+    // never reuse pre-suspend CPU counters, sysfs discovery, policy dwell,
+    // or an expired pre-suspend deadline as fresh input.
+
+    #[test]
+    fn sleep_entering_before_any_tick_quiesces_without_sampling() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([]);
+        let mut clock = FakeScheduleClock::new([0, 5]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([]);
+        let mut signals = FakeSignalSource::new([
+            Some(Signal::SleepEntering),
+            Some(Signal::SleepLeft),
+            Some(Signal::Terminate),
+        ]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+
+        let outcome = observe::run_daemon(
+            context.clone(),
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Terminated));
+
+        // No sample ever began: quiescing preceded the first tick's
+        // sampling, and the post-resume terminate arrived at the
+        // top-of-loop checkpoint before any post-resume sample.
+        assert!(telemetry.epochs.is_empty());
+        assert_eq!(telemetry.reinitialize_calls, 1);
+        assert!(sleeper.deadlines.is_empty());
+
+        // The trace holds startup metadata only: no sample, decision,
+        // action, or error record was written after quiescing started.
+        assert_eq!(decode(&sink), vec![TraceRecord::Metadata(context)]);
+
+        // Exact lifecycle log sequence, nothing else.
+        assert_eq!(log.events.len(), 4);
+        assert!(matches!(log.events[0], LogEvent::PlatformVerified { .. }));
+        assert_eq!(log.events[1], LogEvent::SleepQuiesced);
+        assert_eq!(log.events[2], LogEvent::SleepResumed);
+        assert_eq!(
+            log.events[3],
+            LogEvent::GracefulShutdown {
+                reason: ShutdownReasonLog::Terminated,
+                action: StopAction::ObserveWriteFree,
+            }
+        );
+    }
+
+    /// Convenience: the `(previous_state, next_state)` labels of every
+    /// decision record in `records`, in order.
+    fn decision_state_labels(records: &[TraceRecord]) -> Vec<(String, String)> {
+        records
+            .iter()
+            .filter_map(|record| match record {
+                TraceRecord::Decision(decision) => {
+                    Some((decision.previous_state.clone(), decision.next_state.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Convenience: the `(candidate_fan_off_kelvin, candidate_fan_max_kelvin)`
+    /// endpoints of every proposed-action record in `records`, in order
+    /// (the trace schema identifies a proposal by its candidate endpoints,
+    /// not a profile name).
+    fn proposed_candidates(records: &[TraceRecord]) -> Vec<(u32, u32)> {
+        records
+            .iter()
+            .filter_map(|record| match record {
+                TraceRecord::ProposedAction(action) => Some((
+                    action.candidate_fan_off_kelvin,
+                    action.candidate_fan_max_kelvin,
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sleep_after_a_completed_tick_preserves_its_full_record_set_and_resumes_a_fresh_epoch() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([
+            Ok(valid_sample(0, 0)),
+            Ok(valid_sample(1, 11)),
+            Ok(valid_sample(2, 12)),
+        ]);
+        // Initial origin 0; tick 0 finishes at 0; resume origin 10.5s;
+        // tick 1 finishes at 10.6s; tick 2 finishes at 11.9s.
+        let mut clock = FakeScheduleClock {
+            values: [
+                Ok(time(0)),
+                Ok(time(0)),
+                Ok(MonotonicTime::new(Duration::from_millis(10_500))),
+                Ok(MonotonicTime::new(Duration::from_millis(10_600))),
+                Ok(MonotonicTime::new(Duration::from_millis(11_900))),
+            ]
+            .into(),
+            order: None,
+        };
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([]);
+        let mut signals = FakeSignalSource::new([
+            None,
+            Some(Signal::SleepEntering),
+            Some(Signal::SleepLeft),
+            None,
+            None,
+            Some(Signal::Terminate),
+        ]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+
+        let outcome = observe::run_daemon(
+            context.clone(),
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Terminated));
+
+        // Tick 0's full all-or-nothing record set survived the mid-run
+        // sleep notification; nothing was recorded between quiesce and
+        // resume; ticks 1-2's records follow the resume.
+        let records = decode(&sink);
+        assert_eq!(records.len(), 9);
+        assert!(matches!(records[0], TraceRecord::Metadata(_)));
+        assert!(matches!(records[1], TraceRecord::Sample(_)));
+        assert!(matches!(records[2], TraceRecord::Decision(_)));
+        assert!(matches!(records[3], TraceRecord::ProposedAction(_)));
+        assert!(matches!(records[4], TraceRecord::Sample(_)));
+        assert!(matches!(records[5], TraceRecord::Decision(_)));
+        assert!(matches!(records[6], TraceRecord::Sample(_)));
+        assert!(matches!(records[7], TraceRecord::Decision(_)));
+        assert!(matches!(records[8], TraceRecord::ProposedAction(_)));
+
+        // The pre-suspend tick ran responsive; the first post-resume tick
+        // starts a fresh telemetry epoch in `degraded` (fresh valid-sample
+        // dwell required before any write-permitting state), so it
+        // proposes nothing; the second earns recovery.
+        assert_eq!(
+            decision_state_labels(&records),
+            [
+                ("responsive".to_owned(), "responsive".to_owned()),
+                ("degraded".to_owned(), "degraded".to_owned()),
+                ("degraded".to_owned(), "responsive".to_owned()),
+            ]
+        );
+        // The recovery tick re-proposes the *same* responsive endpoints the
+        // pre-suspend tick proposed: without the resume-time planner reset,
+        // that identical proposal would have been suppressed as a repeat.
+        let proposals = proposed_candidates(&records);
+        assert_eq!(proposals.len(), 2);
+        assert_eq!(proposals[0], proposals[1]);
+
+        // Epochs continue monotonically across the suspend -- a pre-suspend
+        // epoch number is never reused -- and telemetry was reinitialized
+        // exactly once.
+        assert_eq!(
+            telemetry.epochs,
+            [
+                SampleEpoch::new(0),
+                SampleEpoch::new(1),
+                SampleEpoch::new(2)
+            ]
+        );
+        assert_eq!(telemetry.reinitialize_calls, 1);
+
+        // The scheduling origin restarted from the fresh post-resume clock
+        // reading (10.5s), so tick 1's deadline is 11.5s -- not the 11.0s a
+        // pre-suspend-aligned origin would produce, and with no catch-up
+        // burst of extra deadlines.
+        assert_eq!(
+            sleeper.deadlines,
+            [
+                time(1),
+                MonotonicTime::new(Duration::from_millis(11_500)),
+                MonotonicTime::new(Duration::from_millis(12_500)),
+            ]
+        );
+
+        // Exact log sequence around the lifecycle events.
+        let tags: Vec<&str> = log.events.iter().map(log_event_tag).collect();
+        assert_eq!(
+            tags,
+            [
+                "PlatformVerified",
+                "ProfileTransition",
+                "ThermalConfiguration",
+                "SleepQuiesced",
+                "SleepResumed",
+                "ProfileTransition",
+                "ProfileTransition",
+                "Recovered",
+                "ThermalConfiguration",
+                "GracefulShutdown",
+            ]
+        );
+    }
+
+    #[test]
+    fn resume_discards_pre_suspend_boost_dwell_and_requires_fresh_valid_samples_to_recover() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let first = valid_sample(0, 0);
+        let boosting = boost_triggering_sample(1, 1, &first);
+        let mut telemetry = FakeTelemetrySource::new([
+            Ok(first),
+            Ok(boosting),
+            Ok(valid_sample(2, 20)),
+            Ok(valid_sample(3, 21)),
+        ]);
+        let mut clock = FakeScheduleClock::new([0, 0, 1, 20, 20, 21]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([]);
+        let mut signals = FakeSignalSource::new([
+            None,
+            None,
+            Some(Signal::SleepEntering),
+            Some(Signal::SleepLeft),
+            None,
+            None,
+            Some(Signal::Terminate),
+        ]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+
+        let outcome = observe::run_daemon(
+            context.clone(),
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Terminated));
+
+        // Pre-suspend: responsive, then a genuine boost entry. Post-resume:
+        // the boost dwell (minimum duration, low-load dwell, boost start
+        // time) is gone -- the reducer restarts degraded and must earn
+        // `recovery_valid_samples = 2` fresh consecutive valid samples
+        // before returning to responsive. No post-resume decision is ever
+        // `boost` without re-satisfying entry criteria from scratch.
+        let records = decode(&sink);
+        assert_eq!(
+            decision_state_labels(&records),
+            [
+                ("responsive".to_owned(), "responsive".to_owned()),
+                ("responsive".to_owned(), "boost".to_owned()),
+                ("degraded".to_owned(), "degraded".to_owned()),
+                ("degraded".to_owned(), "responsive".to_owned()),
+            ]
+        );
+        // The planner's pre-suspend proposal state was reset too: the
+        // recovery tick re-proposes the responsive endpoints from scratch
+        // (third proposal, identical to the first) instead of staying
+        // suppressed by pre-suspend bookkeeping.
+        let proposals = proposed_candidates(&records);
+        assert_eq!(proposals.len(), 3);
+        assert_eq!(
+            proposals[0], proposals[2],
+            "recovery re-proposes responsive"
+        );
+        assert_ne!(proposals[0], proposals[1], "boost endpoints differ");
+        assert_eq!(telemetry.reinitialize_calls, 1);
+        assert_eq!(sleeper.deadlines, [time(1), time(2), time(21), time(22)]);
+        // Recovery is logged; there is deliberately no `Degraded` log event
+        // for the resume itself (the reducer was reset, not fed an invalid
+        // sample -- `LogEvent::SleepResumed` is the lifecycle evidence).
+        let tags: Vec<&str> = log.events.iter().map(log_event_tag).collect();
+        assert!(tags.contains(&"Recovered"));
+        assert!(!tags.contains(&"Degraded"));
+    }
+
+    #[test]
+    fn sleep_left_without_a_preceding_suspend_notification_is_ignored() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([0, 0]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false, false, true]);
+        let mut signals = FakeSignalSource::new([Some(Signal::SleepLeft)]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+
+        let outcome = observe::run_daemon(
+            context.clone(),
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+
+        // The tick proceeded normally: nothing was quiesced, so nothing
+        // was reinitialized or treated as a fresh epoch.
+        assert_eq!(telemetry.epochs, [SampleEpoch::new(0)]);
+        assert_eq!(telemetry.reinitialize_calls, 0);
+        let tags: Vec<&str> = log.events.iter().map(log_event_tag).collect();
+        assert!(!tags.contains(&"SleepQuiesced"));
+        assert!(!tags.contains(&"SleepResumed"));
+        let records = decode(&sink);
+        assert!(matches!(records[1], TraceRecord::Sample(_)));
+    }
+
+    #[test]
+    fn repeated_sleep_entering_is_idempotent_and_cancellation_while_suspended_stops_gracefully() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([]);
+        let mut clock = FakeScheduleClock::new([0]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false, false, true]);
+        let mut signals =
+            FakeSignalSource::new([Some(Signal::SleepEntering), Some(Signal::SleepEntering)]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+
+        let outcome = observe::run_daemon(
+            context.clone(),
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+
+        assert!(telemetry.epochs.is_empty());
+        assert_eq!(telemetry.reinitialize_calls, 0);
+        assert_eq!(decode(&sink), vec![TraceRecord::Metadata(context)]);
+        // Exactly one quiesce event despite the repeated notification, and
+        // no resume event: the stop happened while still suspended.
+        let tags: Vec<&str> = log.events.iter().map(log_event_tag).collect();
+        assert_eq!(
+            tags,
+            ["PlatformVerified", "SleepQuiesced", "GracefulShutdown"]
+        );
+    }
+
+    #[test]
+    fn mutating_stop_while_suspended_suppresses_the_stop_time_apply_and_every_executor_call() {
+        let config = configuration(Some("baseline"));
+        let context = context_for(&config);
+        let executor = FakeActionExecutor::new();
+        let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+        let dropped = Rc::new(RefCell::new(false));
+        let lock = FakeMutationLock::acquires_ok(dropped);
+        let mut telemetry = FakeTelemetrySource::new([]);
+        let mut clock = FakeScheduleClock::new([0]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([]);
+        let mut signals =
+            FakeSignalSource::new([Some(Signal::SleepEntering), Some(Signal::Terminate)]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+
+        let outcome = mutating::run_daemon(
+            context.clone(),
+            &mut planner,
+            &policy(),
+            lock,
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Terminated));
+
+        // No executor call of any kind -- not per-tick (no tick began after
+        // quiescing) and not the `stop_behavior = "baseline"` stop-time
+        // apply, which is suppressed because the stop arrived while
+        // suspended and post-quiesce EC state is unproven.
+        assert_eq!(planner.executor().call_count(), 0);
+        assert_eq!(decode(&sink), vec![TraceRecord::Metadata(context)]);
+        assert_eq!(
+            log.events.last(),
+            Some(&LogEvent::GracefulShutdown {
+                reason: ShutdownReasonLog::Terminated,
+                action: StopAction::SuspendedSuppressed,
+            })
+        );
+    }
+
+    #[test]
+    fn reload_signal_while_suspended_is_deferred_until_after_resume() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let reloaded = {
+            let document =
+                crate::config::parse(&reloaded_config_source(None)).expect("valid syntax");
+            crate::config::validate(&document, &policy()).expect("valid semantics")
+        };
+        let new_context = context_for(&reloaded);
+        assert_ne!(
+            context.configuration_digest,
+            new_context.configuration_digest
+        );
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([0, 5, 5]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([]);
+        let mut signals = FakeSignalSource::new([
+            Some(Signal::SleepEntering),
+            Some(Signal::ReloadConfig),
+            Some(Signal::SleepLeft),
+            None,
+            Some(Signal::Terminate),
+        ]);
+        let mut reload = FakeConfigReloadReader::new([Ok(reloaded_config_source(None))]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+
+        let outcome = observe::run_daemon(
+            context.clone(),
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Terminated));
+
+        // The reload was neither dropped nor applied against the quiesced
+        // runtime: it happened exactly once, after resume, emitting the
+        // fresh metadata record before the first post-resume sample.
+        let records = decode(&sink);
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[0], TraceRecord::Metadata(context));
+        assert_eq!(records[1], TraceRecord::Metadata(new_context));
+        assert!(matches!(records[2], TraceRecord::Sample(_)));
+        assert!(matches!(records[3], TraceRecord::Decision(_)));
+        let tags: Vec<&str> = log.events.iter().map(log_event_tag).collect();
+        assert_eq!(
+            tags,
+            [
+                "PlatformVerified",
+                "SleepQuiesced",
+                "SleepResumed",
+                "ConfigurationReloadSucceeded",
+                "ProfileTransition",
+                "GracefulShutdown",
+            ]
+        );
+    }
+
+    #[test]
+    fn resume_reinitialization_failure_fails_closed_with_a_trailing_error_record() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry =
+            FakeTelemetrySource::new([]).with_reinitialize_results([Err(TelemetrySourceError {
+                kind: io::ErrorKind::PermissionDenied,
+            })]);
+        let mut clock = FakeScheduleClock::new([0]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([]);
+        let mut signals =
+            FakeSignalSource::new([Some(Signal::SleepEntering), Some(Signal::SleepLeft)]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+
+        let outcome = observe::run_daemon(
+            context.clone(),
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(
+            outcome,
+            Err(DaemonError::TelemetrySource(
+                io::ErrorKind::PermissionDenied
+            ))
+        );
+
+        // Fail closed: no sample was ever taken through the source whose
+        // post-resume validity could not be established, and the trace ends
+        // with a structured error record naming the resume path.
+        assert!(telemetry.epochs.is_empty());
+        let records = decode(&sink);
+        assert_eq!(records.len(), 2);
+        match &records[1] {
+            TraceRecord::Error(error) => {
+                assert_eq!(error.category, "resume_reinitialize");
+                assert!(error.message.contains("PermissionDenied"));
+            }
+            other => panic!("expected a trailing error record, got {other:?}"),
+        }
+        // Quiesced but never resumed: the lifecycle log reflects exactly
+        // what completed.
+        let tags: Vec<&str> = log.events.iter().map(log_event_tag).collect();
+        assert_eq!(tags, ["PlatformVerified", "SleepQuiesced"]);
+    }
+
+    #[test]
+    fn suspended_wait_schedule_failures_are_structured_errors() {
+        // Clock failure while waiting suspended.
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([]);
+        let mut clock = FakeScheduleClock {
+            values: [Ok(time(0)), Err(ScheduleError::SleepFailed)].into(),
+            order: None,
+        };
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([]);
+        let mut signals = FakeSignalSource::new([Some(Signal::SleepEntering)]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        assert_eq!(
+            observe::run_daemon(
+                context.clone(),
+                &mut planner,
+                &policy(),
+                &mut telemetry,
+                &mut clock,
+                &mut sleeper,
+                &mut cancellation,
+                &mut signals,
+                &mut reload,
+                &mut log,
+                &mut sink,
+            ),
+            Err(DaemonError::Schedule(ScheduleError::SleepFailed))
+        );
+
+        // Sleeper failure while waiting suspended.
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([]);
+        let mut clock = FakeScheduleClock::new([0, 5]);
+        let mut sleeper = FakeSleeper {
+            outcomes: [Err(ScheduleError::SleepFailed)].into(),
+            deadlines: Vec::new(),
+            order: None,
+        };
+        let mut cancellation = FakeCancellation::new([]);
+        let mut signals = FakeSignalSource::new([Some(Signal::SleepEntering)]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        assert_eq!(
+            observe::run_daemon(
+                context.clone(),
+                &mut planner,
+                &policy(),
+                &mut telemetry,
+                &mut clock,
+                &mut sleeper,
+                &mut cancellation,
+                &mut signals,
+                &mut reload,
+                &mut log,
+                &mut sink,
+            ),
+            Err(DaemonError::Schedule(ScheduleError::SleepFailed))
+        );
+        // The suspended wait polls one interval at a time from the current
+        // clock reading.
+        assert_eq!(sleeper.deadlines, [time(6)]);
+
+        // Deadline overflow while waiting suspended.
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([]);
+        let mut clock = FakeScheduleClock {
+            values: [Ok(time(0)), Ok(MonotonicTime::new(Duration::MAX))].into(),
+            order: None,
+        };
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([]);
+        let mut signals = FakeSignalSource::new([Some(Signal::SleepEntering)]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        assert_eq!(
+            observe::run_daemon(
+                context.clone(),
+                &mut planner,
+                &policy(),
+                &mut telemetry,
+                &mut clock,
+                &mut sleeper,
+                &mut cancellation,
+                &mut signals,
+                &mut reload,
+                &mut log,
+                &mut sink,
+            ),
+            Err(DaemonError::Schedule(ScheduleError::ClockOverflow))
+        );
+    }
+
+    #[test]
+    fn interrupted_suspended_wait_re_polls_and_still_resumes() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([]);
+        let mut clock = FakeScheduleClock::new([0, 5, 7]);
+        let mut sleeper = FakeSleeper {
+            outcomes: [Ok(SleepOutcome::Interrupted)].into(),
+            deadlines: Vec::new(),
+            order: None,
+        };
+        let mut cancellation = FakeCancellation::new([]);
+        let mut signals = FakeSignalSource::new([
+            Some(Signal::SleepEntering),
+            None,
+            Some(Signal::SleepLeft),
+            Some(Signal::Terminate),
+        ]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+
+        let outcome = observe::run_daemon(
+            context.clone(),
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Terminated));
+        assert_eq!(sleeper.deadlines, [time(6)]);
+        assert_eq!(telemetry.reinitialize_calls, 1);
+    }
+
+    #[test]
+    fn quiesce_time_sink_flush_failure_is_a_structured_sink_error() {
+        /// Writes succeed; the first flush (startup metadata) succeeds; the
+        /// second flush -- the quiesce-time boundary flush -- fails.
+        struct SecondFlushFails {
+            flushes: usize,
+        }
+        impl Write for SecondFlushFails {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                if self.flushes >= 2 {
+                    Err(io::Error::from(io::ErrorKind::WriteZero))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([]);
+        let mut clock = FakeScheduleClock::new([0]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([]);
+        let mut signals = FakeSignalSource::new([Some(Signal::SleepEntering)]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = SecondFlushFails { flushes: 0 };
+
+        let outcome = observe::run_daemon(
+            context.clone(),
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Err(DaemonError::Sink(io::ErrorKind::WriteZero)));
+        // The failure happened before the quiesce completed: no
+        // `SleepQuiesced` event was logged for a boundary that was never
+        // reached.
+        let tags: Vec<&str> = log.events.iter().map(log_event_tag).collect();
+        assert_eq!(tags, ["PlatformVerified"]);
+    }
+
+    #[test]
+    fn mutating_resume_requires_fresh_valid_dwell_before_the_next_executor_call() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut executor = FakeActionExecutor::new();
+        executor.queue(ExecutorOutcome::Applied(diff(3, (55, 85), (55, 85))));
+        executor.queue(ExecutorOutcome::Applied(diff(3, (55, 85), (55, 85))));
+        let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+        let dropped = Rc::new(RefCell::new(false));
+        let lock = FakeMutationLock::acquires_ok(dropped);
+        let mut telemetry = FakeTelemetrySource::new([
+            Ok(valid_sample(0, 0)),
+            Ok(valid_sample(1, 20)),
+            Ok(valid_sample(2, 21)),
+        ]);
+        let mut clock = FakeScheduleClock::new([0, 0, 19, 19, 20]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([]);
+        let mut signals = FakeSignalSource::new([
+            None,
+            Some(Signal::SleepEntering),
+            Some(Signal::SleepLeft),
+            None,
+            None,
+            Some(Signal::Terminate),
+        ]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+
+        let outcome = mutating::run_daemon(
+            context.clone(),
+            &mut planner,
+            &policy(),
+            lock,
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Terminated));
+
+        // Exactly two executor calls: the pre-suspend initial apply
+        // (epoch 0) and the post-recovery re-apply (epoch 2). The first
+        // post-resume tick (epoch 1) is degraded -- fresh valid-sample
+        // dwell is required before any mutating proposal -- so it must not
+        // call the executor even though the pre-suspend confirmation named
+        // the very same profile (the planner reset forgets it).
+        assert_eq!(
+            planner.executor().calls(),
+            [
+                ("responsive".to_owned(), SampleEpoch::new(0)),
+                ("responsive".to_owned(), SampleEpoch::new(2)),
+            ]
+        );
+        let records = decode(&sink);
+        assert_eq!(
+            decision_state_labels(&records),
+            [
+                ("responsive".to_owned(), "responsive".to_owned()),
+                ("degraded".to_owned(), "degraded".to_owned()),
+                ("degraded".to_owned(), "responsive".to_owned()),
+            ]
+        );
+        assert_eq!(telemetry.reinitialize_calls, 1);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(record, TraceRecord::CompletedAction(_)))
+                .count(),
+            2
         );
     }
 }

@@ -840,6 +840,30 @@ way, so this strengthens rather than weakens the prerequisite: it becomes a
 compile-time guarantee for the daemon's long-lived apply path instead of
 only a runtime check repeated on every call.
 
+**Suspend/resume lifecycle contract (added during Phase 4.5 Slice 4.5.1's
+implementation, recorded in
+`docs/impl-log/phase-4.5-suspend-resume-viability.md`):** the daemon runtime
+observes system sleep through two injected signal variants --
+`Signal::SleepEntering`/`Signal::SleepLeft`, the seam-level analog of logind's
+`PrepareForSleep(true/false)` -- with the production delivery mechanism
+deliberately left unchosen until Slice 4.5.3's recorded adapter decision. On
+`SleepEntering` the runtime quiesces at a tick boundary: an in-progress tick
+always completes its full all-or-nothing log/trace record set first, the trace
+sink is flushed, a `SleepQuiesced` log event marks the safe boundary, and no
+new sample, policy decision, trace record, non-lifecycle log event, or
+executor call begins until resume. A graceful stop while quiesced additionally
+suppresses the mutating stop-time baseline apply (post-quiesce EC state is
+unproven). On `SleepLeft` the runtime reinitializes before admitting any tick:
+telemetry rediscovers its sources from scratch (failing closed if it cannot),
+the planner forgets proposals/confirmations and re-arms its one-shot drift
+verification, the reducer restarts in `Degraded` so §14's
+`recovery_valid_samples` consecutive fresh valid samples are required before
+any write-permitting state, and the scheduling origin restarts from the
+current clock so an expired pre-suspend deadline can never produce a catch-up
+burst. A reload signal received while quiesced is deferred and applied once
+after resume; a repeated `SleepEntering` is idempotent; a `SleepLeft` with no
+preceding `SleepEntering` is ignored.
+
 ## 22. Dependencies
 
 Dependencies should be few and justified:

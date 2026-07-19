@@ -400,8 +400,18 @@ pub mod observe {
                 return Err(PlannerConstructionError::MissingPolicyConfig);
             }
             self.configuration = configuration.clone();
-            self.last_proposed_profile = None;
+            self.reset_for_resume();
             Ok(())
+        }
+
+        /// Forgets the last proposed profile without touching configuration
+        /// (Phase 4.5 Slice 4.5.1: post-resume reset). Pre-suspend proposal
+        /// state must never suppress the first post-resume proposal -- the
+        /// next [`Self::plan`] call re-establishes desired state from
+        /// scratch, exactly [`Self::reload`]'s own state reset without a
+        /// configuration swap (reload delegates here).
+        pub fn reset_for_resume(&mut self) {
+            self.last_proposed_profile = None;
         }
 
         /// Converts one decision into a [`PlannedAction`]. Never returns
@@ -562,6 +572,28 @@ pub mod observe {
             assert_eq!(*planner.configuration(), configuration());
             // The next identical decision proposes again, from scratch,
             // rather than staying suppressed by pre-reload state.
+            assert_eq!(
+                planner.plan(&decision),
+                PlannedAction::ProposeProfile {
+                    profile_name: "boost".to_owned()
+                }
+            );
+        }
+
+        #[test]
+        fn reset_for_resume_forgets_the_last_proposed_profile_without_touching_configuration() {
+            let mut planner = ObservePlanner::new(&configuration()).unwrap();
+            let decision = decision(WriteDisposition::DesiredProfile("boost".to_owned()));
+            assert_ne!(planner.plan(&decision), PlannedAction::NoAction);
+            // Without a reset, repeating the same decision is a no-op.
+            assert_eq!(planner.plan(&decision), PlannedAction::NoAction);
+
+            planner.reset_for_resume();
+            // Configuration is untouched -- only proposal state resets --
+            // and the identical decision proposes again from scratch: a
+            // pre-suspend proposal must never suppress the first
+            // post-resume one (Phase 4.5 Slice 4.5.1).
+            assert_eq!(*planner.configuration(), configuration());
             assert_eq!(
                 planner.plan(&decision),
                 PlannedAction::ProposeProfile {
@@ -776,10 +808,22 @@ pub mod mutating {
                 return Err(PlannerConstructionError::MissingPolicyConfig);
             }
             self.configuration = configuration.clone();
+            self.reset_for_resume();
+            Ok(())
+        }
+
+        /// Forgets every tracked confirmation/suppression and re-arms the
+        /// one-shot drift verification without touching configuration or
+        /// the executor (Phase 4.5 Slice 4.5.1: post-resume reset). After a
+        /// system sleep the EC's live state is unproven, so a pre-suspend
+        /// confirmation must never suppress a post-resume apply, and the
+        /// next applying tick must re-verify drift -- exactly
+        /// [`Self::reload`]'s own state reset without a configuration swap
+        /// (reload delegates here).
+        pub fn reset_for_resume(&mut self) {
             self.last_confirmed_profile = None;
             self.suppressed_profile = None;
             self.pending_drift_verification = true;
-            Ok(())
         }
 
         /// Phase 4 Slice 4.9's daemon-loop drift-verification cadence
@@ -1296,6 +1340,49 @@ pub mod mutating {
             );
             assert!(matches!(
                 outcome_after_reload,
+                Some(ExecutorOutcome::Applied(_))
+            ));
+            assert_eq!(planner.executor().call_count(), 2);
+        }
+
+        #[test]
+        fn reset_for_resume_forgets_confirmation_and_suppression_and_rearms_drift_verification() {
+            let mut executor = FakeActionExecutor::new();
+            executor.queue(ExecutorOutcome::Applied(diff(3, (55, 85), (50, 80))));
+            executor.queue(ExecutorOutcome::Applied(diff(3, (55, 85), (50, 80))));
+            let mut planner = MutatingPlanner::new(&configuration(), executor).unwrap();
+
+            // Consume the construction-time one-shot drift check and
+            // confirm "boost"; a repeat is then suppressed as confirmed.
+            let (taken, _) = planner.plan_tick_with_pending_drift_check(&desired("boost"), epoch());
+            assert_eq!(
+                taken,
+                PlannedAction::ApplyProfile {
+                    profile_name: "boost".to_owned()
+                }
+            );
+            let (taken_again, _) =
+                planner.plan_tick_with_pending_drift_check(&desired("boost"), epoch());
+            assert_eq!(taken_again, PlannedAction::NoAction);
+            assert_eq!(planner.executor().call_count(), 1);
+
+            planner.reset_for_resume();
+            // Post-resume EC state is unproven (Phase 4.5 Slice 4.5.1): the
+            // pre-suspend confirmation no longer suppresses the identical
+            // decision, and the one-shot drift verification is re-armed
+            // exactly as after `reload` -- the same executor instance keeps
+            // its call history, proving only planner bookkeeping reset.
+            assert_eq!(*planner.configuration(), configuration());
+            let (taken_after_resume, outcome_after_resume) =
+                planner.plan_tick_with_pending_drift_check(&desired("boost"), epoch());
+            assert_eq!(
+                taken_after_resume,
+                PlannedAction::ApplyProfile {
+                    profile_name: "boost".to_owned()
+                }
+            );
+            assert!(matches!(
+                outcome_after_resume,
                 Some(ExecutorOutcome::Applied(_))
             ));
             assert_eq!(planner.executor().call_count(), 2);
