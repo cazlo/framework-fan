@@ -1,6 +1,6 @@
 # Phase 3: observability and replay
 
-Status: Not started
+Status: In progress
 
 Hardware authority: default tests use fixtures; live collection is read-only and
 observe-only
@@ -18,28 +18,79 @@ automatic-fan-control commands.
 
 Red tests:
 
-- [ ] Parse aggregate and per-core Linux `/proc/stat` CPU lines while ignoring
+- [x] Parse aggregate and per-core Linux `/proc/stat` CPU lines while ignoring
   unrelated records deliberately.
-- [ ] Test minimum and extended field counts, whitespace variants, large
+- [x] Test minimum and extended field counts, whitespace variants, large
   counters, malformed names/values, duplicate aggregate/core lines, missing
   aggregate data, and non-UTF-8 input policy.
-- [ ] Define idle/total arithmetic including idle+iowait and guest counter
+- [x] Define idle/total arithmetic including idle+iowait and guest counter
   handling; encode the choice in named tests.
-- [ ] Test first sample (no delta), zero delta, 0%, 100%, fractional utilization,
+- [x] Test first sample (no delta), zero delta, 0%, 100%, fractional utilization,
   counter wrap/reset, hot-added/removed cores, and inconsistent snapshots.
-- [ ] Property-test utilization is finite and in `[0, 100]` for every accepted
+- [x] Property-test utilization is finite and in `[0, 100]` for every accepted
   monotonic counter pair.
-- [ ] Test aggregate and per-core failures retain enough context without
+- [x] Test aggregate and per-core failures retain enough context without
   silently producing plausible values.
 
 Green/refactor:
 
-- [ ] Keep parsing pure over bytes/text and delta calculation pure over typed
+- [x] Keep parsing pure over bytes/text and delta calculation pure over typed
   snapshots.
-- [ ] Do not read `/proc/stat` inside the parser.
-- [ ] Reach full line/branch coverage and mutation-test counter arithmetic.
+- [x] Do not read `/proc/stat` inside the parser.
+- [x] Reach full line/branch coverage and mutation-test counter arithmetic.
 
 Checkpoint: `feat: parse CPU telemetry deterministically`
+
+Completion evidence (2026-07-18):
+
+- **Red:** after adding the focused parser/delta tests, `cargo test --lib
+  cpu::proc_stat_tests:: -- --nocapture` failed as intended before production
+  code existed: `E0425 cannot find type CpuSnapshot`, `E0425 cannot find
+  function parse_proc_stat`, and `E0433 cannot find type CpuParseError`
+  (25 unresolved-symbol errors in total). This established the tests' API and
+  behavior before implementation.
+- **Design/API:** `parse_proc_stat(&[u8])` is a pure byte parser returning a
+  `CpuSnapshot` with mandatory aggregate counters and a `BTreeMap` of logical
+  cores; it performs no filesystem I/O. It accepts only canonical `cpu` and
+  `cpuN` records, rejects malformed/duplicate/missing CPU data with line and
+  record context, and deliberately ignores unrelated *valid UTF-8* records.
+  The explicit non-UTF-8 policy is fail-closed for the entire byte input,
+  including unrelated records. `cpu_utilization_deltas` is separately pure
+  over typed snapshots: first samples have no delta, hot-added/removed cores
+  are omitted until paired, and any aggregate or paired-core contradiction
+  returns a contextual error rather than a partial plausible value.
+- **Arithmetic:** idle is `idle + iowait`; total is user through steal; guest
+  and guest_nice are parsed but deliberately excluded because Linux already
+  accounts for them in user/nice. Counter decreases are reset/wrap failures;
+  an idle delta greater than total delta is an inconsistent snapshot. Zero
+  elapsed counters yield 0%; all accepted monotonic pairs use the finite,
+  checked `[0, 100]` `CpuUtilization` type. The named deterministic property
+  test exhausts a constructed bounded set of accepted monotonic counter pairs
+  and asserts this invariant for each one.
+- **Green/focused checks:** `cargo fmt --all --check`, `cargo clippy --lib
+  --all-features -- -D warnings`, and `cargo test --lib cpu:: -- --nocapture`
+  passed (20 CPU tests). The wider safe checks also passed: `cargo clippy
+  --all-targets --all-features -- -D warnings` and `cargo test --all-targets
+  --all-features` (374 library tests; both hardware integration tests remained
+  ignored and were not selected). After independent diff inspection, the
+  orchestrator ran the canonical `make check` broad gate; formatting, strict
+  all-target Clippy, the same 374-test suite, Rust 1.85.0 all-target/all-feature
+  checking, and pinned-nightly coverage all passed.
+- **Coverage:** `cargo +nightly-2026-07-18 llvm-cov --lib --all-features
+  --workspace --branch --show-missing-lines --fail-under-lines 98.2` passed.
+  `cpu.rs` reports 100.00% lines (514/514) and 100.00% branches (40/40); the
+  workspace reports 98.37% lines, above its existing 98.2% floor. No new
+  coverage exception was added.
+- **Mutation testing:** the new focused `make mutation-cpu` target ran
+  `cargo-mutants` 27.1.0 against only `src/cpu.rs`: 61 mutants, 49 caught, 12
+  compile-time-unviable `Default::default()` substitutions for deliberately
+  non-`Default` CPU domain types, 0 missed, and 0 timeouts. No exclusions were
+  added.
+- **Hardware statement:** no real `/proc`, `/sys`, DMI, power-supply path, or
+  `/dev/cros_ec` was opened; no ignored tests, hardware command, write-capable
+  command, or git write command was run. Inputs were byte strings and ordinary
+  hardware-independent test fixtures only. No Cargo dependency or `unsafe`
+  code was added.
 
 ## Slice 3.2: power and aggregate telemetry sampling
 
