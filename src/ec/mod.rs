@@ -24,7 +24,7 @@ pub use transport::{
 };
 
 #[cfg(test)]
-pub(crate) use transport::{CommandRecord, TransportThermalReadEc};
+pub(crate) use transport::{CommandRecord, TransportThermalEc, TransportThermalReadEc};
 
 /// Opens the production EC device behind a capability that can only issue
 /// thermal GET requests.

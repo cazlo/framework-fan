@@ -383,27 +383,245 @@ Completion evidence (2026-07-18):
 
 Red tests:
 
-- [ ] Accept a live supported configuration and construct a candidate by
+- [x] Accept a live supported configuration and construct a candidate by
   replacing only fan endpoints.
-- [ ] Property-test that candidate construction preserves all three host and all
+- [x] Property-test that candidate construction preserves all three host and all
   three release thresholds byte-for-byte.
-- [ ] Reject unsupported platform/fingerprint, invalid live ordering, disabled or
+- [x] Reject unsupported platform/fingerprint, invalid live ordering, disabled or
   contradictory fields, values outside policy bounds, and mismatched sensor.
-- [ ] Reject stale/missing/malformed/contradictory telemetry before any SET.
-- [ ] Test a rejected candidate records zero SET commands for every rejection
+- [x] Reject stale/missing/malformed/contradictory telemetry before any SET.
+- [x] Test a rejected candidate records zero SET commands for every rejection
   branch.
-- [ ] Test dry-run diff contains original, candidate, raw Kelvin, human Celsius,
+- [x] Test dry-run diff contains original, candidate, raw Kelvin, human Celsius,
   sensor identity, and a no-write marker.
-- [ ] Test an already-active profile produces a no-op/idempotent result.
+- [x] Test an already-active profile produces a no-op/idempotent result.
 
 Green/refactor:
 
-- [ ] Implement validation as pure functions with structured refusal reasons.
-- [ ] Make the preserved safety group immutable during candidate construction.
-- [ ] Make validation output usable by dry-run, action recording, and actual
+- [x] Implement validation as pure functions with structured refusal reasons.
+- [x] Make the preserved safety group immutable during candidate construction.
+- [x] Make validation output usable by dry-run, action recording, and actual
   transaction code without recomputing from weaker inputs.
 
 Checkpoint: `feat: build safety-preserving profile candidates`
+
+Completion evidence (2026-07-18):
+
+- `src/thermal.rs` (previously only checked units/`SensorIndex`) gained the
+  complete Slice 2.3 validator; its test module was extended with the whole
+  new test surface (fixtures plus every new test function referencing not-yet-
+  existing production symbols) before any new production type existed,
+  following the established whole-module red pattern. The focused red run,
+  `cargo test --lib thermal::`, failed to compile with 107 `E0422`/`E0425`/
+  `E0433` errors for the absent `Profile`, `ProfilePolicy`, `SampleEpoch`,
+  `ThermalConfig`, `ThermalRejectionReason`, `ThermalRefusal`,
+  `CandidateOutcome`, `ValidatedCandidate`, `CandidateDiff`,
+  `SafetyContradiction`, `validate_candidate`, and `safety_contradictions`
+  symbols the test module already referenced, establishing the red step for
+  the whole addition at once. A small, necessary prerequisite change
+  (`src/ec/mod.rs`'s existing `#[cfg(test)] pub(crate) use
+  transport::{CommandRecord, TransportThermalReadEc};` re-export gained
+  `TransportThermalEc`) was made first so thermal.rs's own tests could reach a
+  write-capable `ThermalEc` over `FakeEcTransport`, mirroring the exact
+  mechanism `status.rs`'s tests already use for the read-only adapter.
+- **API surface and unforgeability**: `validate_candidate(platform:
+  &Result<PlatformFingerprint, PlatformMismatch>, telemetry:
+  &Result<HwmonSample, HwmonError>, expected_epoch: SampleEpoch, live_sensor:
+  SensorIndex, live: ThermalConfig, profile: &Profile, policy:
+  &ProfilePolicy) -> Result<CandidateOutcome, ThermalRefusal>` is the sole
+  entry point. It performs no I/O, clock, or hardware access; every input is
+  already-gathered data the caller obtained elsewhere (live GET, telemetry
+  sample, platform match). `CandidateOutcome` is `Apply(ValidatedCandidate) |
+  NoOpAlreadyActive(ValidatedCandidate)`, explicitly distinguishing
+  acceptance from the idempotent case; `ThermalRefusal { reasons:
+  Vec<ThermalRejectionReason> }` is returned on any violation, collecting
+  every applicable reason rather than stopping at the first (mirroring
+  `ProfileRejection`'s and `SemanticViolations`'s existing collect-everything
+  shape). `ValidatedCandidate`'s three fields (`sensor`, `original`,
+  `candidate`) are private with no public constructor other than
+  `validate_candidate` itself, so later transaction code (Slice 2.6) cannot
+  be handed a candidate that skipped validation; this is proven structurally,
+  not just by convention, through a `compile_fail` doctest on
+  `ValidatedCandidate` attempting `candidate.sensor = todo!()` from outside
+  the crate (`cargo test --doc thermal` passes as a compile-fail case),
+  mirroring `Profile`'s and `PlatformFingerprint`'s existing unforgeability
+  proofs. `ValidatedCandidate::diff()` produces a dedicated `CandidateDiff`
+  (a new type, not a reuse of `profile::ProfileDiff`, recorded as a judgment
+  call below) exposing the complete original/candidate `ThermalConfig` (raw
+  Kelvin), Celsius accessors for both fan endpoints before/after, sensor
+  identity, and an explicit `no_write_marker()` string
+  (`"dry-run: no EC write performed"`), plus a deterministic `Display`
+  embedding all of it in one golden-tested string.
+- **`CandidateDiff` vs. reusing `ProfileDiff`**: a dedicated type was built
+  rather than reusing `profile::ProfileDiff`, because a dry-run diff needs to
+  show the complete `ThermalConfig` (including the six safety fields, to
+  make byte-for-byte preservation visually inspectable) and an explicit
+  no-write marker, neither of which `ProfileDiff` (which only ever compares
+  two `Profile`s' two endpoints) has any way to express without importing
+  `ec::protocol` types into `profile.rs`, a module this and prior slices kept
+  deliberately independent of the wire-level EC protocol.
+- **"Disabled or contradictory" definition (the key judgment call this slice
+  required)**: recorded directly in `thermal.rs`'s doc comments and repeated
+  here.
+  - *Disabled*: `ThermalRejectionReason::LiveSensorDisabled` fires when the
+    live configuration's `fan_off` exactly equals its `fan_max`. This mirrors
+    design §2's documented stock DDR-sensor signature (`128-128 °C`,
+    "disabled"): a zero-width fan-curve window is firmware's own pattern for
+    "this sensor contributes nothing." It is a deliberately distinct
+    rejection reason from `LiveEndpointsInverted` (`fan_off > fan_max`) even
+    though both ultimately derive from the same `fan_off < fan_max` ordering
+    invariant, because they are diagnostically different situations for an
+    operator: one is "the live curve is off," the other is "the live curve is
+    corrupt or nonsensical." The two checks are independent `if` statements
+    (not `if`/`else if`) precisely so a mutated `>` -> `>=` comparison on the
+    second check becomes observably different from the first (see the
+    mutation-testing paragraph below); real, unmutated behavior is unchanged
+    because the two conditions remain mutually exclusive by construction.
+  - *Contradictory*: `SafetyContradiction` defines exactly two structural
+    sanity checks on the live safety-threshold group that design.md does not
+    itself specify numerically: the three host thresholds must be strictly
+    increasing (`temp_host_warn < temp_host_high < temp_host_halt`), and each
+    release threshold must not exceed its corresponding host threshold
+    (`temp_host_release_warn <= temp_host_warn`, and likewise for high/halt).
+    This is a conservative sanity check on values invariant 3 otherwise
+    trusts and preserves byte-for-byte; a live configuration that fails it
+    signals a misread, corrupted, or already-tampered EC state that must not
+    be silently built upon. Every host-adjacency and release-vs-host pair is
+    checked independently and collected together (tested with all five
+    possible simultaneous contradictions in one table).
+  - *Live ordering* (`fan_off < fan_max < host_warn` for the **live** read,
+    distinct from the same check already performed on the **profile**'s
+    candidate values by the reused `Profile::validate_against_policy`):
+    `LiveEndpointsInverted` and `LiveFanMaxNotBelowHostWarning` cover this,
+    independently of the profile-level checks.
+  - *Mismatched sensor*: a genuinely new check beyond `Profile`'s own
+    `UnsupportedSensor` (which compares `profile.sensor()` against
+    `policy.sensor()`): `LiveSensorMismatch` compares the caller-supplied
+    `live_sensor` (the sensor actually GET-read) against `profile.sensor()`,
+    guarding against a caller handing the validator a live read for the
+    wrong sensor.
+  - *Telemetry*: `UntrustedTelemetry` wraps the exact existing `HwmonError`
+    taxonomy from `hwmon.rs` for missing/malformed/contradictory-layout
+    telemetry, and reuses `HwmonSample::require_epoch` verbatim (§13's
+    epoch model, no filesystem-timestamp freshness invented) for staleness.
+    No new telemetry taxonomy was created; every case is a direct pass-
+    through of `hwmon.rs`'s own error variants.
+  - *Policy bounds*: read as "the profile's proposed endpoints," reusing
+    `Profile::validate_against_policy` verbatim and wrapping each
+    `profile::RejectionReason` as `ThermalRejectionReason::ProfilePolicy`
+    (proven to pass through unchanged, reason-for-reason, by
+    `profile_policy_violations_pass_through_unchanged`); this slice does not
+    duplicate a second policy-bounds check against the live configuration's
+    own current endpoints, since a supported baseline is defined by this
+    project to have been written within policy already and drift detection
+    against an out-of-band-modified live baseline belongs to Slice 2.6's
+    transaction/readback verification, not this pure validator.
+- **Property test**: `candidate_construction_preserves_every_safety_threshold_for_generated_valid_inputs`
+  follows `ec::protocol`'s existing fixed-seed linear-congruential generator
+  precedent exactly (same multiplier/increment constants), generating 4,096
+  distinct valid `(live ThermalConfig, Profile)` pairs -- strictly increasing
+  host thresholds, release thresholds at or below host, an ordered live
+  fan_off/fan_max below the generated host warning, and profile endpoints
+  inside `direct_apu_profile_policy()`'s bounds -- and asserts for every one
+  that `validate_candidate` accepts it and that the resulting candidate's
+  `safety_thresholds().host()` and `.host_release()` arrays are byte-for-byte
+  identical (`assert_eq!` on the raw `[Kelvin; 3]` arrays) to the live
+  configuration's, while the fan endpoints equal exactly the generated
+  profile values.
+- **Zero-SET proof**: `every_rejection_branch_drives_zero_set_commands` is a
+  12-case table (unsupported platform, missing/malformed/contradictory-layout/
+  stale telemetry, mismatched sensor, inverted live endpoints, disabled live
+  sensor, live fan_max not below host warning, contradictory host thresholds,
+  release above host, and profile-outside-policy-bounds) that, for every case,
+  runs `validate_candidate` against a fresh `FakeEcTransport`, asserts the
+  outcome is `Err`, then drives the result through a small `drive_apply`
+  helper that only issues a real `ThermalEc::set_thermal_config` when handed
+  `Ok(CandidateOutcome::Apply(_))` -- which never happens here -- and asserts
+  the fake's command journal recorded zero `0x0050` (SET) commands for every
+  case. `drive_apply`'s Apply-branch and the `no_set_recorded` helper's own
+  closure are separately exercised by
+  `drive_apply_issues_exactly_one_set_when_accepted` and
+  `no_set_recorded_distinguishes_get_only_journals_from_a_recorded_set`, so
+  the safety-proving helpers are themselves proven correct, not merely
+  assumed correct.
+- **Idempotent no-op**: `already_active_profile_is_an_explicit_no_op` proves
+  `CandidateOutcome::NoOpAlreadyActive` is returned (and `is_no_op()` is
+  `true`) exactly when the live fan endpoints already equal the profile's;
+  `candidate_construction_replaces_only_fan_endpoints` proves the opposite
+  (`is_no_op()` false, `Apply` returned) when they differ.
+- **Test count**: 198 hardware-independent library tests before this slice,
+  215 after (17 new, all in `thermal`; its own module count moved from 13 to
+  30). `cargo test --all-targets --all-features` passes with 215 lib tests;
+  `cargo test --doc` passes 4 compile-fail doctests (one new, on
+  `ValidatedCandidate`); the pre-existing 1 ignored hardware-readonly
+  integration test is untouched.
+- **Coverage**: `make check` passes -- `cargo fmt --check`, strict Clippy
+  (`--all-targets --all-features -- -D warnings`), the full test suite, Rust
+  1.85.0 MSRV checking, and pinned-nightly `nightly-2026-07-18` coverage at
+  the existing 99.3%-line workspace floor (measured 99.43% lines / 99.57%
+  functions / 95.08% branches workspace-wide). `thermal.rs` itself reports
+  100.00% lines (1113/1113), 100.00% functions (95/95), and 100.00% branches
+  (46/46) in the merged view; llvm-cov's finer "Regions" metric (not part of
+  this project's line/branch coverage target) shows 3 residual misses, all
+  three the `?`-operator early-return arm on an infallible `String`-backed
+  `fmt::Write` call inside `Display` impls -- the same pervasive,
+  already-accepted artifact every other file in this workspace also shows
+  (e.g. `profile.rs` and `ec/protocol.rs` report identical nonzero Region
+  gaps despite 100% branches). One real gap was found and fixed during this
+  verification, not merely accepted: the per-file summary initially showed
+  thermal.rs at "1 missed function," which the merged `--show-missing-lines`
+  view and a rendered HTML report (`cargo llvm-cov --html`) both failed to
+  attribute to any line, so a per-function JSON export
+  (`cargo llvm-cov --json`) was used to identify the exact zero-count
+  function: `no_set_recorded`'s closure, never entered because every one of
+  the 12 rejection-table cases leaves `FakeEcTransport`'s journal empty
+  (`Iterator::all` on an empty iterator returns `true` without calling the
+  closure). `no_set_recorded_distinguishes_get_only_journals_from_a_recorded_set`
+  was added to exercise it directly (GET-only journal is still "no SET";
+  after an explicit SET it is not), closing the gap for real rather than
+  suppressing it. No coverage exception was added for `thermal.rs`.
+- **Mutation testing**: a new `make mutation-thermal` target (eight workers,
+  `--features mutation-testing` like `mutation-ec`/`mutation-status` since
+  thermal.rs's own tests consume `ec::fake::FakeEcTransport` and the
+  re-exported `TransportThermalEc` adapter the same way `status.rs`'s tests
+  do) runs `cargo mutants` against `src/thermal.rs` alone;
+  `docs/impl-log/README.md`'s tooling table now mentions it. The first run
+  tested 83 mutants in 16 seconds: 56 caught, 25 unviable
+  (`Default::default()` substitutions for deliberately non-`Default` types,
+  matching the accepted Phase 1/2.1/2.2 pattern), and 2 missed. Both missed
+  mutants were addressed, not excluded: `ThermalRefusal::fmt`'s `position !=
+  0` separator check (mutated to `==`) was killed by tightening
+  `thermal_refusal_collects_every_violated_reason_together`'s loose
+  `starts_with`/`contains` assertions into one exact golden `Display` string
+  covering all eight collected reasons in order. `validate_candidate`'s
+  `live_fan_off > live_fan_max` check (mutated to `>=`) was a genuine
+  equivalent mutant as originally written (an `else if` after the `==`
+  disabled-check already excludes equality, so `>` and `>=` are
+  indistinguishable there); rather than accept and exclude it, the two
+  checks were restructured from `if`/`else if` into two independent `if`
+  statements -- behaviorally identical for correct code (the conditions
+  remain mutually exclusive under the real `>` operator) but now
+  distinguishable under the `>=` mutant, which would additionally fire
+  `LiveEndpointsInverted` alongside `LiveSensorDisabled` when the two
+  endpoints are exactly equal, causing the existing
+  `thermal_refusal_collects_every_violated_reason_together` golden-list
+  assertion to fail. The re-run tested 83 mutants in 18 seconds: 58 caught,
+  25 unviable, 0 missed, 0 timeouts. `make mutation-thermal` needs no
+  exclusions and stays reproducible as a gate.
+- **No hardware access of any kind** was performed: no `/dev/cros_ec`, real
+  `/sys`/`/proc`/DMI path, ignored test, or `hardware_readonly`/
+  `hardware_write` target was touched; the only filesystem activity is a
+  small, local, real-but-temporary fixture tree (`TelemetryFixture`, mirroring
+  `hwmon.rs`'s own `TestTree` pattern) used solely to exercise the genuine
+  `hwmon::discover_cros_ec`/`read_sample` path in-process, matching the
+  project's existing "temporary fixture trees are fine, real host paths are
+  not" convention. No Cargo dependency (runtime or development) was added;
+  the runtime dependency set remains empty. No `unsafe` code was added. The
+  only non-`thermal.rs` production changes are additive: `src/ec/mod.rs`'s
+  test-only re-export gained `TransportThermalEc`, and `Makefile` gained the
+  `mutation-thermal` target/help line. No git write command
+  (`add`/`commit`/`reset`/etc.) was run; the working tree is left dirty for
+  review.
 
 ## Slice 2.4: boot-scoped original snapshot
 
