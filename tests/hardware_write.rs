@@ -38,8 +38,10 @@
 //!    `AUTO_FAN_CTRL`-capable handle exists yet at this point.
 //!
 //! Only after all four guards pass does this test resolve the real runtime
-//! directory, choose the bounded candidate (below), open the write-capable
-//! EC, and arm the restoration scope guard -- in that order, immediately
+//! directory, choose the bounded candidate (below), arm the restoration
+//! scope guard, and open the write-capable EC -- in that order (the scope
+//! guard is armed *before* the write-capable EC is opened, so a panic during
+//! or immediately after that open is still covered by restoration), immediately
 //! before the one `apply_profile` call that can issue a `SET`.
 //!
 //! # Chosen bounded endpoints

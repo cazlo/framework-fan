@@ -260,20 +260,135 @@ fn holder_is_alive(proc_root: &Path, pid: u32) -> bool {
 /// genuinely fast concurrent recreation), contention is reported with
 /// whatever holder PID can still be read, which may be `None`.
 fn acquire_after_contention(lock_path: &Path, proc_root: &Path) -> Result<LockGuard, LockError> {
-    if let Some(pid) = read_holder_pid(lock_path) {
+    let observed_pid = read_holder_pid(lock_path);
+    if let Some(pid) = observed_pid {
         if holder_is_alive(proc_root, pid) {
             return Err(LockError::Contended {
                 holder_pid: Some(pid),
             });
         }
     }
-    let _ = fs::remove_file(lock_path);
+    reclaim_stale_lock(lock_path, observed_pid)
+}
+
+/// Returns a path in the same directory as `lock_path`, guaranteed unique to
+/// this call: this process's PID plus a monotonically increasing per-process
+/// counter, so no two calls -- even two racing reclaim attempts inside the
+/// same test binary process, which shares one PID across many parallel
+/// `#[test]` functions -- can ever collide on the same tomb name. The
+/// leading `.` and `tomb-` infix, plus the `LOCK_FILE_NAME` stem, make a
+/// tomb path structurally impossible to confuse with the lock file itself or
+/// with [`crate::snapshot::SNAPSHOT_FILE_NAME`].
+fn tomb_path_for(lock_path: &Path) -> PathBuf {
+    static NEXT_TOMB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let suffix = NEXT_TOMB.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    lock_path.with_file_name(format!(".{LOCK_FILE_NAME}.tomb-{}-{suffix}", process::id()))
+}
+
+/// Best-effort removes a reclaimed tomb, tolerating a stray directory tomb
+/// (see [`reclaim_stale_lock`]'s directory case) the same way every other
+/// cleanup path in this module and [`crate::snapshot`] tolerates a failed
+/// removal: an orphaned tomb is harmless (never read by lock acquisition,
+/// which only ever looks at [`LOCK_FILE_NAME`] itself) rather than something
+/// the caller must block on or propagate an error for.
+fn remove_tomb(tomb_path: &Path) {
+    if fs::remove_file(tomb_path).is_err() {
+        let _ = fs::remove_dir(tomb_path);
+    }
+}
+
+/// Finishes a reclaim by attempting exactly one fresh [`attempt_create`] at
+/// `lock_path`, mapping the result the same way every acquisition path in
+/// this module does. Shared by both of [`reclaim_stale_lock`]'s branches so
+/// the `AlreadyExists` outcome -- reached only via real inter-process racing
+/// in production -- has one deterministic, directly unit-testable seam (see
+/// `finish_reclaim_attempt_reports_contention_when_something_else_already_holds_the_path`)
+/// instead of needing real concurrency to exercise from either caller.
+fn finish_reclaim_attempt(lock_path: &Path) -> Result<LockGuard, LockError> {
     match attempt_create(lock_path) {
         Ok(()) => Ok(LockGuard::new(lock_path.to_path_buf())),
         Err(CreateError::Io(kind)) => Err(LockError::Io(kind)),
         Err(CreateError::AlreadyExists) => Err(LockError::Contended {
             holder_pid: read_holder_pid(lock_path),
         }),
+    }
+}
+
+/// Atomically reclaims a stale lock file and installs this process's own
+/// fresh lock in its place, with at most one process ever winning.
+///
+/// # At-most-one-winner argument
+///
+/// The reclaim is a `fs::rename(lock_path, tomb_path)` to a name unique to
+/// this call ([`tomb_path_for`]), never a `remove_file`. `rename(2)` is a
+/// single atomic kernel operation with respect to its source: of any number
+/// of processes concurrently calling `rename` with the *same* source path
+/// (each to its own distinct destination), the kernel serializes them so
+/// that exactly one finds an entry there to move, and every other racer's
+/// call fails with [`io::ErrorKind::NotFound`] because, by the time it runs,
+/// nothing remains at the source path. This closes the review finding's
+/// literal failure mode -- two racers independently unlinking (and thereby
+/// destroying) whatever the *other* just created -- for the case where both
+/// racers' `rename` calls race directly against the one still-stale entry.
+///
+/// That guarantee alone is not sufficient for the finding's full scenario,
+/// in which a slower racer B is delayed long enough that A has already
+/// *finished* reclaiming (rename *and* recreate) before B's own `rename`
+/// call runs: `rename` does not know or care whether the entry currently at
+/// `lock_path` is A's fresh, live lock or the original stale one, so B's
+/// `rename` would still succeed against A's entry. To close that window
+/// too, every winner of the `rename` (including a delayed B) re-reads the
+/// PID recorded in what it just moved into its own tomb and compares it
+/// against `expected_stale_pid` -- the PID this specific reclaim decision
+/// was based on, captured by the caller *before* the race. A mismatch means
+/// the entry that got moved was not the one this call decided was stale (a
+/// concurrent reclaimer must have already won and recreated in between);
+/// such a call refuses to call [`attempt_create`] at all and reports
+/// contention with the mismatched entry's own PID instead of ever minting a
+/// second [`LockGuard`]. Only a verified match -- content unchanged since
+/// the caller's own staleness read -- proceeds to [`finish_reclaim_attempt`].
+///
+/// A racer that loses the initial `rename` outright (`NotFound`) never
+/// retries the reclaim (no second `remove_file`/`rename`): it makes exactly
+/// one further [`finish_reclaim_attempt`] call, which either finds the path
+/// free (the winner has not yet recreated it) or reports contention with
+/// whatever the winner installed.
+///
+/// # Residual risk (documented, not eliminated)
+///
+/// A verified-match winner that reclaimed the *wrong* (mismatched, live)
+/// entry destroys it: the tomb is discarded via [`remove_tomb`], not
+/// restored, since a best-effort restore would itself need a further
+/// `rename` against a destination that may have changed yet again by then,
+/// trading one narrow window for another rather than closing it. This
+/// requires a racer to be scheduled out for the *entire* duration of another
+/// process's `rename` + `open` + `write` + `sync_all` + `close` sequence --
+/// meaningfully wider than the single-syscall race the mismatch check
+/// otherwise closes, but still narrow, and of the same accepted,
+/// low-probability character as this module's already-documented PID-reuse
+/// window (see the module doc comment's "Lock mechanism decision" section).
+/// Neither window is silently unhandled: both are recorded here and in the
+/// module doc.
+fn reclaim_stale_lock(
+    lock_path: &Path,
+    expected_stale_pid: Option<u32>,
+) -> Result<LockGuard, LockError> {
+    let tomb_path = tomb_path_for(lock_path);
+    match fs::rename(lock_path, &tomb_path) {
+        Ok(()) => {
+            let tomb_pid = read_holder_pid(&tomb_path);
+            let result = if tomb_pid == expected_stale_pid {
+                finish_reclaim_attempt(lock_path)
+            } else {
+                Err(LockError::Contended {
+                    holder_pid: tomb_pid,
+                })
+            };
+            remove_tomb(&tomb_path);
+            result
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => finish_reclaim_attempt(lock_path),
+        Err(error) => Err(LockError::Io(error.kind())),
     }
 }
 
@@ -554,7 +669,7 @@ mod tests {
         EmptyContent,
         DanglingSymlink,
         SymlinkToLiveLookingContent(u32),
-        UnreclaimableDirectory,
+        StrayDirectory,
     }
 
     #[test]
@@ -603,9 +718,10 @@ mod tests {
                 expected: Ok(()),
             },
             Case {
-                name: "an unreclaimable directory at the lock path reports unknown contention",
-                setup: Setup::UnreclaimableDirectory,
-                expected: Err(None),
+                name: "a stray directory at the lock path is reclaimed via rename, never merged \
+                       into, and leaves no leftover tomb",
+                setup: Setup::StrayDirectory,
+                expected: Ok(()),
             },
         ];
 
@@ -639,7 +755,7 @@ mod tests {
                     fs::write(&target, pid.to_string()).unwrap();
                     symlink(&target, &lock_path).unwrap();
                 }
-                Setup::UnreclaimableDirectory => {
+                Setup::StrayDirectory => {
                     fs::create_dir(&lock_path).unwrap();
                 }
             }
@@ -660,6 +776,20 @@ mod tests {
                     assert_eq!(metadata.mode() & 0o777, 0o600, "case '{}'", case.name);
                     let contents = fs::read_to_string(&lock_path).unwrap();
                     assert_eq!(contents, process::id().to_string(), "case '{}'", case.name);
+                    // No leftover tomb after a successful reclaim (a tomb
+                    // name always contains "tomb-"; the `SymlinkToLiveLookingContent`
+                    // case's own, unrelated `target-content` fixture file is
+                    // not a tomb and is deliberately left alone).
+                    let leftover_tombs: Vec<_> = fs::read_dir(&dir)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                        .filter(|name| name.contains("tomb-"))
+                        .collect();
+                    assert!(
+                        leftover_tombs.is_empty(),
+                        "case '{}': no leftover tomb after a successful reclaim, found {leftover_tombs:?}",
+                        case.name
+                    );
                 }
                 Err(expected_holder) => {
                     let error = result.unwrap_err();
@@ -674,6 +804,142 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reclaim_after_a_concurrent_reclaimer_already_won_never_mints_a_second_guard() {
+        let fixture = RuntimeFixture::new();
+        let dir = fixture.snapshot_dir();
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let lock_path = dir.join(LOCK_FILE_NAME);
+        let dead_pid = 999_999;
+        fs::write(&lock_path, dead_pid.to_string()).unwrap();
+
+        // "Process A" and "process B" both independently read the SAME
+        // stale holder pid before either one mutates anything -- the exact
+        // adversarial interleaving the review finding describes ("A unlinks
+        // the stale file and create_new's its own lock; B then unlinks A's
+        // fresh lock and create_new's its own"). `expected_stale_pid`
+        // captures each racer's own prior, now-outdated observation.
+        let observed = Some(dead_pid);
+
+        // A completes its full reclaim first.
+        let guard_a = reclaim_stale_lock(&lock_path, observed).expect("A reclaims the stale lock");
+        assert_eq!(guard_a.path(), &lock_path);
+
+        // B now performs its own reclaim attempt, unaware that A has
+        // already replaced the entry with a live, fresh lock of its own.
+        let result_b = reclaim_stale_lock(&lock_path, observed);
+
+        // At most one of A/B may ever hold a live guard: B must be
+        // rejected -- never a second, silent unlink of a live lock that
+        // mints a second guard. The rejection specifically names A's own
+        // (live) pid as the holder, proving B's rejection came from
+        // recognizing it moved a *mismatched* entry, not an unrelated error.
+        assert_eq!(
+            result_b.unwrap_err(),
+            LockError::Contended {
+                holder_pid: Some(process::id())
+            },
+            "B must be rejected because the entry it reclaimed no longer matched its own \
+             staleness decision"
+        );
+        // B never obtains an `Ok(LockGuard)`: only `guard_a` exists as a
+        // live Rust value anywhere in this test, proving the core invariant.
+        // (B's rename did destroy A's on-disk file in this fully-delayed
+        // scenario -- the documented residual risk in `reclaim_stale_lock`'s
+        // doc comment -- but that is a narrower, separately accepted
+        // tradeoff from "two live guards," which never happens here.)
+        drop(guard_a);
+    }
+
+    #[test]
+    fn reclaim_refuses_to_mint_a_guard_when_the_reclaimed_entry_no_longer_matches_the_staleness_decision()
+     {
+        let fixture = RuntimeFixture::new();
+        let dir = fixture.snapshot_dir();
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let lock_path = dir.join(LOCK_FILE_NAME);
+        // The entry currently at `lock_path` is not the one this reclaim
+        // decision was based on -- simulating a concurrent reclaimer having
+        // already installed its own fresh, live lock in the window between
+        // the caller's staleness read and this call.
+        fs::write(&lock_path, "555555").unwrap();
+
+        let result = reclaim_stale_lock(&lock_path, Some(999_999));
+        assert_eq!(
+            result.unwrap_err(),
+            LockError::Contended {
+                holder_pid: Some(555_555)
+            }
+        );
+        // The mismatched entry was moved away and discarded (see the
+        // residual-risk note in `reclaim_stale_lock`'s doc comment), not
+        // left in place and not merged with a fresh lock; nothing is left
+        // behind in the directory.
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert!(
+            names.is_empty(),
+            "no leftover tomb after a discarded mismatch: {names:?}"
+        );
+    }
+
+    #[test]
+    fn reclaim_after_losing_the_rename_race_outright_still_succeeds_when_the_path_is_free() {
+        let fixture = RuntimeFixture::new();
+        let dir = fixture.snapshot_dir();
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        // Never created: the `rename` source is absent, so `reclaim_stale_lock`
+        // loses the initial race outright (`NotFound`) rather than winning it.
+        let lock_path = dir.join(LOCK_FILE_NAME);
+
+        let guard = reclaim_stale_lock(&lock_path, Some(999_999))
+            .expect("losing the rename race outright still succeeds when the path is free");
+        assert_eq!(guard.path(), &lock_path);
+        let contents = fs::read_to_string(&lock_path).unwrap();
+        assert_eq!(contents, process::id().to_string());
+    }
+
+    #[test]
+    fn finish_reclaim_attempt_reports_contention_when_something_else_already_holds_the_path() {
+        let fixture = RuntimeFixture::new();
+        let dir = fixture.snapshot_dir();
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let lock_path = dir.join(LOCK_FILE_NAME);
+        fs::write(&lock_path, "4242").unwrap();
+
+        // This is the exact outcome a rename-race loser reaches when its one
+        // permitted retry finds the winner has already recreated the lock --
+        // deterministic and directly testable here without real concurrency,
+        // since both of `reclaim_stale_lock`'s branches share this function.
+        let result = finish_reclaim_attempt(&lock_path);
+        assert_eq!(
+            result.unwrap_err(),
+            LockError::Contended {
+                holder_pid: Some(4_242)
+            }
+        );
+    }
+
+    #[test]
+    fn reclaim_reports_io_failure_when_the_rename_itself_cannot_be_performed() {
+        let fixture = RuntimeFixture::new();
+        let dir = fixture.snapshot_dir();
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let lock_path = dir.join(LOCK_FILE_NAME);
+        fs::write(&lock_path, "999999").unwrap();
+
+        // No write permission on the containing directory: `rename` (which
+        // must unlink the source dirent) fails for a reason other than
+        // `NotFound`.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let result = reclaim_stale_lock(&lock_path, Some(999_999));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(matches!(result.unwrap_err(), LockError::Io(_)));
     }
 
     #[test]

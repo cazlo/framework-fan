@@ -2461,6 +2461,183 @@ Preparation evidence (2026-07-18):
 Checkpoint only after approved execution and verified restoration:
 `test: verify bounded profile transaction on supported hardware`
 
+## Slice 2.10: consolidated correctness and safety review
+
+Review scope: commit range `8e0a313..HEAD` (`ec35202` through `b153bb3`),
+covering Slices 2.3-2.9 as one consolidated pass; Slices 2.1/2.2 were already
+reviewed individually earlier and were not re-reviewed here. **Verdict:
+approve with minor findings.** The reviewer's re-verification of the
+unmodified range reported all 355 hardware-independent library tests green,
+a coverage-floor audit in which every uncovered production line resolved to
+a documented `docs/impl-log/README.md` exception, `make mutation-lock`/
+`mutation-thermal`/`mutation-transaction` each at 0 missed survivors, the
+dry-run apply/restore paths structurally unable to reach any EC write (no
+write-capable handle in scope on that path), and the `hardware_write.rs`
+guard chain (acknowledgement, platform fingerprint, hwmon/telemetry, GET-only
+pre-flight) confirmed present and correctly ordered ahead of any device
+access. Two findings followed from that pass; both are resolved below.
+
+**Finding 1 (minor, correctness -- MUST FIX): stale-lock reclaim admitted two
+simultaneous holders.** `lock.rs`'s `acquire_after_contention` reclaimed a
+stale lock with an unconditional `fs::remove_file(lock_path)` followed by
+`attempt_create`, an unlink-then-create pair that is not atomic. Failure
+scenario: a prior holder is `SIGKILL`ed leaving a stale lock file; processes
+A and B start concurrently, both read the same dead PID, both see
+`holder_is_alive == false`; A unlinks the stale file and `create_new`s its
+own lock; B then unlinks A's fresh lock (the unconditional `remove_file`
+neither checks nor cares what is currently at that path) and `create_new`s
+its own -- both A and B now hold live `LockGuard`s, violating design §21's
+"only one mutating process." The module doc already acknowledged a
+PID-reuse-before-reclaim window but not this one, and no test exercised the
+concurrent-reclaim interleaving.
+
+- **Red step**: `acquire_after_contention`'s inline reclaim logic was first
+  pulled out, behavior-preserving, into a `reclaim_stale_lock(lock_path,
+  expected_stale_pid)` seam that (temporarily) still performed the exact
+  unconditional `remove_file` + `attempt_create` pair, so the adversarial
+  interleaving became directly expressible without real threads: call the
+  seam once for "process A" (reclaims the stale entry, gets a guard), then
+  call it again with the same, now-stale, `expected_stale_pid` for "process
+  B" (B's decision was made from the same earlier read, before A won, so B
+  is unaware A already replaced the entry). The new test
+  `lock::tests::reclaim_after_a_concurrent_reclaimer_already_won_never_mints_a_second_guard`
+  asserted B's attempt must be rejected. Command: `cargo test --lib
+  lock::tests::reclaim_after_a_concurrent_reclaimer_already_won_never_mints_a_second_guard
+  -- --nocapture`. Observed failure against the still-unfixed seam:
+  ```text
+  thread 'lock::tests::reclaim_after_a_concurrent_reclaimer_already_won_never_mints_a_second_guard' panicked at src/lock.rs:720:9:
+  a second reclaimer must never obtain a live guard once another reclaimer has already won: Ok(LockGuard { path: "/tmp/framework-fan-lock-.../framework-fan/lock" })
+  ```
+  confirming B minted a second live guard on the unfixed seam -- the exact
+  violation the finding describes.
+- **Fix design**: `reclaim_stale_lock` now reclaims via
+  `fs::rename(lock_path, tomb_path)` to a call-unique tomb name
+  (`tomb_path_for`: this process's PID plus a monotonically increasing
+  counter, so no two calls -- even from the same test-binary process --
+  collide), never a `remove_file`. **At-most-one-winner argument**:
+  `rename(2)` is a single atomic kernel operation with respect to its
+  source; of any number of processes concurrently calling `rename` with the
+  *same* source path (each to its own distinct destination), the kernel
+  serializes them so exactly one finds an entry to move, and every other
+  racer's call fails with `NotFound` because, by the time it runs, nothing
+  remains at the source. That alone closes the case where both racers'
+  `rename`s race directly against the still-stale entry, but not the
+  finding's literal, fully-delayed scenario (B acts *after* A has already
+  finished reclaiming): `rename` does not know or care whether the entry
+  currently at `lock_path` is A's fresh, live lock or the original stale
+  one, so a delayed B's `rename` would still succeed against A's entry.
+  To close that window too, every `rename` winner re-reads the PID recorded
+  in what it just moved into its own tomb and compares it against
+  `expected_stale_pid` -- the PID the caller's own staleness decision was
+  based on, captured *before* the race. A mismatch means a concurrent
+  reclaimer already won and recreated in between; such a call refuses to
+  `attempt_create` at all and reports `Contended` with the mismatched
+  entry's own PID instead of ever minting a second guard. A racer that loses
+  the initial `rename` outright (`NotFound`) never retries the reclaim (no
+  second `remove_file`/`rename`): it makes exactly one further
+  `finish_reclaim_attempt` call (a new shared helper both branches use),
+  which either finds the path free or reports contention with whatever the
+  winner installed -- "never a second unlink," per the review's own
+  guidance. A verified-match winner that reclaims a *mismatched* live entry
+  discards it via best-effort `remove_tomb` rather than attempting a further
+  restorative rename (which would only trade one narrow window for
+  another); this is an explicitly accepted residual risk, documented in
+  `reclaim_stale_lock`'s own doc comment and in the module doc's "Lock
+  mechanism decision" section alongside the pre-existing PID-reuse window --
+  both residual windows are now named side by side, honestly, rather than
+  one being silently left out. `remove_tomb` tolerates a stray-directory
+  tomb (a directory at the lock path is now reclaimable via `rename` too,
+  whereas the old `remove_file`-based mechanism could never remove a
+  directory and reported it as permanently unreclaimable contention -- the
+  `acquire_lock_at_resolves_every_existing_lock_file_shape` table's
+  `UnreclaimableDirectory` case was renamed `StrayDirectory` and its expected
+  outcome changed from `Err(None)` to `Ok(())` to match). An orphaned tomb
+  left by a reclaimer that crashes between a successful `rename` and its own
+  `remove_tomb` call is never read by any acquisition path (only
+  `LOCK_FILE_NAME` itself is ever consulted) and so cannot wedge a future
+  acquisition; it is not proactively swept, matching this module's existing
+  best-effort-cleanup convention rather than adding new sweep logic.
+- **New/changed tests** (`src/lock.rs`, 17 tests in the module, up from 12):
+  `reclaim_after_a_concurrent_reclaimer_already_won_never_mints_a_second_guard`
+  (the finding's regression test, tightened after the fix to assert the
+  exact `Contended { holder_pid: Some(<A's pid>) }` rejection, proving B's
+  rejection came from the mismatch check specifically);
+  `reclaim_refuses_to_mint_a_guard_when_the_reclaimed_entry_no_longer_matches_the_staleness_decision`
+  (direct unit test of the mismatch branch, and that the discarded tomb
+  leaves nothing behind);
+  `reclaim_after_losing_the_rename_race_outright_still_succeeds_when_the_path_is_free`
+  (the `NotFound` branch when the path is genuinely free);
+  `finish_reclaim_attempt_reports_contention_when_something_else_already_holds_the_path`
+  (direct unit test of the shared helper's `AlreadyExists` arm, giving both
+  of `reclaim_stale_lock`'s callers deterministic coverage of that outcome
+  without needing real concurrency); `reclaim_reports_io_failure_when_the_rename_itself_cannot_be_performed`
+  (a `chmod 0500` parent directory forces a non-`NotFound` `rename` failure);
+  and the `acquire_lock_at_resolves_every_existing_lock_file_shape` table's
+  updated `StrayDirectory` case, which now also asserts no tomb-named entry
+  is left behind after every successful reclaim in the table (a `"tomb-"`
+  substring scan, not an exact directory listing, since the
+  `SymlinkToLiveLookingContent` case's own unrelated `target-content`
+  fixture file is deliberately left alone).
+- **Coverage**: `lock.rs` reports 98.37% lines (484/492, up from the prior
+  98.19%) and 87.50% branches (14/16, unchanged from the prior 80.00%
+  proportionally -- same 2 missed branches, now relocated to
+  `finish_reclaim_attempt`/`acquire_lock_at`'s shared `CreateError::Io`
+  pass-through arms rather than the old inline site) in the merged `make
+  check` workspace run (`cargo +nightly-2026-07-18 llvm-cov --lib
+  --all-features --workspace --branch --show-missing-lines
+  --fail-under-lines 98.2`, still passing at the unchanged 98.2%-line
+  workspace floor, measured 98.32% lines workspace-wide). The remaining 6
+  uncovered lines (196, 203-204, 310, 408, 767) are the same disk-fault-only
+  `attempt_create` open/write-failure class already accepted in Slice 2.5,
+  now spanning the shared `finish_reclaim_attempt` helper instead of the
+  removed inline site, plus the pre-existing test-only `panic!` guard in the
+  table test; `docs/impl-log/README.md`'s coverage-exceptions table rows for
+  both were updated to name the new function (`finish_reclaim_attempt`) and
+  the `StrayDirectory` case. No new, unexplained gap was introduced; every
+  new production branch (`rename` success/`NotFound`/other-`Err`, PID
+  match/mismatch, `remove_tomb`'s file/directory paths) is exercised in both
+  directions.
+- **Mutation testing**: `make mutation-lock` re-run tested 22 mutants in 13
+  seconds: 16 caught, 6 unviable (all `Default::default()` substitutions for
+  `LockGuard`-returning functions -- `LockGuard::path`,
+  `acquire_after_contention`, `finish_reclaim_attempt`, `reclaim_stale_lock`,
+  `acquire_lock_at`, `acquire_lock` -- the same deliberately-non-`Default`
+  pattern already accepted for every prior Phase 1/2 mutation target), 0
+  missed, 0 timeouts. No exclusion was needed.
+
+**Finding 2 (trivial doc fix): `tests/hardware_write.rs` module-doc order
+claim.** The module doc said the test "resolve[s] the real runtime
+directory, choose[s] the bounded candidate ..., open[s] the write-capable
+EC, and arm[s] the restoration scope guard -- in that order," but the code
+(correctly, and more safely) arms `RestoreGuard` *before* opening the
+write-capable EC (`_guard = RestoreGuard { .. }` precedes
+`ec::open_default_thermal_writer()` in
+`applies_and_restores_a_bounded_profile_on_supported_hardware`), so a panic
+during or immediately after that open is still covered by restoration. The
+prose was corrected to match the code (the code itself was not reordered):
+"... resolve the real runtime directory, choose the bounded candidate
+(below), arm the restoration scope guard, and open the write-capable EC --
+in that order (the scope guard is armed *before* the write-capable EC is
+opened, so a panic during or immediately after that open is still covered by
+restoration), immediately before the one `apply_profile` call that can issue
+a `SET`."
+
+Final state: `cargo test --all-targets --all-features` reports 360
+hardware-independent library tests (355 + 5 new, all in `lock`), `cargo fmt
+--check` and strict Clippy (`--all-targets --all-features -- -D warnings`)
+both clean, `make check` green end to end (fmt-check, lint, test, MSRV,
+pinned-nightly coverage), and `make mutation-lock` at 0 missed/0 timeouts as
+recorded above. No hardware, `/dev/cros_ec`, real sysfs/DMI/proc path, or
+ignored `hardware_readonly`/`hardware_write` target was touched; no
+`FRAMEWORK_FAN_ALLOW_WRITE_TESTS` value was set in any executed command's
+environment. No Cargo dependency was added; no `unsafe` code was added
+anywhere (the fix is pure `std`, matching `lock.rs`'s existing
+unsafe-boundary decision). No git write command was run; the working tree is
+left dirty for review. This slice does not check any Slice 2.9 "Mandatory
+stop before execution" box and does not mark the phase exit gate complete --
+both remain Drew's explicit approval and the orchestrator's subsequent run,
+unaffected by this review-resolution slice.
+
 ## Phase exit gate
 
 - [ ] Fake-backed tests exhaustively cover apply, ambiguous failure, readback,
