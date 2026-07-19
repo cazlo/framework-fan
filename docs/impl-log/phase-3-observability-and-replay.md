@@ -673,27 +673,289 @@ Completion evidence (2026-07-18):
 
 Red tests:
 
-- [ ] Feed recorded samples and recorded monotonic timestamps to a fake/pure
+- [x] Feed recorded samples and recorded monotonic timestamps to a fake/pure
   decision consumer without reading live files, clock, or EC device.
-- [ ] Assert exact old state, new state, desired profile, and reason sequence—not
+- [x] Assert exact old state, new state, desired profile, and reason sequence—not
   only final state.
-- [ ] Replay the same trace repeatedly and assert byte-for-byte equivalent
+- [x] Replay the same trace repeatedly and assert byte-for-byte equivalent
   machine output.
-- [ ] Test metadata/config digest mismatch, unsupported version, sequence gaps,
+- [x] Test metadata/config digest mismatch, unsupported version, sequence gaps,
   out-of-order/backward timestamps, missing records, action inconsistencies, and
   embedded error records.
-- [ ] Assert replay cannot open `/dev/cros_ec` and has no write executor.
-- [ ] Test alternate validated config input changes only policy-derived records
+- [x] Assert replay cannot open `/dev/cros_ec` and has no write executor.
+- [x] Test alternate validated config input changes only policy-derived records
   and is clearly labeled.
 
 Green/refactor:
 
-- [ ] Implement `framework-fanctl replay INPUT.jsonl [--config FILE]` over pure
+- [x] Implement `framework-fanctl replay INPUT.jsonl [--config FILE]` over pure
   replay orchestration.
-- [ ] Keep recorded facts distinct from newly computed decisions.
-- [ ] Make deterministic replay fixtures usable directly by Phase 4 policy tests.
+- [x] Keep recorded facts distinct from newly computed decisions.
+- [x] Make deterministic replay fixtures usable directly by Phase 4 policy tests.
 
 Checkpoint: `feat: replay traces without hardware access`
+
+Completion evidence (2026-07-19):
+
+- **Red:** `src/replay.rs` did not exist. Its first version populated only
+  `#[cfg(test)] mod tests` (referencing not-yet-existing production symbols)
+  plus a temporary generator test that printed the checked-in fixture text
+  (removed once the fixture file existed), and `pub mod replay;` was added to
+  `src/lib.rs`. `timeout 120s cargo test --lib replay:: -- --nocapture` failed
+  immediately, but for a real filesystem reason rather than a placeholder one:
+  the test module already `include_str!`'d the not-yet-created checked-in
+  fixture, so the compiler reported `error: couldn't read
+  src/../tests/fixtures/trace-v1/replay-small.jsonl: No such file or directory
+  (os error 2)` at both `include_str!` call sites, refusing to compile the
+  test binary at all. This module's production API and its comprehensive test
+  suite were designed together (the seam design required working through the
+  decision-consumer contract, the action-inconsistency rule, and the
+  alternate-config labeling scheme as one coherent whole before either half
+  could be written usefully); the genuine failing-compile step above was
+  preserved rather than fabricating a separate unresolved-symbol run. Once a
+  placeholder fixture file existed, a first `cargo test` run against the full
+  test module still failed for real, substantive reasons before the design was
+  correct: `replay_records`'s original single-pass implementation called
+  `consumer.observe()` for a `Sample` *before* checking that sample's
+  timestamp ordering, so
+  `replay_rejects_backward_or_out_of_order_timestamps` and
+  `cli_maps_replay_structural_errors_to_verification_and_reports_the_message`
+  panicked with `consumer exhausted` (the fixed test-double queues did not
+  anticipate the consumer being invoked for the very sample that turns out to
+  be out of order). This exposed a real design question -- should a
+  structurally invalid trace ever partially execute policy logic on
+  inconsistent data? -- resolved by splitting `replay_records` into two
+  passes: `validate_trace_structure` proves the entire trace is sound (no
+  `DecisionConsumer` observation at all) before a second, trivial pass invokes
+  the consumer only once full structural validity is already established. The
+  final `timeout 120s cargo test --lib replay:: -- --nocapture` run passed all
+  44 tests.
+- **Decision-consumer seam:** `pub trait DecisionConsumer { fn observe(&mut
+  self, sample: &TraceSample) -> Option<ComputedDecision>; }`. It is called
+  only for `TraceRecord::Sample` records, in trace order, each with its own
+  recorded `monotonic_ns`; every other recorded record kind (including a
+  Phase-4-produced recording's own `Decision`/`ProposedAction`/
+  `CompletedAction`) passes through unchanged without ever being shown to the
+  trait. This is the exact seam design §14's `fn step(config, state, sample)
+  -> Decision` will implement in Phase 4: implementors hold their own running
+  policy state across calls (`&mut self`), and nothing about the trait
+  signature or `replay_records`'s orchestration needs to change when Phase 4
+  arrives. `ComputedDecision { monotonic_ns, previous_state, next_state,
+  desired_profile, reason }` mirrors `TraceDecision`'s shape without being
+  tied to the on-disk schema, since a computed decision is never itself
+  written back into a trace file. `ReplayRecord::{Recorded(TraceRecord),
+  Computed(ComputedDecision)}` keeps recorded facts and policy-derived output
+  as distinct enum variants (never conflatable by a caller pattern-matching on
+  the type), and `replay_records` never constructs a `ProposedAction`/
+  `CompletedAction`/`Decision` itself --
+  `replay_never_constructs_a_proposed_or_completed_action_the_input_did_not_already_contain`
+  proves this directly, and source review confirms the module has no
+  `crate::ec`/`crate::transaction`/`crate::sampler` import of any kind (unlike
+  `record.rs`/`watch.rs`, replay needs no scheduling, sleeping, or
+  cancellation seam either, since it is a pure synchronous pass over an
+  already-complete trace, not a live loop).
+- **Action-inconsistency rule (chosen and tested):** a
+  `TraceRecord::ProposedAction` is inconsistent unless a
+  `TraceRecord::Decision` was seen since the start of the trace or the last
+  resolved action (`ReplayError::ActionWithoutDecision`) --
+  `replay_rejects_a_proposed_action_without_a_preceding_decision` and
+  `replay_rejects_a_second_proposed_action_that_reuses_an_earlier_decision`
+  (a second proposal without its own fresh decision still fails: decisions
+  are not reusable). A `TraceRecord::CompletedAction` is inconsistent unless
+  it exactly matches a currently outstanding `ProposedAction` for the same
+  `sensor_index` with equal `candidate_fan_off_kelvin`/
+  `candidate_fan_max_kelvin` (`ReplayError::CompletedActionWithoutProposal`)
+  -- tested for no proposal at all
+  (`replay_rejects_a_completed_action_with_no_outstanding_proposal_at_all`),
+  mismatched candidate endpoints
+  (`replay_rejects_a_completed_action_whose_candidate_endpoints_do_not_match_the_open_proposal`),
+  and completing the same resolved proposal twice
+  (`replay_rejects_completing_the_same_proposal_twice`). A full valid
+  decision→proposed→completed sequence passes through completely unchanged
+  (`replay_records_passes_through_a_well_formed_decision_proposed_and_completed_action_sequence_unchanged`),
+  and that same test's fixture uses `NeverConsumer` to additionally prove the
+  consumer is invoked only for `Sample` records. Simplification not tested:
+  a second `ProposedAction` for a *different, already-open* sensor is not
+  itself flagged (only "no fresh decision since the last resolved action"
+  is checked); this narrower rule was sufficient for every acceptance
+  scenario and keeps the state machine to one `HashMap<u32, TraceAction>`.
+- **Other structural validation:** the trace must begin with
+  `TraceRecord::Metadata` (`ReplayError::MissingMetadata`, tested for both an
+  empty slice and a trace starting with a sample); a second `Metadata` record
+  anywhere later is `ReplayError::UnexpectedMetadata`; recorded timestamps
+  (`monotonic_ns` on every non-metadata record kind) must be non-decreasing
+  (`ReplayError::TimestampOutOfOrder`, with an exact-equal-timestamp positive
+  test alongside the backward-timestamp negative one); an embedded
+  `TraceRecord::Error` passes through unchanged and does not stop replay
+  (`replay_records_passes_through_an_embedded_error_record_unchanged_and_keeps_replaying`);
+  unsupported schema version and malformed lines already come typed from
+  `trace::decode_json_lines` and are wrapped as `ReplayError::Decode`
+  (`replay_trace_maps_a_malformed_line_to_a_structured_decode_error`,
+  `replay_trace_maps_an_unsupported_schema_version_to_a_structured_decode_error`).
+- **Determinism:** `replaying_the_same_trace_repeatedly_yields_byte_for_byte_identical_output`
+  replays identical trace text through three independently constructed fake
+  consumers (fresh instances, since a consumer is mutated/exhausted across a
+  run) and asserts the `encode_replay_output` text is byte-identical across
+  all three; the same is proven again directly against the checked-in fixture
+  in `replay_small_fixture_replays_byte_for_byte_identically_on_a_second_pass`.
+- **Alternate-config labeling design (chosen and tested):** design §16's
+  planned `replay INPUT.jsonl [--config FILE]` interface did not have a way to
+  distinguish "an ordinary replay that happens to pass `--config`" from "an
+  intentional what-if replay under a different configuration than what was
+  recorded," yet the acceptance criteria require both a structured-error path
+  for an unrequested digest mismatch and a clearly labeled alternate path.
+  `docs/design.md` §16 was amended (mirroring Slice 3.5's own precedent of
+  amending the planned CLI when reality demands an explicit safety flag) to
+  `replay INPUT.jsonl [--config FILE [--allow-alternate-config]]`; §17 gained
+  a paragraph describing the same behavior. `run_cli`'s resolution: no
+  `--config` -> `alternate_configuration = false`, no digest check at all; a
+  `--config` whose validated digest equals the trace's own recorded digest ->
+  `false` (not alternate, just confirmed); a `--config` whose digest differs
+  -> `ReplayError::ConfigDigestMismatch` (`ExitCode::Verification`) unless
+  `--allow-alternate-config` was also given, in which case
+  `alternate_configuration = true`. The label is a single top-level
+  `ReplayOutput::alternate_configuration: bool`, never computed from whether
+  the decisions actually differ:
+  `alternate_configuration_label_appears_even_when_computed_output_happens_to_be_identical`
+  feeds two consumers that happen to produce identical `ComputedDecision`
+  sequences under `alternate_configuration` `false` and `true` and asserts the
+  encoded header line still differs only in that field.
+  `alternate_validated_config_input_changes_only_policy_derived_records` feeds
+  two *different* consumers (simulating two different validated
+  configurations) and asserts every `ReplayRecord::Recorded` entry is
+  identical between the two runs while the `ReplayRecord::Computed` entries
+  differ. `cli_digest_mismatch_without_allow_alternate_is_a_structured_error_and_never_replays`,
+  `cli_digest_mismatch_with_allow_alternate_labels_output_as_alternate`, and
+  `cli_digest_match_with_config_is_not_labeled_alternate` prove the same three
+  cases end-to-end through `run_cli`.
+- **CLI and machine output:** `run_cli` validates arguments (the fixed
+  `replay INPUT.jsonl [--config FILE [--allow-alternate-config]]` shape,
+  rejecting `--allow-alternate-config` without `--config` as a usage error
+  since that argument shape does not exist) before ever calling `read_input`
+  or `read_config`
+  (`cli_validates_arguments_before_touching_input_or_config`, using
+  panic-on-call fakes for both), then reads the trace input, decodes it,
+  confirms leading metadata, resolves the optional config digest, and only
+  then calls `replay_records`
+  (`cli_maps_input_read_failure_to_a_stable_exit_code_before_touching_config`,
+  `cli_maps_trace_decode_failure_to_verification_before_touching_config`,
+  `cli_requires_leading_metadata_before_touching_config`, and
+  `cli_maps_config_read_parse_and_semantic_failures_to_stable_exit_codes` each
+  prove one stage fails before the next stage's seam is ever touched). Unlike
+  `record`/`watch`/`apply`, replay never reads or matches live platform
+  identity -- there is no host to verify against, only the trace's own
+  already-recorded platform fingerprint -- so `run_cli` has no
+  `PlatformIdentity`/`SUPPORTED_PLATFORM` parameter at all. Machine output is
+  a small, versioned, self-designed JSON Lines presentation (not the trace
+  schema itself, since replay output is asymmetric -- some lines wrap an
+  entire recorded `TraceRecord`, others are a computed decision with no
+  recorded counterpart): a `replay_header` line carries `schema_version` and
+  `alternate_configuration`; a `recorded` line embeds `trace::encode_record`'s
+  own canonical encoding verbatim as its `record` field's raw JSON value, so a
+  recorded line's bytes are identical whether read from the original trace or
+  from replay output; a `computed_decision` line has its own small explicit
+  schema reusing `status::push_json_string`'s escaping. All three are golden
+  string-tested, including a computed decision `reason` containing a quote,
+  newline, and backslash to prove the shared escaper is actually exercised
+  (`encode_replay_output_escapes_computed_decision_strings`).
+- **Structural read-only, no-write-executor proof:** `src/replay.rs` has no
+  `use` of `crate::ec`, `crate::transaction`, or `crate::sampler` (confirmed
+  by source review of every `use` in the file, mirroring `record.rs`'s own
+  established review style); there is no clock trait, no scheduling loop, and
+  no `/dev/cros_ec` path or constant anywhere in the module -- replay is a
+  pure synchronous pass over an already-decoded `&[TraceRecord]`, structurally
+  simpler than `record.rs`/`watch.rs` in this respect since it has no live
+  observation seam to prove safe, only an absence to review. The
+  `#[cfg(not(test))] run_production_cli` reads only the two caller-named files
+  through `std::fs::read_to_string` (the input trace and, if given, the
+  config file) and uses `NullDecisionConsumer` (a documented Phase-3
+  placeholder that never computes a decision, matching `record.rs`'s own
+  documented absence of a real policy layer) -- it opens no `/proc`, `/sys`,
+  hwmon, power-supply, DMI, or `/dev/cros_ec` path, and constructs no EC
+  transport or write executor of any kind.
+- **Fixture for Phase 4 reuse:** `tests/fixtures/trace-v1/replay-small.jsonl`
+  is a small, hand-crafted, deterministic v1 trace (metadata plus three
+  samples with rising then falling APU temperature, fan speed, and CPU
+  utilization across three one-second ticks) generated once through this
+  crate's own `trace::encode_json_lines` (to guarantee byte-exact schema
+  conformance rather than hand-typed JSON) and checked in verbatim; no real
+  telemetry, username, path, or serial appears anywhere in it.
+  `replay_small_fixture_decodes_and_replays_deterministically` and
+  `replay_small_fixture_replays_byte_for_byte_identically_on_a_second_pass`
+  prove it decodes, replays, and reproduces byte-for-byte, and a future Phase
+  4 policy test can `include_str!`/`trace::decode_json_lines` it directly
+  without depending on any of this module's test-only fixture builders.
+- **Coverage note on one documented `.expect()`:**
+  `encode_replay_output`'s `trace::encode_record(...).expect(...)` call is
+  reachable only if a caller hand-builds an invalid `TraceRecord` and threads
+  it through `replay_records` unchanged (every record `run_cli`'s own path
+  produces already came from `trace::decode_json_lines`, whose validation
+  `trace::encode_record` only re-confirms); rather than leaving this as an
+  unproven coverage exception, `encode_replay_output_panics_for_a_hand_built_invalid_recorded_sample`
+  (a `#[should_panic]` test, mirroring `lock.rs`'s existing
+  `panic::catch_unwind` precedent for exercising an intentionally-panicking
+  path) directly constructs such a record and asserts the exact panic
+  message, so the branch is genuinely executed and covered rather than
+  requiring a README coverage-exceptions row.
+- **Green/focused checks:** `timeout 60s cargo fmt --all --check`,
+  `timeout 120s cargo clippy --lib --all-features -- -D warnings`, and
+  `timeout 120s cargo test --lib replay:: -- --nocapture` (44 tests) passed.
+  `timeout 240s cargo clippy --all-targets --all-features -- -D warnings`,
+  `timeout 240s cargo test --all-targets --all-features` (500
+  hardware-independent tests; both hardware integration tests remained
+  ignored and were not selected), and `timeout 120s cargo +1.85.0 check
+  --all-targets --all-features` all passed.
+- **Clippy note:** `ReplayRecord` needed one documented
+  `#[allow(clippy::large_enum_variant)]`: `ComputedDecision` deliberately
+  does not repeat a full `TraceContext` (unlike every `TraceRecord` variant,
+  which is why `TraceRecord` itself never triggered this lint), so it is
+  much smaller than a boxed-or-not `TraceRecord`; a replay's
+  `Vec<ReplayRecord>` stays bounded by the same 16 KiB-per-line trace this
+  crate already holds fully in memory elsewhere, so boxing the larger variant
+  was judged to add indirection without a measurable benefit.
+- **CLI wiring:** `framework-fanctl replay INPUT.jsonl [--config FILE
+  [--allow-alternate-config]]` is wired into `src/bin/framework-fanctl.rs` via
+  `framework_fan::replay::run_production_cli`, following the exact
+  `watch`/`record` dispatch pattern already in that file, placed before the
+  catch-all `status` arm. A `make mutation-replay` target was added mirroring
+  `mutation-record` (pinned `cargo-mutants` version guard, `--file
+  src/replay.rs`, `--exclude-re 'run_production_cli'` for the sole
+  `cfg(not(test))` adapter); it was deliberately **not run** -- the parent
+  runs mutation once the slice is stable.
+- **Not validated here (parent-owned):** coverage and mutation testing were
+  deliberately not run; `make mutation-replay` is defined but unexecuted.
+- **Safety:** no real `/proc`, `/sys`, DMI, hwmon, power-supply path, or
+  `/dev/cros_ec` was opened; no ignored/hardware test, write-capable command,
+  or git write command ran. No Cargo dependency or `unsafe` code was added.
+  `docs/impl-log/prompts/phase-3-claude.md` was not touched.
+- **Parent mutation run (2026-07-19):** the parent's single-worker `make
+  mutation-replay` (cargo-mutants 27.1.0) reported 44 mutants (31 caught, 11
+  unviable, 2 missed). Both misses were in `validate_trace_structure`'s
+  completed-action endpoint check (`replace && with || `, line 290) and
+  `parse_replay_arguments`'s `"replay"` command-guard (`replace ... with
+  true`, line 462); neither had a test proving exactly one of the two
+  checked conditions on its own forces rejection. Fixed with two new tests,
+  `replay_rejects_a_completed_action_whose_fan_max_endpoint_does_not_match_the_open_proposal`
+  and
+  `replay_rejects_a_completed_action_whose_fan_off_endpoint_does_not_match_the_open_proposal`
+  (each holds one candidate endpoint equal to the open proposal and varies
+  only the other), and by adding `["notreplay", "in.jsonl"]` and `["watch",
+  "in.jsonl", "--config", "c.toml"]` cases to the existing
+  `cli_validates_arguments_before_touching_input_or_config` table (both
+  otherwise replay-shaped, both rejected as usage errors via the same
+  `never_read_config`/`never_read_input` seams). `cargo test --lib replay::`
+  now runs 46 tests; full `cargo test --all-targets --all-features` (502
+  hardware-independent tests) and `cargo fmt --all --check`/`cargo clippy
+  --all-targets --all-features -- -D warnings` all still pass.
+
+- **Parent broad gate and mutation re-run (2026-07-19):** after independently
+  inspecting the slice and mutant-kill diffs, the orchestrator's canonical
+  `timeout 500s make check` passed (502 hardware-independent tests, ignored
+  hardware tests not selected, workspace coverage above the 98.2% floor;
+  `replay.rs`'s only listed line misses are test-module never-called guard
+  seams, the accepted pattern). The single-worker
+  `MUTANTS_JOBS=1 timeout 580s make mutation-replay` re-run completed all 44
+  mutants in 44 seconds: 33 caught, 11 unviable, 0 missed, 0 timeouts.
 
 ## Slice 3.7: shared explanation path
 

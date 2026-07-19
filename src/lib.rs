@@ -12,6 +12,7 @@ pub mod lock;
 pub mod platform;
 pub mod profile;
 pub mod record;
+pub mod replay;
 pub mod sampler;
 pub mod snapshot;
 pub mod status;

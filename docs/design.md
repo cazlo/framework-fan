@@ -525,7 +525,7 @@ framework-fanctl apply PROFILE [--dry-run]
 framework-fanctl restore [--dry-run]
 framework-fanctl watch [--json]
 framework-fanctl record OUTPUT.jsonl --config FILE
-framework-fanctl replay INPUT.jsonl [--config FILE]
+framework-fanctl replay INPUT.jsonl [--config FILE [--allow-alternate-config]]
 framework-fanctl explain INPUT.jsonl [--config FILE]
 framework-fanctl validate [--config FILE]
 ```
@@ -557,6 +557,14 @@ The trace format is versioned JSON Lines. Each line is one of:
 
 Replay feeds recorded samples into the pure policy reducer using recorded
 monotonic timestamps. It never reads live telemetry or opens `/dev/cros_ec`.
+Replay's recorded facts (samples, and any decision/action/error a recording
+already contains) are always preserved unchanged; only newly computed
+policy-derived output can differ between runs, and it is always distinguished
+from recorded facts in replay's output. An alternate `--config` whose
+configuration digest differs from the trace's own recorded digest is accepted
+only as an explicitly requested, clearly labeled what-if path (gated by
+`--allow-alternate-config`); otherwise a digest mismatch is a structured
+error.
 
 Useful traces become checked-in test fixtures. Tests assert the exact state and
 decision sequence, not only the final state.
