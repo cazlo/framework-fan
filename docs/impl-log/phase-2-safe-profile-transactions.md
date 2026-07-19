@@ -2302,12 +2302,50 @@ Preparation may be completed without performing a write:
 
 Mandatory stop before execution:
 
-- [ ] Ask Drew for explicit permission in the current conversation.
-- [ ] State the exact command, sensor/endpoints to be written, expected command
+- [x] Ask Drew for explicit permission in the current conversation.
+- [x] State the exact command, sensor/endpoints to be written, expected command
   order, platform guards, readback checks, and restoration behavior.
-- [ ] Record the granted approval in `docs/impl-log/README.md`.
-- [ ] Run only the exact approved command; do not broaden ignored-test selection.
-- [ ] Record observed writes, readback, restoration, final state, and any errors.
+- [x] Record the granted approval in `docs/impl-log/README.md`.
+- [x] Run only the exact approved command; do not broaden ignored-test selection.
+- [x] Record observed writes, readback, restoration, final state, and any errors.
+
+Execution evidence (2026-07-18):
+
+- The orchestrator first ran the separately approved read-only target,
+  `make hardware-readonly`, alone: it passed in 0.02 seconds, verifying the
+  exact supported fingerprint, hwmon layout, and all four thermal GETs on
+  live hardware. The read-only and write targets were never combined in one
+  invocation.
+- The first approved write run (candidate: responsive 55/85 °C, per the
+  original preparation) performed ZERO writes: the live sensor-3
+  configuration already exactly equaled 328 K/358 K, so the deliberate NoOp
+  guard panicked before any SET, and the scope guard's restore correctly
+  refused because no boot-scoped snapshot existed. The observed live values
+  match the design-time manual experimentation recorded in design §2, which
+  evidently still held on this boot. Two follow-up changes were made and
+  re-verified through `make check`: the test candidate became design §15's
+  boost profile (50/80 °C), which differs from both the observed live state
+  and the stock firmware curve, and the scope guard's no-snapshot refusal
+  arm now states accurately that a missing boot-scoped snapshot proves no
+  mutating operation ever ran and the EC is untouched, instead of demanding
+  manual recovery.
+- Drew then approved the rerun with the 50/80 endpoints via an explicit
+  approval prompt stating the exact command, endpoints, command order,
+  guards, and restoration behavior; the approval and full result are
+  recorded in `docs/impl-log/README.md`'s approval table.
+- The exact approved command,
+  `FRAMEWORK_FAN_ALLOW_WRITE_TESTS=yes cargo test --test hardware_write -- --ignored`,
+  PASSED in 0.05 seconds: all four fail-closed guards passed, the
+  boot-scoped baseline of all four sensors was captured, exactly one SET
+  wrote 323 K/353 K to sensor 3, readback verified the exact candidate and
+  byte-identical safety fields, automatic fan control was confirmed, and the
+  scope guard's `transaction::restore` returned sensor 3 to the captured
+  328 K/358 K with readback verification (siblings already matched — no
+  sibling SET) and confirmed the final automatic-fan-control assertion.
+- An independent read-only `framework-fanctl status` afterward showed
+  sensor 3 at 55 °C/85 °C (328 K/358 K) and stock sibling values, including
+  the disabled DDR sensor at 128/128 °C — the post-test state is identical
+  to the pre-test state. No errors were observed at any step.
 
 Suggested command after—not before—approval:
 
@@ -2668,10 +2706,10 @@ Exit-gate evidence (2026-07-18):
 - Ordinary all-target selection compiles both hardware targets and reports
   exactly one ignored test in each (`hardware_readonly`, `hardware_write`)
   without any host or device access.
-- The hardware-write test was NOT run. Its execution remains behind the
-  ignore selection, the `FRAMEWORK_FAN_ALLOW_WRITE_TESTS=yes`
-  acknowledgement, the exact-platform fail-closed guards, and Drew's explicit
-  in-conversation approval, which has not been requested or granted. The
-  Slice 2.9 "Mandatory stop before execution" checklist and its reserved
-  checkpoint remain open; the approval-record table in
-  `docs/impl-log/README.md` is still empty by design.
+- The hardware-write test was subsequently approved by Drew in the active
+  conversation and PASSED with verified restoration; the read-only hardware
+  test also passed in its own separate invocation. The complete approval
+  record and observed results live in `docs/impl-log/README.md`'s approval
+  table and Slice 2.9's execution evidence. All guards behaved as designed,
+  including one genuine fail-closed NoOp refusal (zero writes) on the first
+  run when the live configuration already matched the original candidate.

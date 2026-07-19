@@ -46,18 +46,20 @@
 //!
 //! # Chosen bounded endpoints
 //!
-//! Sensor 3 (`cpu@4c`, the direct APU sensor), `fan_off = 55 °C`,
-//! `fan_max = 85 °C` -- design §15's exact, already-documented `responsive`
-//! profile, which design §2 also reports real measured behavior for (a
-//! substantially faster fan ramp with no change to idle behavior or any
-//! throttle/shutdown threshold, observed on BIOS 03.20). This is chosen over
-//! an arbitrary "barely different from live" candidate because it is the
-//! one candidate this project has already measured and documented the
-//! real-world effect of, rather than an untested point inside the policy
-//! bounds. It sits inside
-//! [`framework_fan::platform::direct_apu_profile_policy`]'s bounds
-//! (`fan_off` 40-75 °C, `fan_max` 60-95 °C) with margin on both sides. If the
-//! live configuration already exactly equals 55/85, [`transaction::apply_profile`]
+//! Sensor 3 (`cpu@4c`, the direct APU sensor), `fan_off = 50 °C`,
+//! `fan_max = 80 °C` -- design §15's exact, already-documented `boost`
+//! profile. A documented profile is chosen over an arbitrary "barely
+//! different from live" candidate because both of design §15's profiles are
+//! deliberate, in-bounds curve choices rather than untested points. `boost`
+//! is chosen over `responsive` (55/85) specifically because the supported
+//! laptop may already hold 55/85 from the design-time manual experimentation
+//! design §2 records (the first live invocation of this test observed
+//! exactly that), and it also differs from the stock 103-105 °C firmware
+//! curve, so a real write cycle is provable from either starting state. It
+//! sits inside [`framework_fan::platform::direct_apu_profile_policy`]'s
+//! bounds (`fan_off` 40-75 °C, `fan_max` 60-95 °C) with margin on both
+//! sides. If the
+//! live configuration already exactly equals 50/80, [`transaction::apply_profile`]
 //! returns [`transaction::ApplyCompletion::NoOp`] and this test fails loudly
 //! (a `NoOp` cannot exercise or prove a real `SET`/readback/restore cycle);
 //! this is a deliberate choice to fail rather than silently pass without
@@ -120,10 +122,11 @@ use framework_fan::host::read_default_platform_identity;
 use framework_fan::hwmon::{SampleEpoch, discover_default_cros_ec, read_sample};
 use framework_fan::platform::{SUPPORTED_PLATFORM, SUPPORTED_SENSORS, direct_apu_profile_policy};
 use framework_fan::profile::Profile;
-use framework_fan::snapshot;
+use framework_fan::snapshot::{self, SnapshotError};
 use framework_fan::thermal::{Celsius, SensorIndex};
 use framework_fan::transaction::{
-    self, ApplyCompletion, ApplyOutcome, LinuxTransactionHost, RestoreCompletion, RestoreOutcome,
+    self, ApplyCompletion, ApplyOutcome, LinuxTransactionHost, ProposeRestoreRefusal,
+    RestoreCompletion, RestoreOutcome, RestoreRefusal,
 };
 
 /// The exact acknowledgement `AGENTS.md`/design §19.5 require, checked at
@@ -271,6 +274,21 @@ impl Drop for RestoreGuard {
                      assertion.",
                 );
             }
+            RestoreOutcome::Refused(RestoreRefusal::Evaluation(
+                ProposeRestoreRefusal::SnapshotRejected(SnapshotError::SnapshotMissing),
+            )) => {
+                // No boot-scoped snapshot exists, and `apply_profile` always
+                // captures the baseline before its one SET -- so no mutating
+                // operation ever ran this boot and the EC is untouched. This
+                // is the guard firing after a pre-write failure (for example
+                // the deliberate already-active NoOp panic), not a
+                // restoration failure; do not demand manual recovery.
+                eprintln!(
+                    "hardware_write: no baseline snapshot exists for this boot, which proves \
+                     no mutating operation ever ran; the EC configuration is untouched and \
+                     no restoration is needed."
+                );
+            }
             RestoreOutcome::Refused(refusal) => {
                 report_restoration_failure(&format!(
                     "restore refused before any write: {refusal}. The device may still hold \
@@ -408,16 +426,16 @@ fn applies_and_restores_a_bounded_profile_on_supported_hardware() {
     let journal: Journal = Rc::new(RefCell::new(Vec::new()));
     prove_get_path_is_reliable(&journal);
 
-    // Chosen bounded candidate: design §15's documented `responsive` profile
+    // Chosen bounded candidate: design §15's documented `boost` profile
     // (see this file's module doc comment for the full rationale).
     let policy = direct_apu_profile_policy();
     let target_sensor = SensorIndex::new(3).expect("sensor 3 is the supported direct-APU sensor");
     let profile = Profile::new(
         target_sensor,
-        Celsius::new(55).expect("55 C is a valid Celsius value"),
-        Celsius::new(85).expect("85 C is a valid Celsius value"),
+        Celsius::new(50).expect("50 C is a valid Celsius value"),
+        Celsius::new(80).expect("80 C is a valid Celsius value"),
     )
-    .expect("fan_off < fan_max holds for the documented responsive profile");
+    .expect("fan_off < fan_max holds for the documented boost profile");
 
     let runtime_dir = snapshot::default_runtime_dir().expect("resolve the real XDG_RUNTIME_DIR");
     // Matches `run_apply_cli`/`run_restore_cli`'s own convention exactly
@@ -455,12 +473,12 @@ fn applies_and_restores_a_bounded_profile_on_supported_hardware() {
     assert_eq!(applied_candidate.sensor(), target_sensor);
     assert_eq!(
         applied_candidate.candidate().fan_off(),
-        framework_fan::thermal::Kelvin::from(Celsius::new(55).expect("55 C is valid")),
+        framework_fan::thermal::Kelvin::from(Celsius::new(50).expect("50 C is valid")),
         "the verified candidate must carry exactly the chosen fan_off endpoint"
     );
     assert_eq!(
         applied_candidate.candidate().fan_max(),
-        framework_fan::thermal::Kelvin::from(Celsius::new(85).expect("85 C is valid")),
+        framework_fan::thermal::Kelvin::from(Celsius::new(80).expect("80 C is valid")),
         "the verified candidate must carry exactly the chosen fan_max endpoint"
     );
 
