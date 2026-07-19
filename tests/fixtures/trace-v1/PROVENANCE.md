@@ -5,8 +5,11 @@ from, exactly how they were minimized, and their privacy review, per
 `docs/impl-log/phase-3-observability-and-replay.md` Slice 3.8. It does not
 cover the other, hand-crafted fixtures in this directory
 (`metadata.jsonl`, `sample.jsonl`, `decision.jsonl`, `proposed-action.jsonl`,
-`completed-action.jsonl`, `error.jsonl`, `replay-small.jsonl`), which remain
-synthetic golden-format fixtures unrelated to live capture.
+`completed-action.jsonl`, `error.jsonl`, `replay-small.jsonl`,
+`synthetic-invalid-telemetry-recovery.jsonl`), which remain synthetic
+golden-format fixtures unrelated to live capture. See "Synthetic Phase 4
+fixture" below for the one entry in that list with its own dedicated
+provenance write-up.
 
 ## Capture platform (public fingerprint only)
 
@@ -172,6 +175,51 @@ only; `docs/impl-log/phase-3-observability-and-replay.md`'s Slice 3.8
 checklist item for capturing "AC/battery, and suspend/resume traces
 separately" remains open pending those two scenarios.
 
+**Still open as of Phase 4 Slice 4.8 (2026-07-19):** the deferred captures
+above have still not happened. This slice's own fixture-replay work
+(`src/replay.rs`'s `PolicyDecisionConsumer` fixture tests, see "Fixture
+tests" below) deliberately did **not** author a synthetic AC/battery or
+suspend/resume fixture to paper over this gap: `crate::policy::PolicyInput`
+excludes power/AC-battery state entirely (see that module's own top-of-file
+doc comment -- design §14's policy model has no power-conditioned
+threshold), so a synthetic battery-transition fixture would exercise no
+reducer-relevant path at all and would only pretend coverage the reducer
+cannot use. AC/battery and suspend/resume scenario evidence therefore
+remains genuinely open, pending Drew's deferred captures, not merely
+undocumented.
+
+## Synthetic Phase 4 fixture
+
+`synthetic-invalid-telemetry-recovery.jsonl` (Phase 4 Slice 4.8, added
+2026-07-19) is a hand-authored, checked-in synthetic fixture -- **never
+presented as a live capture** -- built to exercise the reducer's
+`Degraded`-related transitions end to end through replay, none of which
+appear in any of the three live Phase 3 captures above (which never contain
+an invalid sample: "every sample's `validity.valid` is `true` with an empty
+`issues` array"). It uses the same public platform fingerprint as the three
+live captures above (not a per-unit identifier), and a synthetic,
+obviously-placeholder `configuration_digest`
+(`fnv1a64:75ddbc62854eeca4`, matching `tests/fixtures/policy/observe.toml`'s
+own validated digest) rather than reusing the live captures' digest, so it
+is never mistaken for a fourth live capture.
+
+Eight samples at one-second intervals (`monotonic_ns` 0 through 7,000,000,000):
+
+| Sample | Shape | Reducer transition exercised |
+|---:|---|---|
+| 0-1 | Valid, low CPU, flat APU temperature | ordinary `RemainingResponsive` |
+| 2 | Invalid (`validity.valid: false`, one synthetic `hwmon` issue) | `EnteringDegraded` |
+| 3 | Invalid again (a second synthetic `hwmon` issue) | `RemainingDegraded` (`DegradedRecoveryOutcome::Reset`) |
+| 4-5 | Valid again | `RemainingDegraded` (`DegradedRecoveryOutcome::Progressed`, counter 1 then 2) |
+| 6 | Valid (the third consecutive valid sample) | `RecoveringFromDegraded` (`tests/fixtures/policy/observe.toml`'s `recovery_valid_samples = 3`) |
+| 7 | Valid, low CPU | ordinary `RemainingResponsive` |
+
+Every field follows the same v1 trace schema every other fixture in this
+directory uses; no field contains anything outside the fixed, already-reviewed
+schema set documented in "Privacy review" above (no free text beyond the two
+synthetic `hwmon` issue detail strings, both of which say only "synthetic" and
+name no real path, host, or hardware fact).
+
 ## Fixture tests
 
 `src/replay.rs`'s `replay::tests` module asserts, per fixture: the exact
@@ -182,7 +230,21 @@ separately" remains open pending those two scenarios.
 `sustained-load.jsonl` additionally has a dedicated test asserting the exact
 selected APU (4th sensor, `cpu@4c`) millidegree sequence, to make the
 preserved ramp/peak/plateau/fall shape a durable regression check. These
-fixtures are ready for a future Phase 4 policy test to `include_str!`/decode
+fixtures were ready for a future Phase 4 policy test to `include_str!`/decode
 directly and feed to the real reducer through the `DecisionConsumer` seam,
 mirroring `replay-small.jsonl`'s existing documented purpose; no policy
-logic is implemented by this slice.
+logic was implemented by Phase 3.
+
+**Phase 4 Slice 4.8 (2026-07-19):** that future test now exists.
+`src/replay.rs`'s `PolicyDecisionConsumer`-backed fixture tests
+(`idle_fixture_replay_is_all_remaining_responsive_with_no_transitions`,
+`transient_load_fixture_replay_produces_the_derived_boost_entry_and_exit_sequence`,
+`sustained_load_fixture_replay_never_exits_boost_within_the_capture_window`,
+`synthetic_invalid_telemetry_recovery_fixture_exercises_every_degraded_transition`)
+`include_str!`/decode `idle.jsonl`, `transient-load.jsonl`,
+`sustained-load.jsonl`, and the new synthetic fixture above, replay each one
+through `crate::policy::step` (the design §15 candidate-default policy
+config in `tests/fixtures/policy/observe.toml`), and assert the exact
+computed `(previous_state, next_state, desired_profile, reason)` sequence
+against a hand-derived expectation built from each fixture's own recorded
+cpu/temperature/rise values -- not only the final state.

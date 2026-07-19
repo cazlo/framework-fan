@@ -397,17 +397,260 @@ pub fn encode_replay_output(output: &ReplayOutput) -> String {
     text
 }
 
-/// Placeholder [`DecisionConsumer`] used by [`run_production_cli`] until
-/// Phase 4 supplies the real pure policy reducer (design §14). It never
-/// computes a decision, so today's replay output contains only recorded
-/// facts -- matching `record.rs`'s own documented absence of any real
-/// policy layer in Phase 3.
+/// A pure summary of one computed replay's [`ComputedDecision`] sequence
+/// (Phase 4 Slice 4.8), for the orchestrator's threshold-review evidence
+/// (design's own "record threshold changes... do not hide tuning constants"
+/// requirement needs *some* small aggregate view of a replay beyond the raw
+/// per-tick sequence). Deliberately minimal and not part of the on-disk
+/// trace schema: [`crate::trace::encode_record`]/[`encode_replay_output`]
+/// already version the machine-readable output, so this is a plain struct
+/// plus a human-readable [`std::fmt::Display`] for the review, not a new
+/// schema.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ReplaySummary {
+    /// Total number of ticks a [`DecisionConsumer`] computed a decision for.
+    pub decision_count: u32,
+    /// Number of ticks whose `previous_state` differs from its `next_state`.
+    pub transition_count: u32,
+    /// Number of ticks that proposed a *new* non-empty desired profile,
+    /// mirroring [`crate::action::observe::ObservePlanner::plan`]'s own
+    /// idempotent "only a changed desired profile counts" rule: a
+    /// [`crate::policy::WriteDisposition::NoWrite`] tick (empty
+    /// `desired_profile`) neither counts as a proposal nor resets the
+    /// "last proposed" tracking, exactly like that planner's own behavior.
+    pub proposal_count: u32,
+    /// Total elapsed time (by consecutive `monotonic_ns` deltas) spent with
+    /// each `next_state` label active, in first-seen order. The final
+    /// decision's own trailing duration is not counted (there is no next
+    /// tick to measure it against).
+    pub time_in_state_ns: Vec<(String, u64)>,
+}
+
+impl fmt::Display for ReplaySummary {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            formatter,
+            "{} decisions, {} transitions, {} proposals",
+            self.decision_count, self.transition_count, self.proposal_count
+        )?;
+        for (state, nanos) in &self.time_in_state_ns {
+            writeln!(formatter, "  {state}: {nanos}ns")?;
+        }
+        Ok(())
+    }
+}
+
+/// Summarizes one [`ReplayOutput`]'s computed decisions (recorded facts are
+/// ignored: this is a summary of what the reducer *decided*, not of the
+/// telemetry it decided over).
+#[must_use]
+pub fn summarize_replay(output: &ReplayOutput) -> ReplaySummary {
+    let computed: Vec<&ComputedDecision> = output
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            ReplayRecord::Computed(decision) => Some(decision),
+            ReplayRecord::Recorded(_) => None,
+        })
+        .collect();
+
+    let mut summary = ReplaySummary {
+        decision_count: u32::try_from(computed.len()).unwrap_or(u32::MAX),
+        ..ReplaySummary::default()
+    };
+    let mut last_profile: Option<&str> = None;
+    for (index, decision) in computed.iter().enumerate() {
+        if decision.previous_state != decision.next_state {
+            summary.transition_count += 1;
+        }
+        if !decision.desired_profile.is_empty()
+            && Some(decision.desired_profile.as_str()) != last_profile
+        {
+            summary.proposal_count += 1;
+            last_profile = Some(decision.desired_profile.as_str());
+        }
+        if let Some(next) = computed.get(index + 1) {
+            let elapsed = next.monotonic_ns.saturating_sub(decision.monotonic_ns);
+            match summary
+                .time_in_state_ns
+                .iter_mut()
+                .find(|(state, _)| *state == decision.next_state)
+            {
+                Some((_, total)) => *total += elapsed,
+                None => summary
+                    .time_in_state_ns
+                    .push((decision.next_state.clone(), elapsed)),
+            }
+        }
+    }
+    summary
+}
+
+/// [`DecisionConsumer`] used by [`run_production_cli`] when no `--config`
+/// (or no usable `[policy]` table -- see [`select_consumer`]) is available:
+/// it never computes a decision, so replay output contains only recorded
+/// facts. Phase 4 Slice 4.8 added the real reducer-backed alternative,
+/// [`PolicyDecisionConsumer`]; this type remains the correct choice for a
+/// trace with no policy configuration to replay against.
 #[derive(Debug, Default)]
 pub struct NullDecisionConsumer;
 
 impl DecisionConsumer for NullDecisionConsumer {
     fn observe(&mut self, _sample: &TraceSample) -> Option<ComputedDecision> {
         None
+    }
+}
+
+/// Wires the real pure policy reducer ([`crate::policy::step`]) into replay
+/// as a [`DecisionConsumer`] (Phase 4 Slice 4.8). Tracks its own running
+/// [`crate::policy::PolicyState`] across calls, exactly the way a live
+/// daemon tick does (`crate::daemon`'s `run_loop`), so replaying a whole
+/// trace reproduces the same transition sequence a live run over the same
+/// samples would have produced.
+///
+/// **Conversion-failure rule (adjudicated):**
+/// [`crate::policy::PolicyInput::from_trace_sample`] can fail when a
+/// recorded raw value is not a valid domain value (a hand-edited or
+/// future-producer-bug trace, not a real live capture -- see that
+/// function's own doc comment; live sampling can never produce this).
+/// Neither "skip the sample" nor "panic" is a safe choice here: skipping
+/// would silently hide a bad sample from the review evidence this consumer
+/// exists to produce, and a replay tool must never panic on untrusted
+/// recorded input. The rule this slice adjudicates: a conversion failure is
+/// treated exactly like an ordinary invalid sample -- fed to the reducer as
+/// [`crate::policy::PolicyValidity::Invalid`] with `issue_count: 1`
+/// ([`crate::policy::PolicyInput::invalid`], built directly from the
+/// sample's own always-present `monotonic_ns`, since the conversion failure
+/// means no other field of the sample can be trusted). `1` is this rule's
+/// own choice, not a count carried by
+/// [`crate::policy::PolicyInputConversionError`] itself (that type has no
+/// numeric field): each conversion failure names exactly one untrustworthy
+/// field, so it is counted as exactly one issue.
+///
+/// **Reason-string mapping:** reuses [`crate::action::trace_decision`]
+/// directly -- `monotonic_ns`/`previous_state`/`next_state`/`desired_profile`/
+/// `reason` all come from that function's own already-established mapping
+/// (`desired_profile` empty for [`crate::policy::WriteDisposition::NoWrite`],
+/// `reason` from [`crate::policy::Reason`]'s own `Display`) -- so a live
+/// daemon's [`crate::trace::TraceDecision`] and this consumer's
+/// [`ComputedDecision`] for the same `(previous_state, Decision)` pair
+/// render byte-identically; neither invents a second reason-text
+/// convention.
+pub struct PolicyDecisionConsumer {
+    config: crate::config::PolicyConfig,
+    state: crate::policy::PolicyState,
+}
+
+impl PolicyDecisionConsumer {
+    /// Builds a consumer starting from [`crate::policy::PolicyState::initial`],
+    /// exactly like a freshly started daemon.
+    #[must_use]
+    pub fn new(config: crate::config::PolicyConfig) -> Self {
+        Self {
+            config,
+            state: crate::policy::PolicyState::initial(),
+        }
+    }
+}
+
+impl DecisionConsumer for PolicyDecisionConsumer {
+    fn observe(&mut self, sample: &TraceSample) -> Option<ComputedDecision> {
+        let previous_state = self.state;
+        let input =
+            crate::policy::PolicyInput::from_trace_sample(sample).unwrap_or_else(|_error| {
+                crate::policy::PolicyInput::invalid(
+                    crate::telemetry::MonotonicTime::new(std::time::Duration::from_nanos(
+                        sample.monotonic_ns,
+                    )),
+                    1,
+                )
+            });
+        let decision = crate::policy::step(&self.config, &self.state, &input);
+        self.state = decision.next_state;
+        let trace_decision = crate::action::trace_decision(
+            sample.context.clone(),
+            sample.monotonic_ns,
+            previous_state,
+            &decision,
+        );
+        Some(ComputedDecision {
+            monotonic_ns: trace_decision.monotonic_ns,
+            previous_state: trace_decision.previous_state,
+            next_state: trace_decision.next_state,
+            desired_profile: trace_decision.desired_profile,
+            reason: trace_decision.reason,
+        })
+    }
+}
+
+/// Either production [`DecisionConsumer`] [`run_production_cli`] can use,
+/// chosen once at startup by [`select_consumer`]. A closed two-variant enum
+/// (not a trait object): both variants are already known, small, concrete
+/// types, so dynamic dispatch would add indirection without expressing
+/// anything a `match` does not already say directly.
+enum AnyDecisionConsumer {
+    Null(NullDecisionConsumer),
+    Policy(PolicyDecisionConsumer),
+}
+
+impl DecisionConsumer for AnyDecisionConsumer {
+    fn observe(&mut self, sample: &TraceSample) -> Option<ComputedDecision> {
+        match self {
+            Self::Null(inner) => inner.observe(sample),
+            Self::Policy(inner) => inner.observe(sample),
+        }
+    }
+}
+
+/// Resolves `config_path` (if any) to a [`crate::config::PolicyConfig`]
+/// through the exact same `crate::config::parse`/`crate::config::validate`
+/// pipeline every other entry point uses. Returns `None` for any failure
+/// along the way (unreadable path, invalid syntax, invalid semantics, or a
+/// validly-parsed configuration with no `[policy]` table at all -- design's
+/// whole-item-optional `[policy]` -- Phase 4 Slice 4.1): the caller
+/// ([`select_consumer`]) falls back to [`NullDecisionConsumer`] in every
+/// such case rather than duplicating a second error-presentation path here.
+/// The authoritative user-facing error for a genuinely broken `--config`
+/// still comes from [`run_cli`]'s own, separate
+/// [`resolve_config_digest`]/digest-mismatch handling, which every
+/// `--config` invocation already goes through regardless of which consumer
+/// this function selects.
+fn resolve_policy_config<R>(
+    config_path: &str,
+    read_config: R,
+    policy: &ProfilePolicy,
+) -> Option<crate::config::PolicyConfig>
+where
+    R: FnOnce(&str) -> io::Result<String>,
+{
+    let source = read_config(config_path).ok()?;
+    let document = config::parse(&source).ok()?;
+    let configuration = config::validate(&document, policy).ok()?;
+    configuration.policy().cloned()
+}
+
+/// Chooses [`run_production_cli`]'s [`DecisionConsumer`]: [`PolicyDecisionConsumer`]
+/// when `config_path` is given and resolves to a usable
+/// [`crate::config::PolicyConfig`] (Phase 4 Slice 4.8), [`NullDecisionConsumer`]
+/// otherwise (`config_path` absent, or [`resolve_policy_config`] could not
+/// produce one) -- digest rules are unaffected by this choice; they remain
+/// [`run_cli`]'s own, unconditional responsibility.
+fn select_consumer<R>(
+    config_path: Option<&str>,
+    read_config: R,
+    policy: &ProfilePolicy,
+) -> AnyDecisionConsumer
+where
+    R: FnOnce(&str) -> io::Result<String>,
+{
+    let Some(config_path) = config_path else {
+        return AnyDecisionConsumer::Null(NullDecisionConsumer);
+    };
+    match resolve_policy_config(config_path, read_config, policy) {
+        Some(policy_config) => {
+            AnyDecisionConsumer::Policy(PolicyDecisionConsumer::new(policy_config))
+        }
+        None => AnyDecisionConsumer::Null(NullDecisionConsumer),
     }
 }
 
@@ -615,16 +858,26 @@ where
 /// Production `replay` adapter used by `framework-fanctl`. It reads only the
 /// two caller-named files (`INPUT.jsonl` and, if given, `--config FILE`)
 /// through `std::fs::read_to_string`; it opens no `/proc`, `/sys`, hwmon,
-/// power-supply, DMI, or `/dev/cros_ec` path, and uses
-/// [`NullDecisionConsumer`] until Phase 4 supplies a real reducer.
+/// power-supply, DMI, or `/dev/cros_ec` path. Uses
+/// [`PolicyDecisionConsumer`] when `--config` names a usable
+/// `[policy]`-bearing configuration (Phase 4 Slice 4.8), [`NullDecisionConsumer`]
+/// otherwise -- see [`select_consumer`] for the exact rule; digest
+/// validation (`--config`/`--allow-alternate-config`) is unconditional and
+/// unaffected by this choice.
 #[cfg(not(test))]
 pub fn run_production_cli<A, S>(arguments: A, output: &mut impl Write) -> ExitCode
 where
     A: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    let arguments: Vec<S> = arguments.into_iter().collect();
     let policy = crate::platform::direct_apu_profile_policy();
-    let mut consumer = NullDecisionConsumer;
+    let config_path = parse_replay_arguments(&arguments).and_then(|parsed| parsed.config);
+    let mut consumer = select_consumer(
+        config_path.as_deref(),
+        |path: &str| std::fs::read_to_string(path),
+        &policy,
+    );
     run_cli(
         arguments,
         |path: &str| std::fs::read_to_string(path),
@@ -812,6 +1065,320 @@ mod tests {
         }
     }
 
+    // ---- PolicyDecisionConsumer (Phase 4 Slice 4.8: the real reducer wired
+    // into replay) -----------------------------------------------------------
+
+    fn policy_config_source() -> &'static str {
+        "version = 1\n\
+         baseline_profile = \"responsive\"\n\
+         \n\
+         [profiles.responsive.apu]\n\
+         fan_off_c = 55\n\
+         fan_max_c = 85\n\
+         \n\
+         [profiles.boost.apu]\n\
+         fan_off_c = 50\n\
+         fan_max_c = 80\n\
+         \n\
+         [policy]\n\
+         sample_interval_ms = 1000\n\
+         enter_cpu_percent = 20.0\n\
+         enter_apu_rise_c_per_second = 4.0\n\
+         minimum_boost_seconds = 5\n\
+         exit_cpu_percent = 10.0\n\
+         exit_apu_below_c = 65\n\
+         exit_valid_samples = 3\n\
+         recovery_valid_samples = 3\n\
+         boost_profile = \"boost\"\n"
+    }
+
+    fn policy_config() -> crate::config::PolicyConfig {
+        let document = config::parse(policy_config_source()).expect("fixture config parses");
+        let configuration =
+            config::validate(&document, &policy()).expect("fixture config validates");
+        configuration
+            .policy()
+            .expect("fixture has [policy]")
+            .clone()
+    }
+
+    fn low_load_sample(ctx: &TraceContext, monotonic_ns: u64) -> TraceSample {
+        let mut value = sample(ctx, monotonic_ns);
+        value.cpu_utilization = Some(TraceCpuUtilization {
+            aggregate_percent: Some(5.0),
+            cores: Vec::new(),
+        });
+        value.apu_rise = Some(crate::trace::TraceApuTemperatureRise {
+            delta_millidegrees: 0,
+            elapsed_nanos: 1_000_000_000,
+        });
+        value
+    }
+
+    fn boost_triggering_sample(ctx: &TraceContext, monotonic_ns: u64) -> TraceSample {
+        let mut value = sample(ctx, monotonic_ns);
+        value.cpu_utilization = Some(TraceCpuUtilization {
+            aggregate_percent: Some(40.0),
+            cores: Vec::new(),
+        });
+        value.apu_rise = Some(crate::trace::TraceApuTemperatureRise {
+            delta_millidegrees: 17_000,
+            elapsed_nanos: 1_000_000_000,
+        });
+        value
+    }
+
+    #[test]
+    fn policy_decision_consumer_computes_a_remaining_responsive_decision() {
+        let ctx = context(1);
+        let mut consumer = PolicyDecisionConsumer::new(policy_config());
+        let decision = consumer
+            .observe(&low_load_sample(&ctx, 1_000_000_000))
+            .expect("the real reducer always computes a decision for a sample");
+        assert_eq!(decision.monotonic_ns, 1_000_000_000);
+        assert_eq!(decision.previous_state, "responsive");
+        assert_eq!(decision.next_state, "responsive");
+        assert_eq!(decision.desired_profile, "responsive");
+        assert_eq!(
+            decision.reason,
+            "remaining responsive: no entry criteria satisfied"
+        );
+    }
+
+    #[test]
+    fn policy_decision_consumer_computes_an_entering_boost_decision() {
+        let ctx = context(1);
+        let mut consumer = PolicyDecisionConsumer::new(policy_config());
+        // First sample establishes state; the second triggers boost entry.
+        consumer
+            .observe(&low_load_sample(&ctx, 1_000_000_000))
+            .expect("decision");
+        let decision = consumer
+            .observe(&boost_triggering_sample(&ctx, 2_000_000_000))
+            .expect("decision");
+        assert_eq!(decision.previous_state, "responsive");
+        assert_eq!(decision.next_state, "boost");
+        assert_eq!(decision.desired_profile, "boost");
+        assert!(
+            decision.reason.starts_with("entering boost ("),
+            "{}",
+            decision.reason
+        );
+    }
+
+    #[test]
+    fn policy_decision_consumer_tracks_state_across_calls_like_a_live_daemon_tick() {
+        let ctx = context(1);
+        let mut consumer = PolicyDecisionConsumer::new(policy_config());
+        let first = consumer
+            .observe(&low_load_sample(&ctx, 1_000_000_000))
+            .expect("decision");
+        let second = consumer
+            .observe(&low_load_sample(&ctx, 2_000_000_000))
+            .expect("decision");
+        assert_eq!(first.next_state, "responsive");
+        // The second call's `previous_state` reflects the first call's
+        // `next_state`, proving the consumer carries its own running
+        // `PolicyState` across calls rather than resetting every time.
+        assert_eq!(second.previous_state, first.next_state);
+    }
+
+    #[test]
+    fn policy_decision_consumer_treats_a_conversion_failure_as_one_invalid_issue() {
+        let ctx = context(1);
+        let mut consumer = PolicyDecisionConsumer::new(policy_config());
+        let mut broken = low_load_sample(&ctx, 1_000_000_000);
+        // Out-of-range recorded CPU percentage: `PolicyInput::from_trace_sample`
+        // fails to convert this sample at all (see that function's own
+        // fallible-conversion doc comment).
+        broken.cpu_utilization = Some(TraceCpuUtilization {
+            aggregate_percent: Some(150.0),
+            cores: Vec::new(),
+        });
+        let decision = consumer
+            .observe(&broken)
+            .expect("a conversion failure still produces a decision (adjudicated rule)");
+        assert_eq!(decision.monotonic_ns, 1_000_000_000);
+        assert_eq!(decision.previous_state, "responsive");
+        assert_eq!(decision.next_state, "degraded");
+        assert_eq!(decision.desired_profile, "");
+        assert!(decision.reason.contains("1 issues"), "{}", decision.reason);
+    }
+
+    #[test]
+    fn policy_decision_consumer_reason_text_matches_action_trace_decision_for_the_same_facts() {
+        // Proves the "reuse, not invent" reason-string mapping decision:
+        // this consumer's `ComputedDecision.reason`/`desired_profile` are
+        // byte-identical to what `crate::action::trace_decision` (the exact
+        // mapping a live daemon tick's own `TraceDecision` uses) would
+        // produce for the identical `(previous_state, Decision)` pair.
+        let ctx = context(1);
+        let config = policy_config();
+        let sample = low_load_sample(&ctx, 1_000_000_000);
+        let input = crate::policy::PolicyInput::from_trace_sample(&sample).expect("valid");
+        let state = crate::policy::PolicyState::initial();
+        let decision = crate::policy::step(&config, &state, &input);
+        let expected =
+            crate::action::trace_decision(ctx.clone(), sample.monotonic_ns, state, &decision);
+
+        let mut consumer = PolicyDecisionConsumer::new(config);
+        let computed = consumer.observe(&sample).expect("decision");
+        assert_eq!(computed.monotonic_ns, expected.monotonic_ns);
+        assert_eq!(computed.previous_state, expected.previous_state);
+        assert_eq!(computed.next_state, expected.next_state);
+        assert_eq!(computed.desired_profile, expected.desired_profile);
+        assert_eq!(computed.reason, expected.reason);
+    }
+
+    // ---- summarize_replay (Phase 4 Slice 4.8: review-evidence helper) -----
+
+    #[test]
+    fn summarize_replay_counts_transitions_time_in_state_and_proposals() {
+        let ctx = context(1);
+        let mut consumer = PolicyDecisionConsumer::new(policy_config());
+        let mut records = vec![TraceRecord::Metadata(ctx.clone())];
+        for record in [
+            low_load_sample(&ctx, 0),
+            low_load_sample(&ctx, 1_000_000_000),
+            boost_triggering_sample(&ctx, 2_000_000_000),
+            low_load_sample(&ctx, 3_000_000_000),
+        ] {
+            records.push(TraceRecord::Sample(record));
+        }
+        let output = replay_records(&records, &mut consumer, false).expect("replays");
+        let summary = summarize_replay(&output);
+        assert_eq!(summary.decision_count, 4);
+        assert_eq!(summary.transition_count, 1);
+        assert_eq!(summary.proposal_count, 2);
+        assert_eq!(
+            summary.time_in_state_ns,
+            vec![
+                ("responsive".to_owned(), 2_000_000_000),
+                ("boost".to_owned(), 1_000_000_000),
+            ]
+        );
+    }
+
+    #[test]
+    fn summarize_replay_ignores_recorded_facts_and_counts_only_computed_decisions() {
+        let ctx = context(1);
+        let records = vec![
+            TraceRecord::Metadata(ctx.clone()),
+            TraceRecord::Sample(sample(&ctx, 1_000_000_000)),
+        ];
+        let mut consumer = NullDecisionConsumer;
+        let output = replay_records(&records, &mut consumer, false).expect("replays");
+        let summary = summarize_replay(&output);
+        assert_eq!(summary, ReplaySummary::default());
+    }
+
+    #[test]
+    fn replay_summary_display_is_human_readable() {
+        let summary = ReplaySummary {
+            decision_count: 3,
+            transition_count: 1,
+            proposal_count: 2,
+            time_in_state_ns: vec![("responsive".to_owned(), 2_000_000_000)],
+        };
+        let text = summary.to_string();
+        assert!(text.contains("3 decisions"));
+        assert!(text.contains("1 transitions"));
+        assert!(text.contains("2 proposals"));
+        assert!(text.contains("responsive: 2000000000ns"));
+    }
+
+    // ---- select_consumer (Phase 4 Slice 4.8: --config presence chooses the
+    // production consumer) --------------------------------------------------
+
+    #[test]
+    fn select_consumer_without_a_config_path_is_null() {
+        let consumer = select_consumer(
+            None,
+            |_: &str| unreachable!("no config path given"),
+            &policy(),
+        );
+        assert!(matches!(consumer, AnyDecisionConsumer::Null(_)));
+    }
+
+    #[test]
+    fn select_consumer_with_a_valid_policy_config_is_policy_backed() {
+        let consumer = select_consumer(
+            Some("cfg.toml"),
+            |_: &str| Ok(policy_config_source().to_owned()),
+            &policy(),
+        );
+        assert!(matches!(consumer, AnyDecisionConsumer::Policy(_)));
+    }
+
+    #[test]
+    fn select_consumer_with_a_config_lacking_a_policy_table_falls_back_to_null() {
+        let consumer = select_consumer(
+            Some("cfg.toml"),
+            |_: &str| Ok(minimal_config_source().to_owned()),
+            &policy(),
+        );
+        assert!(matches!(consumer, AnyDecisionConsumer::Null(_)));
+    }
+
+    #[test]
+    fn select_consumer_with_an_unreadable_config_falls_back_to_null() {
+        let consumer = select_consumer(
+            Some("cfg.toml"),
+            |_: &str| Err(io::Error::from(io::ErrorKind::NotFound)),
+            &policy(),
+        );
+        assert!(matches!(consumer, AnyDecisionConsumer::Null(_)));
+    }
+
+    /// `AnyDecisionConsumer::observe`'s two dispatch arms (`Null`/`Policy`),
+    /// exercised through the enum itself -- not just the concrete
+    /// `NullDecisionConsumer`/`PolicyDecisionConsumer` types the other
+    /// direct tests in this module already cover -- by building each
+    /// variant with `select_consumer` and driving both through
+    /// `replay_records`, the exact way `run_production_cli` uses this enum
+    /// (Slice 4.8 coverage-gate follow-up, 2026-07-19).
+    #[test]
+    fn any_decision_consumer_dispatches_through_both_the_null_and_policy_arms_via_replay() {
+        let ctx = context(1);
+        let records = vec![
+            TraceRecord::Metadata(ctx.clone()),
+            TraceRecord::Sample(low_load_sample(&ctx, 1_000_000_000)),
+        ];
+
+        let mut null_consumer = select_consumer(
+            None,
+            |_: &str| unreachable!("no config path given"),
+            &policy(),
+        );
+        assert!(matches!(null_consumer, AnyDecisionConsumer::Null(_)));
+        let null_output =
+            replay_records(&records, &mut null_consumer, false).expect("valid trace replays");
+        assert_eq!(
+            null_output.records.len(),
+            2,
+            "the null-backed consumer never computes a decision, so no `Computed` record is added"
+        );
+
+        let mut policy_consumer = select_consumer(
+            Some("cfg.toml"),
+            |_: &str| Ok(policy_config_source().to_owned()),
+            &policy(),
+        );
+        assert!(matches!(policy_consumer, AnyDecisionConsumer::Policy(_)));
+        let policy_output =
+            replay_records(&records, &mut policy_consumer, false).expect("valid trace replays");
+        assert_eq!(
+            policy_output.records.len(),
+            3,
+            "the policy-backed consumer computes a decision for the one sample, adding a \
+             `Computed` record"
+        );
+        assert!(matches!(
+            policy_output.records[2],
+            ReplayRecord::Computed(_)
+        ));
+    }
+
     // ---- replay_records: ordering and the exact decision sequence --------
 
     #[test]
@@ -925,16 +1492,33 @@ mod tests {
         // exercises: nothing this module can do ever produces an
         // action-shaped record that was not already a `Recorded` copy of an
         // input record, matching this module's complete absence of any EC
-        // transport/transaction import (see the module doc comment).
+        // transport/transaction import (see the module doc comment). The
+        // fixture deliberately includes a well-formed decision/proposed/
+        // completed-action sequence (not just a bare sample) so the
+        // `TraceRecord::ProposedAction(_) | TraceRecord::CompletedAction(_)`
+        // arm of the assertion below is actually reached at least once --
+        // with a metadata/sample-only fixture, that arm's `matches!` is
+        // always false and `records.contains(trace_record)` never runs at
+        // all (Slice 4.8 coverage-gate follow-up, 2026-07-19).
         let ctx = context(1);
         let records = vec![
             TraceRecord::Metadata(ctx.clone()),
             TraceRecord::Sample(sample(&ctx, 1)),
+            decision_record(&ctx, 2, "responsive", "boost", "boost", "cpu >= 20%"),
+            TraceRecord::ProposedAction(action(&ctx, 3, 3, 328, 358, 323, 353)),
+            TraceRecord::CompletedAction(action(&ctx, 4, 3, 328, 358, 323, 353)),
         ];
         let mut consumer = FakeConsumer::new([Some(computed(1, "a", "b", "c", "d"))]);
         let output = replay_records(&records, &mut consumer, false).expect("valid trace replays");
+        let mut saw_an_action_shaped_record = false;
         for record in &output.records {
             if let ReplayRecord::Recorded(trace_record) = record {
+                if matches!(
+                    trace_record,
+                    TraceRecord::ProposedAction(_) | TraceRecord::CompletedAction(_)
+                ) {
+                    saw_an_action_shaped_record = true;
+                }
                 assert!(
                     !matches!(
                         trace_record,
@@ -944,6 +1528,10 @@ mod tests {
                 );
             }
         }
+        assert!(
+            saw_an_action_shaped_record,
+            "fixture must actually exercise an action-shaped record, or this test proves nothing"
+        );
     }
 
     // ---- replay_records: structural validation errors ---------------------
@@ -2136,5 +2724,633 @@ mod tests {
                 58_850, // falling tail
             ]
         );
+    }
+
+    // ---- Phase 4 Slice 4.8: fixture replay through the real reducer -------
+    //
+    // Design §15's candidate-default policy configuration
+    // (`tests/fixtures/policy/observe.toml`) fed through `PolicyDecisionConsumer`
+    // over the checked-in Phase 3 fixtures plus one new synthetic fixture
+    // (`tests/fixtures/trace-v1/synthetic-invalid-telemetry-recovery.jsonl`,
+    // clearly labeled synthetic in that fixture's own `PROVENANCE.md` entry
+    // -- never presented as a live capture). Every expected `Decision` below
+    // was derived by hand-inspecting each fixture's own recorded
+    // cpu/temperature/rise values against the configured thresholds *before*
+    // writing the assertion (documented per-sample in
+    // `docs/impl-log/phase-4-policy-daemon.md`'s Slice 4.8 completion
+    // evidence); duration/temperature/dwell values here are computed
+    // programmatically from the same decoded sample the consumer itself
+    // observed (never re-typed float literals), so a transcription mistake
+    // cannot silently make the expected and actual sides agree by accident.
+    //
+    // AC/battery and suspend/resume scenario evidence remains open: design
+    // §15's `PolicyInput` deliberately excludes power state entirely (see
+    // `crate::policy`'s own module doc comment), so a synthetic
+    // AC/battery-transition fixture would exercise nothing the reducer can
+    // use -- it is not authored here. Battery-only and suspend/resume
+    // *telemetry* captures remain Drew's own deferred pre-Phase-4 action
+    // (`tests/fixtures/trace-v1/PROVENANCE.md`'s "Pending scenarios"
+    // section), unchanged by this slice.
+
+    fn observe_policy_config() -> crate::config::PolicyConfig {
+        let source = include_str!("../tests/fixtures/policy/observe.toml");
+        let document = config::parse(source).expect("fixture policy config parses");
+        let configuration =
+            config::validate(&document, &policy()).expect("fixture policy config validates");
+        configuration
+            .policy()
+            .expect("fixture policy config has [policy]")
+            .clone()
+    }
+
+    fn decoded_samples(text: &str) -> Vec<TraceSample> {
+        trace::decode_json_lines(text)
+            .expect("fixture decodes")
+            .into_iter()
+            .filter_map(|record| match record {
+                TraceRecord::Sample(sample) => Some(sample),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn computed_decisions(
+        text: &str,
+        config: crate::config::PolicyConfig,
+    ) -> Vec<ComputedDecision> {
+        let records = trace::decode_json_lines(text).expect("fixture decodes");
+        let mut consumer = PolicyDecisionConsumer::new(config);
+        let output = replay_records(&records, &mut consumer, true).expect("fixture replays");
+        output
+            .records
+            .into_iter()
+            .filter_map(|record| match record {
+                ReplayRecord::Computed(decision) => Some(decision),
+                ReplayRecord::Recorded(_) => None,
+            })
+            .collect()
+    }
+
+    fn expected_from(
+        ctx: &TraceContext,
+        sample: &TraceSample,
+        previous: crate::policy::PolicyState,
+        decision: &crate::policy::Decision,
+    ) -> ComputedDecision {
+        let trace_decision =
+            crate::action::trace_decision(ctx.clone(), sample.monotonic_ns, previous, decision);
+        ComputedDecision {
+            monotonic_ns: trace_decision.monotonic_ns,
+            previous_state: trace_decision.previous_state,
+            next_state: trace_decision.next_state,
+            desired_profile: trace_decision.desired_profile,
+            reason: trace_decision.reason,
+        }
+    }
+
+    #[test]
+    fn idle_fixture_replay_is_all_remaining_responsive_with_no_transitions() {
+        // Every sample's aggregate CPU is ~4-5.5% (well below the configured
+        // 20% entry threshold) and every APU-rise delta is 0 or -1000
+        // m°C (never at or above the configured 4000 m°C/s threshold), so
+        // no sample ever satisfies either entry criterion.
+        let text = include_str!("../tests/fixtures/trace-v1/idle.jsonl");
+        let samples = decoded_samples(text);
+        assert_eq!(samples.len(), 11);
+        let ctx = samples[0].context.clone();
+        let actual = computed_decisions(text, observe_policy_config());
+
+        let mut expected = Vec::new();
+        let mut state = crate::policy::PolicyState::initial();
+        for sample in &samples {
+            let decision = crate::policy::Decision {
+                next_state: crate::policy::PolicyState::Responsive,
+                disposition: crate::policy::WriteDisposition::DesiredProfile(
+                    "responsive".to_owned(),
+                ),
+                reason: crate::policy::Reason::RemainingResponsive,
+            };
+            expected.push(expected_from(&ctx, sample, state, &decision));
+            state = decision.next_state;
+        }
+        assert_eq!(actual, expected);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn transient_load_fixture_replay_produces_the_derived_boost_entry_and_exit_sequence() {
+        // Derived by inspecting every sample (see this test group's own doc
+        // comment): samples 0-3 stay below both entry thresholds; sample 4
+        // (28.26% CPU, ~17000 m°C/s rise) satisfies both, entering `Boost`;
+        // samples 5-8 have `cpu > 10%` (the exit low-load threshold), so
+        // `Boost`'s dwell counter resets to 0 every time (`HighLoad`);
+        // samples 9-10 finally drop below 10% CPU with APU temperature
+        // below the 65 °C exit ceiling, incrementing dwell to 1 then 2;
+        // sample 11 is the third consecutive qualifying sample (dwell
+        // reaches the configured `exit_valid_samples = 3`) with the minimum
+        // 5s boost duration already long satisfied, so it exits back to
+        // `Responsive`; sample 12 then stays `Responsive` (cooling further,
+        // no rise).
+        use crate::policy::{
+            BoostDwellResetReason, CpuEntryTrigger, Decision, DurationRequirement, DwellOutcome,
+            DwellProgress, ExitTemperatureStatus, PolicyInput, PolicyState, Reason,
+            RiseEntryTrigger, WriteDisposition,
+        };
+
+        let text = include_str!("../tests/fixtures/trace-v1/transient-load.jsonl");
+        let samples = decoded_samples(text);
+        assert_eq!(samples.len(), 13);
+        let ctx = samples[0].context.clone();
+        let config = observe_policy_config();
+        let actual = computed_decisions(text, config.clone());
+
+        let boost_started_at = samples[4].monotonic_ns;
+        let boost_started_at =
+            crate::telemetry::MonotonicTime::new(std::time::Duration::from_nanos(boost_started_at));
+        let enter_cpu_threshold = config.enter_cpu_percent();
+        let enter_rise_threshold = config.enter_apu_rise_millidegrees_per_second();
+        let exit_cpu_threshold = config.exit_cpu_percent();
+        let exit_apu_below_millidegrees = i64::from(config.exit_apu_below_c().get()) * 1_000;
+        let minimum_boost = config.minimum_boost();
+        let required_dwell = config.exit_valid_samples();
+
+        let mut expected = Vec::new();
+        let mut state = PolicyState::initial();
+
+        // Samples 0-3: remain responsive (below both thresholds, or missing).
+        for sample in &samples[0..4] {
+            let decision = Decision {
+                next_state: PolicyState::Responsive,
+                disposition: WriteDisposition::DesiredProfile("responsive".to_owned()),
+                reason: Reason::RemainingResponsive,
+            };
+            expected.push(expected_from(&ctx, sample, state, &decision));
+            state = decision.next_state;
+        }
+
+        // Sample 4: entering boost, both signals trigger.
+        {
+            let sample = &samples[4];
+            let input = PolicyInput::from_trace_sample(sample).expect("valid sample");
+            let decision = Decision {
+                next_state: PolicyState::Boost {
+                    boost_started_at,
+                    low_load_dwell_samples: 0,
+                },
+                disposition: WriteDisposition::DesiredProfile("boost".to_owned()),
+                reason: Reason::EnteringBoost {
+                    cpu_triggered: Some(CpuEntryTrigger {
+                        measured: input.aggregate_cpu_percent().expect("cpu present"),
+                        threshold: enter_cpu_threshold,
+                    }),
+                    rise_triggered: Some(RiseEntryTrigger {
+                        measured_delta_millidegrees: input
+                            .apu_rise()
+                            .expect("rise present")
+                            .delta_millidegrees(),
+                        measured_elapsed_nanos: input
+                            .apu_rise()
+                            .expect("rise present")
+                            .elapsed_nanos(),
+                        threshold_millidegrees_per_second: enter_rise_threshold,
+                    }),
+                },
+            };
+            expected.push(expected_from(&ctx, sample, state, &decision));
+            state = decision.next_state;
+        }
+
+        // Samples 5-8: remaining boost, dwell reset via HighLoad every time.
+        for sample in &samples[5..9] {
+            let input = PolicyInput::from_trace_sample(sample).expect("valid sample");
+            let elapsed = input
+                .timestamp()
+                .get()
+                .saturating_sub(boost_started_at.get());
+            let duration = DurationRequirement {
+                elapsed,
+                required: minimum_boost,
+                satisfied: elapsed >= minimum_boost,
+            };
+            let measured_cpu = input.aggregate_cpu_percent().expect("cpu present");
+            let measured_temp = input.apu_temperature().expect("temp present").get();
+            let temperature = if measured_temp < exit_apu_below_millidegrees {
+                ExitTemperatureStatus::BelowCeiling {
+                    measured_millidegrees: measured_temp,
+                    ceiling_millidegrees: exit_apu_below_millidegrees,
+                }
+            } else {
+                ExitTemperatureStatus::AtOrAboveCeiling {
+                    measured_millidegrees: measured_temp,
+                    ceiling_millidegrees: exit_apu_below_millidegrees,
+                }
+            };
+            let decision = Decision {
+                next_state: PolicyState::Boost {
+                    boost_started_at,
+                    low_load_dwell_samples: 0,
+                },
+                disposition: WriteDisposition::DesiredProfile("boost".to_owned()),
+                reason: Reason::RemainingBoost {
+                    boost_started_at,
+                    duration,
+                    dwell: DwellProgress {
+                        samples: 0,
+                        required: required_dwell,
+                        satisfied: false,
+                    },
+                    temperature,
+                    dwell_outcome: DwellOutcome::Reset(BoostDwellResetReason::HighLoad {
+                        measured: measured_cpu,
+                        threshold: exit_cpu_threshold,
+                    }),
+                },
+            };
+            expected.push(expected_from(&ctx, sample, state, &decision));
+            state = decision.next_state;
+        }
+
+        // Samples 9-10: low load and cool, dwell increments to 1 then 2.
+        let mut dwell = 0_u32;
+        for sample in &samples[9..11] {
+            let input = PolicyInput::from_trace_sample(sample).expect("valid sample");
+            let elapsed = input
+                .timestamp()
+                .get()
+                .saturating_sub(boost_started_at.get());
+            let duration = DurationRequirement {
+                elapsed,
+                required: minimum_boost,
+                satisfied: elapsed >= minimum_boost,
+            };
+            let measured_temp = input.apu_temperature().expect("temp present").get();
+            dwell += 1;
+            let decision = Decision {
+                next_state: PolicyState::Boost {
+                    boost_started_at,
+                    low_load_dwell_samples: dwell,
+                },
+                disposition: WriteDisposition::DesiredProfile("boost".to_owned()),
+                reason: Reason::RemainingBoost {
+                    boost_started_at,
+                    duration,
+                    dwell: DwellProgress {
+                        samples: dwell,
+                        required: required_dwell,
+                        satisfied: dwell >= required_dwell,
+                    },
+                    temperature: ExitTemperatureStatus::BelowCeiling {
+                        measured_millidegrees: measured_temp,
+                        ceiling_millidegrees: exit_apu_below_millidegrees,
+                    },
+                    dwell_outcome: DwellOutcome::Incremented,
+                },
+            };
+            expected.push(expected_from(&ctx, sample, state, &decision));
+            state = decision.next_state;
+        }
+        assert_eq!(dwell, 2, "sanity: two low-load-and-cool samples");
+
+        // Sample 11: the third consecutive qualifying sample -- exits.
+        {
+            let sample = &samples[11];
+            let input = PolicyInput::from_trace_sample(sample).expect("valid sample");
+            let elapsed = input
+                .timestamp()
+                .get()
+                .saturating_sub(boost_started_at.get());
+            let measured_temp = input.apu_temperature().expect("temp present").get();
+            let decision = Decision {
+                next_state: PolicyState::Responsive,
+                disposition: WriteDisposition::DesiredProfile("responsive".to_owned()),
+                reason: Reason::ExitingBoost {
+                    duration: DurationRequirement {
+                        elapsed,
+                        required: minimum_boost,
+                        satisfied: true,
+                    },
+                    dwell: DwellProgress {
+                        samples: 3,
+                        required: required_dwell,
+                        satisfied: true,
+                    },
+                    measured_temperature_millidegrees: measured_temp,
+                    ceiling_millidegrees: exit_apu_below_millidegrees,
+                },
+            };
+            expected.push(expected_from(&ctx, sample, state, &decision));
+            state = decision.next_state;
+        }
+
+        // Sample 12: back to an ordinary remaining-responsive tick.
+        {
+            let sample = &samples[12];
+            let decision = Decision {
+                next_state: PolicyState::Responsive,
+                disposition: WriteDisposition::DesiredProfile("responsive".to_owned()),
+                reason: Reason::RemainingResponsive,
+            };
+            expected.push(expected_from(&ctx, sample, state, &decision));
+        }
+
+        assert_eq!(actual, expected);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn sustained_load_fixture_replay_never_exits_boost_within_the_capture_window() {
+        // Derived by inspecting every sample: samples 0-3 stay below both
+        // entry thresholds; sample 4 (100% CPU) satisfies the CPU entry
+        // criterion alone (its rise, ~3000 m°C/s, stays just below the
+        // 4000 m°C/s threshold); samples 5-11 hold `cpu` at 99.87-100%
+        // (always `> 10%`), so dwell resets via `HighLoad` every time;
+        // samples 12-13 finally drop to ~4.7% CPU with APU temperature well
+        // below the 65 °C ceiling, incrementing dwell to 1 then 2 -- one
+        // short of the configured `exit_valid_samples = 3`, so the fixture
+        // ends still boosting, matching `PROVENANCE.md`'s own note that
+        // "the capture window ends before the system returns fully to its
+        // idle baseline."
+        use crate::policy::{
+            BoostDwellResetReason, CpuEntryTrigger, Decision, DurationRequirement, DwellOutcome,
+            DwellProgress, ExitTemperatureStatus, PolicyInput, PolicyState, Reason,
+            WriteDisposition,
+        };
+
+        let text = include_str!("../tests/fixtures/trace-v1/sustained-load.jsonl");
+        let samples = decoded_samples(text);
+        assert_eq!(samples.len(), 14);
+        let ctx = samples[0].context.clone();
+        let config = observe_policy_config();
+        let actual = computed_decisions(text, config.clone());
+
+        let boost_started_at = samples[4].monotonic_ns;
+        let boost_started_at =
+            crate::telemetry::MonotonicTime::new(std::time::Duration::from_nanos(boost_started_at));
+        let enter_cpu_threshold = config.enter_cpu_percent();
+        let exit_cpu_threshold = config.exit_cpu_percent();
+        let exit_apu_below_millidegrees = i64::from(config.exit_apu_below_c().get()) * 1_000;
+        let minimum_boost = config.minimum_boost();
+        let required_dwell = config.exit_valid_samples();
+
+        let mut expected = Vec::new();
+        let mut state = PolicyState::initial();
+
+        for sample in &samples[0..4] {
+            let decision = Decision {
+                next_state: PolicyState::Responsive,
+                disposition: WriteDisposition::DesiredProfile("responsive".to_owned()),
+                reason: Reason::RemainingResponsive,
+            };
+            expected.push(expected_from(&ctx, sample, state, &decision));
+            state = decision.next_state;
+        }
+
+        // Sample 4: entering boost on CPU alone (rise stays below threshold).
+        {
+            let sample = &samples[4];
+            let input = PolicyInput::from_trace_sample(sample).expect("valid sample");
+            let decision = Decision {
+                next_state: PolicyState::Boost {
+                    boost_started_at,
+                    low_load_dwell_samples: 0,
+                },
+                disposition: WriteDisposition::DesiredProfile("boost".to_owned()),
+                reason: Reason::EnteringBoost {
+                    cpu_triggered: Some(CpuEntryTrigger {
+                        measured: input.aggregate_cpu_percent().expect("cpu present"),
+                        threshold: enter_cpu_threshold,
+                    }),
+                    rise_triggered: None,
+                },
+            };
+            expected.push(expected_from(&ctx, sample, state, &decision));
+            state = decision.next_state;
+        }
+
+        // Samples 5-11: remaining boost, dwell reset via HighLoad every time.
+        for sample in &samples[5..12] {
+            let input = PolicyInput::from_trace_sample(sample).expect("valid sample");
+            let elapsed = input
+                .timestamp()
+                .get()
+                .saturating_sub(boost_started_at.get());
+            let duration = DurationRequirement {
+                elapsed,
+                required: minimum_boost,
+                satisfied: elapsed >= minimum_boost,
+            };
+            let measured_cpu = input.aggregate_cpu_percent().expect("cpu present");
+            let measured_temp = input.apu_temperature().expect("temp present").get();
+            let temperature = if measured_temp < exit_apu_below_millidegrees {
+                ExitTemperatureStatus::BelowCeiling {
+                    measured_millidegrees: measured_temp,
+                    ceiling_millidegrees: exit_apu_below_millidegrees,
+                }
+            } else {
+                ExitTemperatureStatus::AtOrAboveCeiling {
+                    measured_millidegrees: measured_temp,
+                    ceiling_millidegrees: exit_apu_below_millidegrees,
+                }
+            };
+            let decision = Decision {
+                next_state: PolicyState::Boost {
+                    boost_started_at,
+                    low_load_dwell_samples: 0,
+                },
+                disposition: WriteDisposition::DesiredProfile("boost".to_owned()),
+                reason: Reason::RemainingBoost {
+                    boost_started_at,
+                    duration,
+                    dwell: DwellProgress {
+                        samples: 0,
+                        required: required_dwell,
+                        satisfied: false,
+                    },
+                    temperature,
+                    dwell_outcome: DwellOutcome::Reset(BoostDwellResetReason::HighLoad {
+                        measured: measured_cpu,
+                        threshold: exit_cpu_threshold,
+                    }),
+                },
+            };
+            expected.push(expected_from(&ctx, sample, state, &decision));
+            state = decision.next_state;
+        }
+
+        // Samples 12-13: low load and cool, dwell increments to 1 then 2 --
+        // one short of exiting.
+        let mut dwell = 0_u32;
+        for sample in &samples[12..14] {
+            let input = PolicyInput::from_trace_sample(sample).expect("valid sample");
+            let elapsed = input
+                .timestamp()
+                .get()
+                .saturating_sub(boost_started_at.get());
+            let duration = DurationRequirement {
+                elapsed,
+                required: minimum_boost,
+                satisfied: elapsed >= minimum_boost,
+            };
+            let measured_temp = input.apu_temperature().expect("temp present").get();
+            dwell += 1;
+            let decision = Decision {
+                next_state: PolicyState::Boost {
+                    boost_started_at,
+                    low_load_dwell_samples: dwell,
+                },
+                disposition: WriteDisposition::DesiredProfile("boost".to_owned()),
+                reason: Reason::RemainingBoost {
+                    boost_started_at,
+                    duration,
+                    dwell: DwellProgress {
+                        samples: dwell,
+                        required: required_dwell,
+                        satisfied: dwell >= required_dwell,
+                    },
+                    temperature: ExitTemperatureStatus::BelowCeiling {
+                        measured_millidegrees: measured_temp,
+                        ceiling_millidegrees: exit_apu_below_millidegrees,
+                    },
+                    dwell_outcome: DwellOutcome::Incremented,
+                },
+            };
+            expected.push(expected_from(&ctx, sample, state, &decision));
+            state = decision.next_state;
+        }
+        assert_eq!(dwell, 2, "sanity: fixture ends one sample short of exit");
+        let _ = state;
+
+        assert_eq!(actual, expected);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn synthetic_invalid_telemetry_recovery_fixture_exercises_every_degraded_transition() {
+        // Synthetic (never a live capture -- see this fixture's own
+        // `PROVENANCE.md` entry): 8 hand-authored samples exercising
+        // `EnteringDegraded`, `RemainingDegraded` (both the reset-on-invalid
+        // and progressed-on-valid outcomes), and `RecoveringFromDegraded`
+        // through replay -- none of which appear in any live Phase 3
+        // capture.
+        use crate::policy::{
+            Decision, DegradedRecoveryOutcome, PolicyState, PreviousPolicyState, Reason,
+            RecoveryProgress, WriteDisposition,
+        };
+
+        let text =
+            include_str!("../tests/fixtures/trace-v1/synthetic-invalid-telemetry-recovery.jsonl");
+        let samples = decoded_samples(text);
+        assert_eq!(samples.len(), 8);
+        let ctx = samples[0].context.clone();
+        let config = observe_policy_config();
+        let actual = computed_decisions(text, config.clone());
+        let required = config.recovery_valid_samples();
+
+        let mut expected = Vec::new();
+        let mut state = PolicyState::initial();
+
+        // Samples 0-1: ordinary valid, low-load ticks.
+        for sample in &samples[0..2] {
+            let decision = Decision {
+                next_state: PolicyState::Responsive,
+                disposition: WriteDisposition::DesiredProfile("responsive".to_owned()),
+                reason: Reason::RemainingResponsive,
+            };
+            expected.push(expected_from(&ctx, sample, state, &decision));
+            state = decision.next_state;
+        }
+
+        // Sample 2: invalid -- enters degraded.
+        {
+            let sample = &samples[2];
+            let decision = Decision {
+                next_state: PolicyState::Degraded {
+                    consecutive_valid_samples: 0,
+                    previous: PreviousPolicyState::Responsive,
+                },
+                disposition: WriteDisposition::NoWrite,
+                reason: Reason::EnteringDegraded {
+                    issue_count: 1,
+                    previous: PreviousPolicyState::Responsive,
+                },
+            };
+            expected.push(expected_from(&ctx, sample, state, &decision));
+            state = decision.next_state;
+        }
+
+        // Sample 3: invalid again -- remains degraded, counter reset.
+        {
+            let sample = &samples[3];
+            let decision = Decision {
+                next_state: PolicyState::Degraded {
+                    consecutive_valid_samples: 0,
+                    previous: PreviousPolicyState::Responsive,
+                },
+                disposition: WriteDisposition::NoWrite,
+                reason: Reason::RemainingDegraded {
+                    previous: PreviousPolicyState::Responsive,
+                    progress: RecoveryProgress {
+                        consecutive_valid_samples: 0,
+                        required,
+                        satisfied: false,
+                    },
+                    outcome: DegradedRecoveryOutcome::Reset { issue_count: 1 },
+                },
+            };
+            expected.push(expected_from(&ctx, sample, state, &decision));
+            state = decision.next_state;
+        }
+
+        // Samples 4-5: valid -- remain degraded, counter progresses to 1, 2.
+        for (index, sample) in samples[4..6].iter().enumerate() {
+            let count = u32::try_from(index).expect("small index") + 1;
+            let decision = Decision {
+                next_state: PolicyState::Degraded {
+                    consecutive_valid_samples: count,
+                    previous: PreviousPolicyState::Responsive,
+                },
+                disposition: WriteDisposition::NoWrite,
+                reason: Reason::RemainingDegraded {
+                    previous: PreviousPolicyState::Responsive,
+                    progress: RecoveryProgress {
+                        consecutive_valid_samples: count,
+                        required,
+                        satisfied: false,
+                    },
+                    outcome: DegradedRecoveryOutcome::Progressed,
+                },
+            };
+            expected.push(expected_from(&ctx, sample, state, &decision));
+            state = decision.next_state;
+        }
+
+        // Sample 6: valid -- the third consecutive valid sample recovers.
+        {
+            let sample = &samples[6];
+            let decision = Decision {
+                next_state: PolicyState::Responsive,
+                disposition: WriteDisposition::DesiredProfile("responsive".to_owned()),
+                reason: Reason::RecoveringFromDegraded {
+                    consecutive_valid_samples: 3,
+                    required,
+                    previous: PreviousPolicyState::Responsive,
+                },
+            };
+            expected.push(expected_from(&ctx, sample, state, &decision));
+            state = decision.next_state;
+        }
+
+        // Sample 7: back to an ordinary remaining-responsive tick.
+        {
+            let sample = &samples[7];
+            let decision = Decision {
+                next_state: PolicyState::Responsive,
+                disposition: WriteDisposition::DesiredProfile("responsive".to_owned()),
+                reason: Reason::RemainingResponsive,
+            };
+            expected.push(expected_from(&ctx, sample, state, &decision));
+        }
+
+        assert_eq!(actual, expected);
     }
 }

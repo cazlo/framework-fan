@@ -1041,12 +1041,14 @@ fn graceful_stop<P: TickPlanner, H: ModeHooks<P>>(
 
 pub mod observe {
     use super::{
-        ConfigReloadReader, DaemonError, DaemonOutcome, LogSink, ModeHooks, ProfilePolicy,
-        SampleEpoch, SignalSource, StopAction, TelemetrySource, TickPlanner, TraceContext, Write,
-        run_loop,
+        ConfigReloadReader, Configuration, DaemonError, DaemonOutcome, LogEvent, LogSink,
+        ModeHooks, ProfilePolicy, SampleEpoch, SignalSource, StopAction, TelemetrySource,
+        TickPlanner, TraceContext, Write, run_loop,
     };
     use crate::action::observe::ObservePlanner;
+    use crate::status::ExitCode;
     use crate::watch::{Cancellation, ScheduleClock, Sleeper};
+    use std::io;
 
     struct ObserveHooks;
 
@@ -1107,6 +1109,702 @@ pub mod observe {
             log,
             sink,
         )
+    }
+
+    // -------------------------------------------------------------------
+    // Phase 4 Slice 4.8: the `framework-fand --observe` binary's testable
+    // CLI seam, and the production adapters it wires into `run_daemon`
+    // above. This section imports neither `crate::ec` nor
+    // `crate::transaction` (`grep`-confirmed, mirroring
+    // `crate::record`/`crate::action::observe`'s own established
+    // "structurally write-free" proof): [`run_cli`]/[`run_production_cli`]
+    // construct only an [`ObservePlanner`] and call this module's own
+    // [`run_daemon`], so the mode restriction below (refusing to run
+    // without `--observe`) is not what keeps this path write-free -- the
+    // *type* it constructs is. A future Slice 4.9 mutating arm will live
+    // beside this one, generic over `crate::action::mutating::MutatingPlanner`,
+    // but is deliberately absent here so this file's own import list stays
+    // the structural proof.
+    // -------------------------------------------------------------------
+
+    /// One line of human-readable text for one [`LogEvent`] (design §18).
+    ///
+    /// [`LogEvent::ProfileTransition`] reuses
+    /// [`crate::explain::explain_recorded_decision`] directly -- the exact
+    /// [`crate::explain::Explanation`]/`Display` path `framework-fanctl
+    /// explain` and replay presentation already use (design §18: "A single
+    /// `explain` presentation path should format both live and replayed
+    /// policy decisions") -- rather than re-deriving a second decision
+    /// rendering here. Every other variant is rendered directly from its
+    /// own already-typed fields (`Debug` for the small closed enums this
+    /// module itself defines -- `ReadbackOutcomeLog`/`ShutdownReasonLog`/
+    /// `StopAction` -- which carry no unrelated system data, only this
+    /// module's own bounded types).
+    #[must_use]
+    pub fn render_log_event(event: &LogEvent) -> String {
+        match event {
+            LogEvent::PlatformVerified { platform } => format!(
+                "platform verified: {} {} (EC {})",
+                platform.sys_vendor, platform.product_name, platform.ec_build
+            ),
+            LogEvent::BaselineCaptureReference {
+                baseline_profile_name,
+            } => format!("baseline capture reference: {baseline_profile_name}"),
+            LogEvent::ThermalConfiguration {
+                current_profile_name,
+                proposed_profile_name,
+            } => format!(
+                "thermal configuration: {} -> {proposed_profile_name}",
+                current_profile_name.as_deref().unwrap_or("(none)")
+            ),
+            LogEvent::ProfileTransition(decision) => {
+                crate::explain::explain_recorded_decision(decision)
+                    .to_string()
+                    .trim_end_matches('\n')
+                    .to_owned()
+            }
+            LogEvent::ReadbackVerification {
+                profile_name,
+                outcome,
+            } => format!("readback verification: {profile_name}: {outcome:?}"),
+            LogEvent::Degraded { issue_count } => {
+                format!("degraded: telemetry invalid, {issue_count} issues")
+            }
+            LogEvent::Recovered => "recovered: telemetry valid again".to_owned(),
+            LogEvent::ConfigurationReloadSucceeded { digest } => {
+                format!("configuration reload succeeded: {digest}")
+            }
+            LogEvent::ConfigurationReloadFailed { detail } => {
+                format!("configuration reload failed: {detail}")
+            }
+            LogEvent::MutationLockLost => {
+                "mutation lock lost; suppressing further applies".to_owned()
+            }
+            LogEvent::GracefulShutdown { reason, action } => {
+                format!("graceful shutdown: {reason:?}: {action:?}")
+            }
+        }
+    }
+
+    /// A trace sink that either writes to a real, owner-only-created file
+    /// (`--record OUTPUT.jsonl` given) or discards every write (`--record`
+    /// absent -- design's own "logs still flow, but --record is optional"
+    /// decision for this slice, recorded in `docs/design.md` §16/17). An
+    /// ordinary, always-compiled, directly testable type -- unlike this
+    /// module's `#[cfg(not(test))]` production adapters below, discarding
+    /// bytes or writing to an already-open [`std::fs::File`] has no OS/
+    /// process-boundary seam to keep out of the default test build.
+    enum TraceSink {
+        File(std::fs::File),
+        Discard,
+    }
+
+    impl Write for TraceSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            match self {
+                Self::File(file) => file.write(buf),
+                Self::Discard => Ok(buf.len()),
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            match self {
+                Self::File(file) => file.flush(),
+                Self::Discard => Ok(()),
+            }
+        }
+    }
+
+    /// `pub(super)` rather than private: covered directly (mirroring
+    /// `record.rs`'s identically-shaped `record_open_error_code` golden
+    /// test) from this crate's single top-level `daemon::tests` module,
+    /// which sits as a sibling of this `observe` module rather than a
+    /// descendant of it -- Slice 4.8 coverage-gate follow-up
+    /// (2026-07-19).
+    pub(super) fn record_open_error_code(error: crate::record::RecordOpenError) -> ExitCode {
+        match error {
+            crate::record::RecordOpenError::AlreadyExists => ExitCode::PolicyRefusal,
+            crate::record::RecordOpenError::Io(io::ErrorKind::PermissionDenied) => {
+                ExitCode::Permission
+            }
+            crate::record::RecordOpenError::Io(_) => ExitCode::Transport,
+        }
+    }
+
+    /// Opens this run's trace sink: [`crate::record::open_record_output`]'s
+    /// owner-only, refuse-to-overwrite semantics when `--record` names a
+    /// path (the exact opener `framework-fanctl record` already uses, cited
+    /// and reused rather than re-implemented), or [`TraceSink::Discard`]
+    /// when `--record` was absent.
+    fn open_sink(record_path: Option<&str>) -> Result<TraceSink, (ExitCode, String)> {
+        match record_path {
+            Some(path) => crate::record::open_record_output(std::path::Path::new(path))
+                .map(TraceSink::File)
+                .map_err(|error| {
+                    (
+                        record_open_error_code(error),
+                        format!("framework-fand: error\nerror: {error}\n"),
+                    )
+                }),
+            None => Ok(TraceSink::Discard),
+        }
+    }
+
+    fn construct_planner(
+        configuration: &Configuration,
+    ) -> Result<ObservePlanner, (ExitCode, String)> {
+        ObservePlanner::new(configuration).map_err(|error| {
+            (
+                ExitCode::InvalidConfigSemantics,
+                format!("framework-fand: error\nerror: {error}\n"),
+            )
+        })
+    }
+
+    /// `pub(super)`: see [`record_open_error_code`]'s identical rationale.
+    pub(super) fn io_error_code(error: &io::Error) -> ExitCode {
+        if error.kind() == io::ErrorKind::PermissionDenied {
+            ExitCode::Permission
+        } else {
+            ExitCode::Transport
+        }
+    }
+
+    /// Resolves this run's [`TraceContext`] and validated [`Configuration`]:
+    /// reads and validates configuration, then reads and matches platform
+    /// identity against [`crate::platform::SUPPORTED_PLATFORM`]. Mirrors
+    /// [`crate::record::resolve_context`]'s identical shape and ordering
+    /// (`src/record.rs`) -- not reused directly because that function's own
+    /// presentation text is hardcoded with the `record` subcommand's own
+    /// name and because it discards the validated [`Configuration`] after
+    /// computing its digest, whereas this binary also needs the
+    /// `Configuration` itself to construct an [`ObservePlanner`].
+    fn resolve_context<R>(
+        config_path: &str,
+        read_config: R,
+        policy: &ProfilePolicy,
+        read_identity: impl FnOnce() -> Result<
+            crate::platform::PlatformIdentity,
+            crate::host::IdentityError,
+        >,
+    ) -> Result<(TraceContext, Configuration), (ExitCode, String)>
+    where
+        R: FnOnce(&str) -> io::Result<String>,
+    {
+        let source = read_config(config_path).map_err(|error| {
+            (
+                io_error_code(&error),
+                format!("framework-fand: error\nerror: failed to read configuration: {error}\n"),
+            )
+        })?;
+        let document = crate::config::parse(&source).map_err(|error| {
+            (
+                ExitCode::InvalidConfigSyntax,
+                format!("framework-fand: error\nerror: invalid configuration syntax at {error}\n"),
+            )
+        })?;
+        let configuration = crate::config::validate(&document, policy).map_err(|errors| {
+            use std::fmt::Write as _;
+            let code = crate::config::semantic_error_code(&errors);
+            let mut text = String::from("framework-fand: error\nerror: invalid configuration:\n");
+            for violation in errors.violations() {
+                writeln!(text, "  - {violation}").expect("string write");
+            }
+            (code, text)
+        })?;
+        let digest = crate::trace::ConfigurationDigest::from_configuration(&configuration);
+        let identity = read_identity().map_err(|error| {
+            (
+                crate::status::exit_code(crate::status::identity_error_category(&error)),
+                format!("framework-fand: error\nerror: {error}\n"),
+            )
+        })?;
+        let fingerprint = crate::platform::SUPPORTED_PLATFORM
+            .match_identity(&identity)
+            .map_err(|mismatch| {
+                (
+                    ExitCode::Unsupported,
+                    format!("framework-fand: error\nerror: {mismatch}\n"),
+                )
+            })?;
+        Ok((
+            TraceContext {
+                platform: crate::trace::TracePlatformFingerprint::from(&fingerprint),
+                configuration_digest: digest,
+            },
+            configuration,
+        ))
+    }
+
+    /// `pub(super)`: see [`record_open_error_code`]'s identical rationale.
+    /// Also lets a direct test reach the `LockAcquire` arm, which is
+    /// unreachable through this module's own `run_daemon` (see the arm's
+    /// own comment below) and so can only be exercised as a direct call.
+    pub(super) fn daemon_error_code(error: &DaemonError) -> ExitCode {
+        match error {
+            DaemonError::Schedule(_) | DaemonError::Conversion(_) | DaemonError::Encode(_) => {
+                ExitCode::Verification
+            }
+            // `LockAcquire` is unreachable through this module's own
+            // `run_daemon` (observe mode never acquires a mutation lock --
+            // this module has no `crate::lock` import), but `DaemonError`
+            // is shared with `mutating::run_daemon`, so this match must
+            // stay exhaustive; it maps to the same `Transport` code as an
+            // ordinary telemetry/sink transport failure.
+            DaemonError::TelemetrySource(_)
+            | DaemonError::Sink(_)
+            | DaemonError::LockAcquire(_) => ExitCode::Transport,
+        }
+    }
+
+    /// `pub(super)`: see [`record_open_error_code`]'s identical rationale.
+    pub(super) fn write_text_or_exit(
+        output: &mut impl Write,
+        text: &str,
+        code: ExitCode,
+    ) -> ExitCode {
+        match output.write_all(text.as_bytes()) {
+            Ok(()) => code,
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::Success,
+            Err(_) => ExitCode::Presentation,
+        }
+    }
+
+    fn usage_error(output: &mut impl Write) -> ExitCode {
+        write_text_or_exit(
+            output,
+            "usage: framework-fand --config FILE --observe --foreground [--record OUTPUT.jsonl]\n",
+            ExitCode::Usage,
+        )
+    }
+
+    const MODE_REFUSAL_TEXT: &str = "framework-fand: error\nerror: mutating mode is not implemented in this slice; pass --observe\n";
+
+    struct ObserveArguments {
+        config_path: String,
+        observe: bool,
+        foreground: bool,
+        record_path: Option<String>,
+    }
+
+    /// Parses `--config FILE --observe --foreground [--record OUTPUT.jsonl]`
+    /// in any flag order (design §16). Returns `None` for any unrecognized
+    /// token, a flag missing its value, or a missing `--config`.
+    fn parse_observe_arguments<S: AsRef<str>>(arguments: &[S]) -> Option<ObserveArguments> {
+        let mut config_path = None;
+        let mut observe = false;
+        let mut foreground = false;
+        let mut record_path = None;
+        let mut iterator = arguments.iter();
+        while let Some(token) = iterator.next() {
+            match token.as_ref() {
+                "--config" => config_path = Some(iterator.next()?.as_ref().to_owned()),
+                "--observe" => observe = true,
+                "--foreground" => foreground = true,
+                "--record" => record_path = Some(iterator.next()?.as_ref().to_owned()),
+                _ => return None,
+            }
+        }
+        Some(ObserveArguments {
+            config_path: config_path?,
+            observe,
+            foreground,
+            record_path,
+        })
+    }
+
+    /// Validates `--config FILE --observe --foreground [--record OUTPUT.jsonl]`
+    /// and orchestrates the observe-mode runtime through fully injected
+    /// seams (mirroring every other subcommand's `run_cli`/`run_production_cli`
+    /// split established by `crate::record`/`crate::replay`/`crate::watch`).
+    ///
+    /// **Mode restriction (Phase 4 Slice 4.8):** this binary refuses to run
+    /// without `--observe` -- mutating mode is Slice 4.9's own job -- with a
+    /// structured error and [`ExitCode::PolicyRefusal`], distinct from an
+    /// ordinary [`ExitCode::Usage`] flag error. `--foreground` is the only
+    /// supported mode and its absence is an ordinary usage error. Both
+    /// checks happen before configuration is even read, so every injected
+    /// seam is provably untouched on a refused invocation (see this
+    /// module's own `run_never_touched_cli`-based tests).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_cli<A, S, R>(
+        arguments: A,
+        read_config: R,
+        policy: &ProfilePolicy,
+        read_identity: impl FnOnce() -> Result<
+            crate::platform::PlatformIdentity,
+            crate::host::IdentityError,
+        >,
+        telemetry: &mut impl TelemetrySource,
+        clock: &mut impl ScheduleClock,
+        sleeper: &mut impl Sleeper,
+        cancellation: &mut impl Cancellation,
+        signals: &mut impl SignalSource,
+        reload_reader: &mut impl ConfigReloadReader,
+        log: &mut impl LogSink,
+        output: &mut impl Write,
+    ) -> ExitCode
+    where
+        A: IntoIterator<Item = S>,
+        S: AsRef<str>,
+        R: FnOnce(&str) -> io::Result<String>,
+    {
+        let arguments: Vec<S> = arguments.into_iter().collect();
+        let Some(parsed) = parse_observe_arguments(&arguments) else {
+            return usage_error(output);
+        };
+        if !parsed.foreground {
+            return usage_error(output);
+        }
+        if !parsed.observe {
+            return write_text_or_exit(output, MODE_REFUSAL_TEXT, ExitCode::PolicyRefusal);
+        }
+        let (context, configuration) =
+            match resolve_context(&parsed.config_path, read_config, policy, read_identity) {
+                Ok(value) => value,
+                Err((code, message)) => return write_text_or_exit(output, &message, code),
+            };
+        let mut planner = match construct_planner(&configuration) {
+            Ok(planner) => planner,
+            Err((code, message)) => return write_text_or_exit(output, &message, code),
+        };
+        let mut sink = match open_sink(parsed.record_path.as_deref()) {
+            Ok(sink) => sink,
+            Err((code, message)) => return write_text_or_exit(output, &message, code),
+        };
+        match run_daemon(
+            context,
+            &mut planner,
+            policy,
+            telemetry,
+            clock,
+            sleeper,
+            cancellation,
+            signals,
+            reload_reader,
+            log,
+            &mut sink,
+        ) {
+            Ok(DaemonOutcome::Cancelled) => {
+                write_text_or_exit(output, "framework-fand: cancelled\n", ExitCode::Success)
+            }
+            Ok(DaemonOutcome::Terminated) => {
+                write_text_or_exit(output, "framework-fand: terminated\n", ExitCode::Success)
+            }
+            Err(error) => write_text_or_exit(
+                output,
+                &format!("framework-fand: error\nerror: {error}\n"),
+                daemon_error_code(&error),
+            ),
+        }
+    }
+
+    /// Opens the identical read-only hwmon/proc/power-supply root chain
+    /// [`crate::record::LiveRecordSource::open`] (`src/record.rs`,
+    /// `#[cfg(not(test))]`) uses, duplicated here rather than widened into a
+    /// shared crate-visible helper: this codebase already independently
+    /// duplicates this exact chain twice (`crate::watch::LiveWatchSource::open`
+    /// and `crate::record::LiveRecordSource::open`), each with its own
+    /// small `LiveOpenError` shape, so a third small duplication follows
+    /// the already-established precedent rather than introducing a new
+    /// shared abstraction for three call sites whose real difference is
+    /// each caller's own result type
+    /// (`crate::record::TraceConversionError` there, this module's
+    /// [`TelemetrySourceError`] here).
+    #[cfg(not(test))]
+    struct LiveDaemonTelemetrySource {
+        hwmon: crate::host::SecureRoot,
+        device: crate::hwmon::HwmonDevice,
+        proc_root: crate::host::SecureRoot,
+        power_root: crate::host::SecureRoot,
+        sampler: crate::sampler::TelemetrySampler<ProductionTelemetryClock>,
+    }
+
+    #[cfg(not(test))]
+    impl LiveDaemonTelemetrySource {
+        fn open() -> Result<Self, LiveOpenError> {
+            let (hwmon, device) =
+                crate::hwmon::discover_default_cros_ec().map_err(|error| LiveOpenError {
+                    code: crate::status::exit_code(crate::status::hwmon_error_category(&error)),
+                    message: format!("cannot open read-only hwmon telemetry: {error}"),
+                })?;
+            let proc_root = crate::host::SecureRoot::open("/proc")
+                .map_err(|error| LiveOpenError::from_io(&error))?;
+            let mut power_root = crate::host::SecureRoot::open("/sys/class/power_supply")
+                .map_err(|error| LiveOpenError::from_io(&error))?;
+            power_root
+                .allow_canonical_target("/sys/devices")
+                .map_err(|error| LiveOpenError::from_io(&error))?;
+            Ok(Self {
+                hwmon,
+                device,
+                proc_root,
+                power_root,
+                sampler: crate::sampler::TelemetrySampler::new(ProductionTelemetryClock::new()),
+            })
+        }
+    }
+
+    #[cfg(not(test))]
+    impl TelemetrySource for LiveDaemonTelemetrySource {
+        fn sample(
+            &mut self,
+            epoch: SampleEpoch,
+        ) -> Result<super::TelemetrySample, super::TelemetrySourceError> {
+            let mut observer = crate::sampler::FilesystemObserver::new(
+                &self.hwmon,
+                &self.device,
+                &self.proc_root,
+                &self.power_root,
+            );
+            // Infallible in practice, mirroring `crate::record::LiveRecordSource`:
+            // every component read that can fail becomes a classified
+            // `TelemetryIssue`/invalid sample inside `TelemetrySampler::sample`
+            // itself, never an `Err` here. `TelemetrySourceError` remains a
+            // real, typed seam (exercised by this module's fakes) for a
+            // future source that genuinely can hard-fail.
+            Ok(self.sampler.sample(&mut observer, epoch).sample)
+        }
+    }
+
+    #[cfg(not(test))]
+    struct LiveOpenError {
+        code: ExitCode,
+        message: String,
+    }
+
+    #[cfg(not(test))]
+    impl LiveOpenError {
+        fn from_io(error: &io::Error) -> Self {
+            Self {
+                code: if error.kind() == io::ErrorKind::PermissionDenied {
+                    ExitCode::Permission
+                } else {
+                    ExitCode::Transport
+                },
+                message: format!("cannot open read-only telemetry root: {error}"),
+            }
+        }
+    }
+
+    #[cfg(not(test))]
+    impl std::fmt::Display for LiveOpenError {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str(&self.message)
+        }
+    }
+
+    #[cfg(not(test))]
+    struct ProductionTelemetryClock {
+        origin: std::time::Instant,
+    }
+
+    #[cfg(not(test))]
+    impl ProductionTelemetryClock {
+        fn new() -> Self {
+            Self {
+                origin: std::time::Instant::now(),
+            }
+        }
+    }
+
+    #[cfg(not(test))]
+    impl crate::sampler::MonotonicClock for ProductionTelemetryClock {
+        fn now(&mut self) -> crate::telemetry::MonotonicTime {
+            crate::telemetry::MonotonicTime::new(self.origin.elapsed())
+        }
+    }
+
+    /// Duplicated verbatim from `crate::record`/`crate::watch`'s own
+    /// identical `ProductionScheduleClock` (each module keeps its own copy;
+    /// see this module's top-of-file doc comment on duplicated scheduler
+    /// arithmetic for the established precedent this follows).
+    #[cfg(not(test))]
+    struct ProductionScheduleClock {
+        origin: std::time::Instant,
+    }
+
+    #[cfg(not(test))]
+    impl ProductionScheduleClock {
+        fn new() -> Self {
+            Self {
+                origin: std::time::Instant::now(),
+            }
+        }
+    }
+
+    #[cfg(not(test))]
+    impl ScheduleClock for ProductionScheduleClock {
+        fn now(&mut self) -> Result<crate::telemetry::MonotonicTime, crate::watch::ScheduleError> {
+            Ok(crate::telemetry::MonotonicTime::new(self.origin.elapsed()))
+        }
+    }
+
+    #[cfg(not(test))]
+    struct ProductionSleeper {
+        origin: std::time::Instant,
+    }
+
+    #[cfg(not(test))]
+    impl Sleeper for ProductionSleeper {
+        fn sleep_until(
+            &mut self,
+            deadline: crate::telemetry::MonotonicTime,
+        ) -> Result<crate::watch::SleepOutcome, crate::watch::ScheduleError> {
+            let now = self.origin.elapsed();
+            if let Some(remaining) = deadline.get().checked_sub(now) {
+                std::thread::sleep(remaining);
+            }
+            Ok(crate::watch::SleepOutcome::Slept)
+        }
+    }
+
+    #[cfg(not(test))]
+    struct ProcessCancellation;
+
+    #[cfg(not(test))]
+    impl Cancellation for ProcessCancellation {
+        fn is_cancelled(&mut self) -> bool {
+            false
+        }
+    }
+
+    /// Production-readiness gap, honestly recorded (Phase 4 Slice 4.8):
+    /// this seam never observes a real `SIGTERM`/`SIGHUP` -- real signal
+    /// handling would need `unsafe` FFI or a new dependency, both outside
+    /// this slice's scope (see `AGENTS.md`'s dependency/unsafe discipline).
+    /// This mirrors [`crate::record`]/[`crate::watch`]'s own identical
+    /// `ProcessCancellation` precedent (`is_cancelled` always returns
+    /// `false` in production there too): the graceful `Signal::Terminate`/
+    /// `Signal::ReloadConfig` paths stay fully fake-tested in this module's
+    /// own test suite, and a real deployment instead relies on the
+    /// process's default signal disposition. This is still safe: every
+    /// trace record is flushed synchronously as its own complete line
+    /// (`write_record`/`emit`, this module's top-of-file doc comment,
+    /// "Bounded buffering"), so a `timeout(1) ... framework-fand` run
+    /// terminated by `SIGTERM` still leaves a valid, replayable trace
+    /// prefix -- the same property `crate::record`'s own module doc
+    /// comment already documents for `record`'s identical gap.
+    #[cfg(not(test))]
+    struct NoSignalSource;
+
+    #[cfg(not(test))]
+    impl SignalSource for NoSignalSource {
+        fn poll(&mut self) -> Option<super::Signal> {
+            None
+        }
+    }
+
+    /// Never actually invoked in production: [`NoSignalSource::poll`] never
+    /// returns `Some(Signal::ReloadConfig)`, so [`run_loop`]'s reload branch
+    /// is unreachable through this binary today. Kept as a real, typed seam
+    /// (rather than `unreachable!()` inline in `run_daemon`'s call site) so
+    /// a future slice can supply a real `SIGHUP` reader without changing
+    /// this function's signature.
+    #[cfg(not(test))]
+    struct NoReloadReader;
+
+    #[cfg(not(test))]
+    impl ConfigReloadReader for NoReloadReader {
+        fn read(&mut self) -> io::Result<String> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+    }
+
+    #[cfg(not(test))]
+    struct StderrLogSink;
+
+    #[cfg(not(test))]
+    impl LogSink for StderrLogSink {
+        fn log(&mut self, event: LogEvent) {
+            eprintln!("{}", render_log_event(&event));
+        }
+    }
+
+    /// Production, observe-only `framework-fand` adapter. Opens only
+    /// read-only `/proc`, power-supply sysfs, and the established
+    /// read-only cros-EC hwmon tree to sample telemetry (via
+    /// [`LiveDaemonTelemetrySource`]), plus the caller-named configuration
+    /// and (optional) `--record` output paths; it never opens
+    /// `/dev/cros_ec` and constructs only an [`ObservePlanner`], so it
+    /// cannot issue an EC `SET`/`AUTO_FAN_CTRL` command (see this module's
+    /// own "structurally write-free" doc note above).
+    #[cfg(not(test))]
+    pub fn run_production_cli<A, S>(arguments: A, output: &mut impl Write) -> ExitCode
+    where
+        A: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let arguments: Vec<S> = arguments.into_iter().collect();
+        let Some(parsed) = parse_observe_arguments(&arguments) else {
+            return usage_error(output);
+        };
+        if !parsed.foreground {
+            return usage_error(output);
+        }
+        if !parsed.observe {
+            return write_text_or_exit(output, MODE_REFUSAL_TEXT, ExitCode::PolicyRefusal);
+        }
+        let policy = crate::platform::direct_apu_profile_policy();
+        let (context, configuration) = match resolve_context(
+            &parsed.config_path,
+            |path: &str| std::fs::read_to_string(path),
+            &policy,
+            crate::host::read_default_platform_identity,
+        ) {
+            Ok(value) => value,
+            Err((code, message)) => return write_text_or_exit(output, &message, code),
+        };
+        let mut planner = match construct_planner(&configuration) {
+            Ok(planner) => planner,
+            Err((code, message)) => return write_text_or_exit(output, &message, code),
+        };
+        let mut sink = match open_sink(parsed.record_path.as_deref()) {
+            Ok(sink) => sink,
+            Err((code, message)) => return write_text_or_exit(output, &message, code),
+        };
+        let mut telemetry = match LiveDaemonTelemetrySource::open() {
+            Ok(source) => source,
+            Err(error) => {
+                return write_text_or_exit(
+                    output,
+                    &format!("framework-fand: error\nerror: {error}\n"),
+                    error.code,
+                );
+            }
+        };
+        let mut clock = ProductionScheduleClock::new();
+        let mut sleeper = ProductionSleeper {
+            origin: clock.origin,
+        };
+        let mut cancellation = ProcessCancellation;
+        let mut signals = NoSignalSource;
+        let mut reload_reader = NoReloadReader;
+        let mut log = StderrLogSink;
+        match run_daemon(
+            context,
+            &mut planner,
+            &policy,
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload_reader,
+            &mut log,
+            &mut sink,
+        ) {
+            Ok(DaemonOutcome::Cancelled) => {
+                write_text_or_exit(output, "framework-fand: cancelled\n", ExitCode::Success)
+            }
+            Ok(DaemonOutcome::Terminated) => {
+                write_text_or_exit(output, "framework-fand: terminated\n", ExitCode::Success)
+            }
+            Err(error) => write_text_or_exit(
+                output,
+                &format!("framework-fand: error\nerror: {error}\n"),
+                daemon_error_code(&error),
+            ),
+        }
     }
 }
 
@@ -1295,6 +1993,7 @@ mod tests {
     use crate::platform::direct_apu_profile_policy;
     use crate::replay::NullDecisionConsumer;
     use crate::sampler::{EpochValue, PowerState, RawObservation, convert_observation};
+    use crate::status::ExitCode;
     use crate::thermal::{Celsius, SensorIndex};
     use crate::trace::{
         ConfigurationDigest, TraceCpuUtilization, TracePlatformFingerprint, TraceValidity,
@@ -2435,6 +3134,353 @@ mod tests {
             &mut sink,
         );
         assert_eq!(outcome, Err(DaemonError::Sink(io::ErrorKind::Other)));
+    }
+
+    // ---- observe::run_cli (Phase 4 Slice 4.8: the framework-fand binary's
+    // testable CLI seam) --------------------------------------------------
+
+    fn identity() -> crate::platform::PlatformIdentity {
+        crate::platform::PlatformIdentity {
+            sys_vendor: "Framework".into(),
+            product_name: "Laptop 13 (AMD Ryzen 7040Series)".into(),
+            product_version: "A7".into(),
+            board_vendor: "Framework".into(),
+            board_name: "FRANMDCP07".into(),
+            board_version: "A7".into(),
+            bios_vendor: "INSYDE Corp.".into(),
+            bios_version: "03.20".into(),
+            ec_version: crate::platform::EcVersion::new("e0a4f2".into(), 10, "raw report".into()),
+        }
+    }
+
+    fn mismatched_identity() -> crate::platform::PlatformIdentity {
+        let mut value = identity();
+        value.sys_vendor = "Other".into();
+        value
+    }
+
+    struct NeverTelemetrySource;
+    impl TelemetrySource for NeverTelemetrySource {
+        fn sample(&mut self, _: SampleEpoch) -> Result<TelemetrySample, TelemetrySourceError> {
+            panic!("telemetry must not be sampled before mode/usage validation succeeds")
+        }
+    }
+    struct NeverScheduleClock;
+    impl ScheduleClock for NeverScheduleClock {
+        fn now(&mut self) -> Result<MonotonicTime, ScheduleError> {
+            panic!("clock must not be read before mode/usage validation succeeds")
+        }
+    }
+    struct NeverSleeper;
+    impl Sleeper for NeverSleeper {
+        fn sleep_until(&mut self, _: MonotonicTime) -> Result<SleepOutcome, ScheduleError> {
+            panic!("sleeper must not be used before mode/usage validation succeeds")
+        }
+    }
+    struct NeverCancellation;
+    impl Cancellation for NeverCancellation {
+        fn is_cancelled(&mut self) -> bool {
+            panic!("cancellation must not be polled before mode/usage validation succeeds")
+        }
+    }
+    struct NeverSignalSource;
+    impl SignalSource for NeverSignalSource {
+        fn poll(&mut self) -> Option<Signal> {
+            panic!("signals must not be polled before mode/usage validation succeeds")
+        }
+    }
+    struct NeverConfigReloadReader;
+    impl ConfigReloadReader for NeverConfigReloadReader {
+        fn read(&mut self) -> io::Result<String> {
+            panic!("reload reader must not be used before mode/usage validation succeeds")
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_never_touched_cli(arguments: &[&str]) -> ExitCode {
+        observe::run_cli(
+            arguments.to_vec(),
+            |path: &str| std::fs::read_to_string(path),
+            &policy(),
+            || Ok(identity()),
+            &mut NeverTelemetrySource,
+            &mut NeverScheduleClock,
+            &mut NeverSleeper,
+            &mut NeverCancellation,
+            &mut NeverSignalSource,
+            &mut NeverConfigReloadReader,
+            &mut RecordingLogSink::default(),
+            &mut Vec::new(),
+        )
+    }
+
+    #[test]
+    fn observe_cli_rejects_missing_config_flag_as_a_usage_error() {
+        let code = run_never_touched_cli(&["--observe", "--foreground"]);
+        assert_eq!(code, ExitCode::Usage);
+    }
+
+    #[test]
+    fn observe_cli_rejects_an_unknown_flag_as_a_usage_error() {
+        let code =
+            run_never_touched_cli(&["--config", "cfg.toml", "--observe", "--foreground", "--wat"]);
+        assert_eq!(code, ExitCode::Usage);
+    }
+
+    #[test]
+    fn observe_cli_requires_foreground_and_reports_a_usage_error_when_absent() {
+        let code = run_never_touched_cli(&["--config", "cfg.toml", "--observe"]);
+        assert_eq!(code, ExitCode::Usage);
+    }
+
+    #[test]
+    fn observe_cli_refuses_non_observe_mode_with_a_distinct_exit_code_and_touches_no_seam() {
+        // Mutating mode is Slice 4.9's; this slice's binary refuses it with
+        // a structured, distinct-from-usage exit code, and every seam is a
+        // panics-if-called fake -- proving the refusal happens before any
+        // daemon logic (telemetry, clock, signals, ...) ever runs.
+        let code = run_never_touched_cli(&["--config", "cfg.toml", "--foreground"]);
+        assert_eq!(code, ExitCode::PolicyRefusal);
+        assert_ne!(code, ExitCode::Usage);
+    }
+
+    #[test]
+    fn observe_cli_maps_invalid_configuration_syntax_to_the_expected_exit_code() {
+        let mut output = Vec::new();
+        let code = observe::run_cli(
+            ["--config", "cfg.toml", "--observe", "--foreground"],
+            |_: &str| Ok("not valid toml [[[".to_owned()),
+            &policy(),
+            || Ok(identity()),
+            &mut NeverTelemetrySource,
+            &mut NeverScheduleClock,
+            &mut NeverSleeper,
+            &mut NeverCancellation,
+            &mut NeverSignalSource,
+            &mut NeverConfigReloadReader,
+            &mut RecordingLogSink::default(),
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::InvalidConfigSyntax);
+    }
+
+    #[test]
+    fn observe_cli_rejects_a_configuration_with_no_policy_table() {
+        let mut output = Vec::new();
+        let code = observe::run_cli(
+            ["--config", "cfg.toml", "--observe", "--foreground"],
+            |_: &str| Ok(config_source_without_policy()),
+            &policy(),
+            || Ok(identity()),
+            &mut NeverTelemetrySource,
+            &mut NeverScheduleClock,
+            &mut NeverSleeper,
+            &mut NeverCancellation,
+            &mut NeverSignalSource,
+            &mut NeverConfigReloadReader,
+            &mut RecordingLogSink::default(),
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::InvalidConfigSemantics);
+    }
+
+    #[test]
+    fn observe_cli_maps_a_platform_mismatch_to_unsupported() {
+        let mut output = Vec::new();
+        let code = observe::run_cli(
+            ["--config", "cfg.toml", "--observe", "--foreground"],
+            |_: &str| Ok(config_source(None)),
+            &policy(),
+            || Ok(mismatched_identity()),
+            &mut NeverTelemetrySource,
+            &mut NeverScheduleClock,
+            &mut NeverSleeper,
+            &mut NeverCancellation,
+            &mut NeverSignalSource,
+            &mut NeverConfigReloadReader,
+            &mut RecordingLogSink::default(),
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::Unsupported);
+    }
+
+    #[test]
+    fn observe_cli_runs_to_cancellation_without_record_and_still_logs() {
+        let mut log = RecordingLogSink::default();
+        let mut output = Vec::new();
+        let code = observe::run_cli(
+            ["--config", "cfg.toml", "--observe", "--foreground"],
+            |_: &str| Ok(config_source(None)),
+            &policy(),
+            || Ok(identity()),
+            &mut FakeTelemetrySource::new(Vec::new()),
+            &mut FakeScheduleClock::new([0]),
+            &mut FakeSleeper::default(),
+            &mut FakeCancellation::new([true]),
+            &mut FakeSignalSource::new([None]),
+            &mut FakeConfigReloadReader::new([]),
+            &mut log,
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::Success);
+        // No --record was given; the trace sink is discarded, but logs still
+        // flow (design's own "logs still flow" requirement for this slice).
+        assert!(
+            log.events
+                .iter()
+                .any(|event| matches!(event, LogEvent::PlatformVerified { .. }))
+        );
+    }
+
+    #[test]
+    fn observe_cli_with_record_creates_an_owner_only_trace_file_with_content() {
+        let sequence = NEXT_DAEMON_CLI_FIXTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "framework-fan-daemon-cli-{}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).expect("fixture directory");
+        let output_path = dir.join("trace.jsonl");
+        let output_arg = output_path.to_str().expect("utf8 path").to_owned();
+
+        let mut output = Vec::new();
+        let code = observe::run_cli(
+            [
+                "--config",
+                "cfg.toml",
+                "--observe",
+                "--foreground",
+                "--record",
+                &output_arg,
+            ],
+            |_: &str| Ok(config_source(None)),
+            &policy(),
+            || Ok(identity()),
+            &mut FakeTelemetrySource::new(Vec::new()),
+            &mut FakeScheduleClock::new([0]),
+            &mut FakeSleeper::default(),
+            &mut FakeCancellation::new([true]),
+            &mut FakeSignalSource::new([None]),
+            &mut FakeConfigReloadReader::new([]),
+            &mut RecordingLogSink::default(),
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::Success);
+        let bytes = std::fs::read(&output_path).expect("trace file created");
+        let records = decode(&bytes);
+        assert!(matches!(records.first(), Some(TraceRecord::Metadata(_))));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&output_path)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        std::fs::remove_file(&output_path).ok();
+        std::fs::remove_dir(&dir).ok();
+    }
+
+    #[test]
+    fn observe_cli_with_record_refuses_to_overwrite_an_existing_destination() {
+        let sequence = NEXT_DAEMON_CLI_FIXTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "framework-fan-daemon-cli-{}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).expect("fixture directory");
+        let output_path = dir.join("trace.jsonl");
+        std::fs::write(&output_path, b"existing").expect("pre-existing file");
+        let output_arg = output_path.to_str().expect("utf8 path").to_owned();
+
+        let mut output = Vec::new();
+        let code = observe::run_cli(
+            [
+                "--config",
+                "cfg.toml",
+                "--observe",
+                "--foreground",
+                "--record",
+                &output_arg,
+            ],
+            |_: &str| Ok(config_source(None)),
+            &policy(),
+            || Ok(identity()),
+            &mut NeverTelemetrySource,
+            &mut NeverScheduleClock,
+            &mut NeverSleeper,
+            &mut NeverCancellation,
+            &mut NeverSignalSource,
+            &mut NeverConfigReloadReader,
+            &mut RecordingLogSink::default(),
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::PolicyRefusal);
+        std::fs::remove_file(&output_path).ok();
+        std::fs::remove_dir(&dir).ok();
+    }
+
+    static NEXT_DAEMON_CLI_FIXTURE: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    // ---- render_log_event: shared human-text log formatter ---------------
+
+    #[test]
+    fn render_log_event_reuses_the_shared_explain_formatter_for_profile_transitions() {
+        let trace_decision = crate::trace::TraceDecision {
+            context: context_for(&configuration(None)),
+            monotonic_ns: 5_000_000_000,
+            previous_state: "responsive".to_owned(),
+            next_state: "boost".to_owned(),
+            desired_profile: "boost".to_owned(),
+            reason: "entering boost (cpu 40% >= threshold 20%; rise not triggered)".to_owned(),
+        };
+        let rendered =
+            observe::render_log_event(&LogEvent::ProfileTransition(trace_decision.clone()));
+        let expected = crate::explain::explain_recorded_decision(&trace_decision)
+            .to_string()
+            .trim_end_matches('\n')
+            .to_owned();
+        assert_eq!(rendered, expected);
+    }
+
+    #[test]
+    fn render_log_event_covers_every_variant_with_nonempty_text() {
+        let events = [
+            LogEvent::PlatformVerified {
+                platform: platform_fingerprint(),
+            },
+            LogEvent::BaselineCaptureReference {
+                baseline_profile_name: "responsive".to_owned(),
+            },
+            LogEvent::ThermalConfiguration {
+                current_profile_name: None,
+                proposed_profile_name: "boost".to_owned(),
+            },
+            LogEvent::ReadbackVerification {
+                profile_name: "boost".to_owned(),
+                outcome: ReadbackOutcomeLog::Applied,
+            },
+            LogEvent::Degraded { issue_count: 2 },
+            LogEvent::Recovered,
+            LogEvent::ConfigurationReloadSucceeded {
+                digest: "fnv1a64:0000000000000001".to_owned(),
+            },
+            LogEvent::ConfigurationReloadFailed {
+                detail: "bad config".to_owned(),
+            },
+            LogEvent::MutationLockLost,
+            LogEvent::GracefulShutdown {
+                reason: ShutdownReasonLog::Cancelled,
+                action: StopAction::ObserveWriteFree,
+            },
+        ];
+        for event in events {
+            let rendered = observe::render_log_event(&event);
+            assert!(!rendered.is_empty(), "{event:?}");
+            assert!(!rendered.contains('\0'), "{event:?}");
+        }
     }
 
     // ---- mutating mode --------------------------------------------------
@@ -3810,5 +4856,241 @@ mod tests {
         for (event, expected) in cases {
             assert_eq!(log_event_tag(&event), expected);
         }
+    }
+
+    // ---- Slice 4.8 coverage-gate follow-ups (2026-07-19): observe::run_cli's
+    // presentation/exit-code seams, mirroring record.rs's identically-shaped
+    // `record_open_error_code`/`io_error_code`/`daemon_error_code`/
+    // `write_text_or_exit` golden tests. `mod observe`'s four helpers were
+    // widened from private to `pub(super)` (see each fn's own doc comment)
+    // purely to let this direct style reach them from this crate's single
+    // top-level `tests` module, a sibling of `observe` rather than a
+    // descendant of it -- unlike record.rs, whose equivalents already sit at
+    // file-module scope alongside its own `mod tests`. -------------------
+
+    #[test]
+    fn record_open_error_code_maps_each_variant_to_the_expected_exit_code() {
+        assert_eq!(
+            observe::record_open_error_code(crate::record::RecordOpenError::AlreadyExists),
+            ExitCode::PolicyRefusal
+        );
+        assert_eq!(
+            observe::record_open_error_code(crate::record::RecordOpenError::Io(
+                io::ErrorKind::PermissionDenied
+            )),
+            ExitCode::Permission
+        );
+        assert_eq!(
+            observe::record_open_error_code(crate::record::RecordOpenError::Io(
+                io::ErrorKind::Other
+            )),
+            ExitCode::Transport
+        );
+    }
+
+    #[test]
+    fn io_error_code_maps_permission_denied_to_permission_and_everything_else_to_transport() {
+        assert_eq!(
+            observe::io_error_code(&io::Error::from(io::ErrorKind::PermissionDenied)),
+            ExitCode::Permission
+        );
+        assert_eq!(
+            observe::io_error_code(&io::Error::from(io::ErrorKind::NotFound)),
+            ExitCode::Transport
+        );
+    }
+
+    #[test]
+    fn daemon_error_code_maps_every_variant_to_the_expected_exit_code() {
+        assert_eq!(
+            observe::daemon_error_code(&DaemonError::Schedule(ScheduleError::ClockBackwards)),
+            ExitCode::Verification
+        );
+        assert_eq!(
+            observe::daemon_error_code(&DaemonError::TelemetrySource(io::ErrorKind::Other)),
+            ExitCode::Transport
+        );
+        assert_eq!(
+            observe::daemon_error_code(&DaemonError::Conversion(
+                TraceConversionError::TooManyIssues
+            )),
+            ExitCode::Verification
+        );
+        assert_eq!(
+            observe::daemon_error_code(&DaemonError::Sink(io::ErrorKind::BrokenPipe)),
+            ExitCode::Transport
+        );
+        assert_eq!(
+            observe::daemon_error_code(&DaemonError::Encode(TraceEncodeError::NonFiniteNumber)),
+            ExitCode::Verification
+        );
+        // `LockAcquire` is unreachable through this module's own `run_daemon`
+        // (see `daemon_error_code`'s own comment on the arm) -- a direct
+        // call is the only way to exercise it at all.
+        assert_eq!(
+            observe::daemon_error_code(&DaemonError::LockAcquire(crate::lock::LockError::Io(
+                io::ErrorKind::Other
+            ))),
+            ExitCode::Transport
+        );
+    }
+
+    /// A writer that always fails every write with a caller-chosen
+    /// [`io::ErrorKind`], mirroring `record.rs`'s own `ExactFailingWriter`
+    /// broken-pipe/failing-writer test pattern (distinct from this module's
+    /// own `FailingWriter`, which succeeds a fixed number of times before
+    /// failing with a single fixed kind).
+    struct ExactFailingWriter(io::ErrorKind);
+    impl Write for ExactFailingWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(self.0))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_text_or_exit_reports_broken_pipe_as_success_and_other_errors_as_presentation() {
+        assert_eq!(
+            observe::write_text_or_exit(
+                &mut ExactFailingWriter(io::ErrorKind::BrokenPipe),
+                "text",
+                ExitCode::Verification
+            ),
+            ExitCode::Success
+        );
+        assert_eq!(
+            observe::write_text_or_exit(
+                &mut ExactFailingWriter(io::ErrorKind::Other),
+                "text",
+                ExitCode::Verification
+            ),
+            ExitCode::Presentation
+        );
+        let mut buffer = Vec::new();
+        assert_eq!(
+            observe::write_text_or_exit(&mut buffer, "text", ExitCode::Verification),
+            ExitCode::Verification
+        );
+        assert_eq!(buffer, b"text");
+    }
+
+    #[test]
+    fn observe_cli_reports_broken_pipe_on_the_output_writer_as_a_clean_success() {
+        // Exercises the same `write_text_or_exit` BrokenPipe arm through a
+        // natural `run_cli` call whose output writer breaks, per record.rs's
+        // established direct-and-through-run_cli test convention. Empty
+        // arguments fail parsing immediately, so this never touches config,
+        // identity, or any daemon seam.
+        let code = observe::run_cli(
+            Vec::<&str>::new(),
+            |path: &str| std::fs::read_to_string(path),
+            &policy(),
+            || Ok(identity()),
+            &mut NeverTelemetrySource,
+            &mut NeverScheduleClock,
+            &mut NeverSleeper,
+            &mut NeverCancellation,
+            &mut NeverSignalSource,
+            &mut NeverConfigReloadReader,
+            &mut RecordingLogSink::default(),
+            &mut ExactFailingWriter(io::ErrorKind::BrokenPipe),
+        );
+        assert_eq!(code, ExitCode::Success);
+    }
+
+    #[test]
+    fn observe_cli_maps_a_semantic_configuration_violation_reached_via_resolve_context_to_invalid_config_semantics()
+     {
+        // Distinct from `observe_cli_rejects_a_configuration_with_no_policy_table`,
+        // which reaches the same `ExitCode::InvalidConfigSemantics` value
+        // through `construct_planner`'s own error branch instead: this
+        // fixture fails `crate::config::validate` itself (`exit_cpu_percent`
+        // not below `enter_cpu_percent`), exercising `resolve_context`'s own
+        // `semantic_error_code` call site.
+        let mut output = Vec::new();
+        let code = observe::run_cli(
+            ["--config", "cfg.toml", "--observe", "--foreground"],
+            |_: &str| Ok(invalid_semantic_source()),
+            &policy(),
+            || Ok(identity()),
+            &mut NeverTelemetrySource,
+            &mut NeverScheduleClock,
+            &mut NeverSleeper,
+            &mut NeverCancellation,
+            &mut NeverSignalSource,
+            &mut NeverConfigReloadReader,
+            &mut RecordingLogSink::default(),
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::InvalidConfigSemantics);
+    }
+
+    #[test]
+    fn observe_cli_maps_a_configuration_read_failure_to_permission_or_transport() {
+        let mut output = Vec::new();
+        let code = observe::run_cli(
+            ["--config", "cfg.toml", "--observe", "--foreground"],
+            |_: &str| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            &policy(),
+            || Ok(identity()),
+            &mut NeverTelemetrySource,
+            &mut NeverScheduleClock,
+            &mut NeverSleeper,
+            &mut NeverCancellation,
+            &mut NeverSignalSource,
+            &mut NeverConfigReloadReader,
+            &mut RecordingLogSink::default(),
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::Permission);
+
+        let mut output = Vec::new();
+        let code = observe::run_cli(
+            ["--config", "cfg.toml", "--observe", "--foreground"],
+            |_: &str| Err(io::Error::from(io::ErrorKind::NotFound)),
+            &policy(),
+            || Ok(identity()),
+            &mut NeverTelemetrySource,
+            &mut NeverScheduleClock,
+            &mut NeverSleeper,
+            &mut NeverCancellation,
+            &mut NeverSignalSource,
+            &mut NeverConfigReloadReader,
+            &mut RecordingLogSink::default(),
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::Transport);
+    }
+
+    #[test]
+    fn observe_cli_runs_to_termination_via_signal_and_reports_the_terminated_message() {
+        // Mirrors `observe_cli_runs_to_cancellation_without_record_and_still_logs`'s
+        // shape but drives the loop's `Signal::Terminate` checkpoint instead
+        // of the cancellation checkpoint, reaching `run_cli`'s own
+        // `DaemonOutcome::Terminated` presentation arm (distinct from the
+        // `Cancelled` arm the other test already covers).
+        let mut log = RecordingLogSink::default();
+        let mut output = Vec::new();
+        let code = observe::run_cli(
+            ["--config", "cfg.toml", "--observe", "--foreground"],
+            |_: &str| Ok(config_source(None)),
+            &policy(),
+            || Ok(identity()),
+            &mut FakeTelemetrySource::new(Vec::new()),
+            &mut FakeScheduleClock::new([0]),
+            &mut FakeSleeper::default(),
+            &mut FakeCancellation::new([false]),
+            &mut FakeSignalSource::new([Some(Signal::Terminate)]),
+            &mut FakeConfigReloadReader::new([]),
+            &mut log,
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::Success);
+        assert_eq!(
+            String::from_utf8(output).expect("utf8 output"),
+            "framework-fand: terminated\n"
+        );
     }
 }

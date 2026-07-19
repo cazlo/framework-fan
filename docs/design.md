@@ -602,9 +602,22 @@ framework-fanctl validate [--config FILE]
 Planned daemon options:
 
 ```text
-framework-fand --config FILE --observe --foreground
+framework-fand --config FILE --observe --foreground [--record OUTPUT.jsonl]
 framework-fand --config FILE --foreground
 ```
+
+`--record OUTPUT.jsonl` (an amendment made during Phase 4 Slice 4.8's
+implementation, recorded in `docs/impl-log/phase-4-policy-daemon.md`'s
+Slice 4.8 completion evidence, mirroring Slice 4.1's `boost_profile`
+amendment precedent) is optional for `framework-fand --observe`: for
+threshold review the trace matters most, so recording is recommended but
+never required. When given, it reuses `framework-fanctl record`'s own
+`OUTPUT.jsonl` owner-only, refuse-to-overwrite opener; when absent, no trace
+sink is written at all, but structured logs (design §18) still flow to
+stderr regardless. `framework-fand`'s mutating (non-`--observe`) mode is
+Slice 4.9's own job and is not implemented by Slice 4.8; the binary refuses
+to run without `--observe` with a structured, distinct exit code rather
+than silently falling through to a not-yet-implemented write path.
 
 Machine-readable output uses versioned schemas. Human-readable output shows
 temperatures in Celsius but includes raw Kelvin values in verbose/debug mode.

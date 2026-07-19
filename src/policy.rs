@@ -506,6 +506,34 @@ impl PolicyInput {
             apu_rise,
         })
     }
+
+    /// Builds an invalid [`PolicyInput`] directly from a timestamp and issue
+    /// count, with every measurement absent (Phase 4 Slice 4.8).
+    ///
+    /// [`crate::replay::PolicyDecisionConsumer`] uses this when
+    /// [`Self::from_trace_sample`] itself fails (a recorded raw value is not
+    /// a valid domain value -- see [`PolicyInputConversionError`]):
+    /// adjudicated rule, a conversion failure is treated as an invalid
+    /// sample fed to the reducer, not skipped or panicked on. This
+    /// constructor exists because that adjudicated rule needs a
+    /// [`PolicyInput`] built from strictly less information than either
+    /// fallible conversion constructor requires (no `TraceSample`/
+    /// `TelemetrySample` to read measurements from, only the timestamp a
+    /// failed conversion still has -- `monotonic_ns` is always available on
+    /// a `TraceSample` even when its other fields do not convert) --
+    /// [`Self::from_trace_sample`] cannot be reused for this because it
+    /// requires an already-valid source sample as input, which is exactly
+    /// what does not exist in this situation.
+    #[must_use]
+    pub const fn invalid(timestamp: MonotonicTime, issue_count: u32) -> Self {
+        Self {
+            timestamp,
+            validity: PolicyValidity::Invalid { issue_count },
+            aggregate_cpu_percent: None,
+            apu_temperature: None,
+            apu_rise: None,
+        }
+    }
 }
 
 /// State retained across [`step`] calls before this sample was degraded,
@@ -2108,6 +2136,18 @@ mod tests {
         sample.temperatures_millicelsius = None;
         sample.apu_rise = None;
         let input = PolicyInput::from_trace_sample(&sample).expect("still convertible");
+        assert_eq!(input.aggregate_cpu_percent(), None);
+        assert_eq!(input.apu_temperature(), None);
+        assert_eq!(input.apu_rise(), None);
+    }
+
+    // ---- PolicyInput::invalid (Phase 4 Slice 4.8: replay's conversion-failure rule) ----
+
+    #[test]
+    fn invalid_constructs_a_policy_input_with_no_measurements() {
+        let input = PolicyInput::invalid(seconds(5), 3);
+        assert_eq!(input.timestamp(), seconds(5));
+        assert_eq!(input.validity(), PolicyValidity::Invalid { issue_count: 3 });
         assert_eq!(input.aggregate_cpu_percent(), None);
         assert_eq!(input.apu_temperature(), None);
         assert_eq!(input.apu_rise(), None);

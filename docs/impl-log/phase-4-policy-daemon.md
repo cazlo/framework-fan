@@ -2360,20 +2360,512 @@ Parent broad gate and mutation (2026-07-19, orchestrator-run):
 
 ## Slice 4.8: observe-only daemon and replay review
 
-- [ ] Implement `framework-fand --config FILE --observe --foreground` so the
+- [x] Implement `framework-fand --config FILE --observe --foreground` so the
   mode cannot issue SET or AUTO_FAN_CTRL by construction.
-- [ ] Replay all sanitized Phase 3 fixtures through the finalized reducer.
+- [x] Replay all sanitized Phase 3 fixtures through the finalized reducer.
 - [ ] Assert exact transitions/reasons for idle, transient, sustained load,
-  AC/battery, suspend/resume, invalid telemetry, and recovery.
+  AC/battery, suspend/resume, invalid telemetry, and recovery. Partially
+  satisfied by the implementation half: idle/transient/sustained-load,
+  invalid telemetry, and recovery are exactly asserted (see completion
+  evidence below); AC/battery and suspend/resume remain genuinely open
+  (Drew's captures still deferred, and `PolicyInput` has no power-state
+  field for a synthetic fixture to exercise) -- left unchecked rather than
+  claiming the box complete.
 - [ ] Run foreground observe mode on representative real workloads using only a
-  reviewed read-only command.
+  reviewed read-only command. Orchestrator/Drew-owned (live run); not
+  performed by this implementation half.
 - [ ] Compare proposed switching frequency, time in profile, thermal peaks, and
-  degraded behavior against expectations.
+  degraded behavior against expectations. Orchestrator/Drew-owned (needs live
+  evidence this implementation half did not gather); not performed. The
+  `summarize_replay` helper (`src/replay.rs`, see completion evidence) is
+  built as this comparison's input, not a substitute for it.
 - [ ] Record threshold changes as config/fixture updates with rationale; do not
-  hide tuning constants in code.
+  hide tuning constants in code. No threshold changes were made by this
+  implementation half (the candidate-default config was used as-is, one
+  adjudicated field decision recorded below) -- this box is about
+  post-review tuning, which needs the live-run comparison above first.
 - [ ] Review false-positive/oscillation and failure-mode evidence with Drew.
+  Drew-owned; not performed.
 
 Checkpoint: `feat: add observe-only policy daemon`
+
+Implementation-half completion evidence (2026-07-19):
+
+- **Scope:** this entry covers only the implementation half of Slice 4.8
+  (the observe daemon binary, reducer-backed replay, and fixture-replay
+  tests) -- the live-run, comparison-review, threshold-recording, and
+  Drew-review checklist items above remain the orchestrator's own separate
+  work, per the task's explicit split.
+
+- **1. Observe daemon binary
+  (`src/bin/framework-fand.rs`, `src/daemon.rs`'s `pub mod observe`):**
+  `framework-fand --config FILE --observe --foreground [--record OUTPUT.jsonl]`
+  is a thin binary (`src/bin/framework-fand.rs`) over a new
+  `daemon::observe::run_cli`/`run_production_cli` pair, mirroring every
+  other subcommand's established `run_cli` (fully seam-generic, tested)/
+  `run_production_cli` (`#[cfg(not(test))]`, concrete production adapters)
+  split (`crate::record`/`crate::replay`/`crate::watch`).
+  - **Mode restriction:** `run_cli` refuses to run without `--observe`
+    (`ExitCode::PolicyRefusal`, distinct from `ExitCode::Usage`) and without
+    `--foreground` (`ExitCode::Usage`), both checked before configuration is
+    even read. `observe_cli_refuses_non_observe_mode_with_a_distinct_exit_code_and_touches_no_seam`
+    proves this structurally: every injected seam (telemetry, clock,
+    sleeper, cancellation, signals, reload reader) is a panics-if-called
+    fake (`NeverTelemetrySource`/`NeverScheduleClock`/`NeverSleeper`/
+    `NeverCancellation`/`NeverSignalSource`/`NeverConfigReloadReader`), so
+    the test would panic, not just fail an assertion, if the refusal ever
+    let daemon logic run.
+  - **Structural write-freedom:** `run_cli`/`run_production_cli` construct
+    only a `crate::action::observe::ObservePlanner` and call this module's
+    own `run_daemon` (no executor type parameter, per that function's own
+    established signature) -- `grep`-confirmed no `crate::ec`/
+    `crate::transaction` import anywhere in the `observe` module (matching
+    `crate::record`'s identical established proof), recorded directly in
+    the module's own new top-of-file doc comment at the CLI section. The
+    4.9 mutating arm is deliberately absent from this binary so that
+    grep proof stays clean; Slice 4.9 will add it beside this one, generic
+    over `MutatingPlanner`, later.
+  - **`--record` optional (design §16 amendment, made in this change):**
+    `TraceSink` (`enum { File(std::fs::File), Discard }`, ordinary/always
+    compiled/directly tested -- not a `#[cfg(not(test))]` adapter, since
+    discarding bytes or writing to an already-open file has no OS/process
+    boundary to keep out of the test build) is `File` when `--record`
+    names a path (opened through `crate::record::open_record_output`'s
+    existing owner-only, refuse-to-overwrite opener, reused rather than
+    reimplemented) or `Discard` when `--record` is absent. Logs flow either
+    way: `observe_cli_runs_to_cancellation_without_record_and_still_logs`
+    proves `LogEvent::PlatformVerified` still reaches the injected
+    `LogSink` with no `--record` given.
+    `observe_cli_with_record_creates_an_owner_only_trace_file_with_content`/
+    `observe_cli_with_record_refuses_to_overwrite_an_existing_destination`
+    use real temporary directories (mirroring `record.rs`'s own
+    `OutputFixture` precedent) to prove the file is actually created with
+    mode `0600` and actually refuses to overwrite. `docs/design.md` §16 was
+    amended in this same change to add `[--record OUTPUT.jsonl]` and record
+    this rationale, mirroring Slice 4.1's `boost_profile` amendment
+    precedent.
+  - **Production adapters (`#[cfg(not(test))]`, compiled via clippy/MSRV,
+    never executed by this agent):**
+    - `LiveDaemonTelemetrySource` opens the identical read-only
+      hwmon/proc/power-supply root chain `crate::record::LiveRecordSource::open`
+      uses (`src/record.rs`), duplicated rather than shared: this codebase
+      already independently duplicates this exact chain twice
+      (`crate::watch::LiveWatchSource::open` and
+      `crate::record::LiveRecordSource::open`), each with its own small
+      `LiveOpenError` shape, so a third duplication follows the
+      already-established precedent (documented inline) rather than adding
+      a new shared abstraction for three call sites whose only real
+      difference is each caller's own result type. Its `TelemetrySource::sample`
+      is infallible in practice (every component-read failure becomes a
+      classified `TelemetryIssue`/invalid sample inside
+      `TelemetrySampler::sample` itself, mirroring `LiveRecordSource`'s
+      identical documented behavior), documented inline rather than
+      claimed untested.
+    - `ProductionScheduleClock`/`ProductionSleeper`/`ProcessCancellation`
+      are duplicated verbatim from `crate::record`/`crate::watch`'s own
+      identical structs, per this module's own established "duplicated
+      scheduler arithmetic" precedent (its own top-of-file doc comment).
+    - `NoSignalSource`/`NoReloadReader` are the honestly-recorded
+      production-readiness gap the task asked for: `NoSignalSource::poll`
+      always returns `None` (mirroring `ProcessCancellation`'s identical
+      "always returns `false`" precedent in `crate::record`/`crate::watch`)
+      -- real `SIGTERM`/`SIGHUP` handling would need `unsafe` FFI or a new
+      dependency, both outside this slice's scope per `AGENTS.md`'s
+      dependency/unsafe discipline. This is still safe: every trace record
+      is flushed synchronously as a complete line
+      (`write_record`/`emit`, this module's own pre-existing "Bounded
+      buffering" doc section), so a `timeout(1) ... framework-fand` run
+      terminated by `SIGTERM` still leaves a valid, replayable trace
+      prefix -- documented inline, mirroring `crate::record`'s identical
+      claim for its own `ProcessCancellation` gap. `NoReloadReader` is
+      correspondingly never invoked in production (no signal ever yields
+      `Signal::ReloadConfig`); kept as a real typed seam rather than
+      `unreachable!()` so a future slice can supply a real `SIGHUP` reader
+      without changing `run_daemon`'s signature.
+    - `StderrLogSink` calls a new, always-compiled, directly-tested
+      `observe::render_log_event(&LogEvent) -> String` for every event.
+      `LogEvent::ProfileTransition` reuses
+      `crate::explain::explain_recorded_decision` directly (design §18:
+      "A single `explain` presentation path should format both live and
+      replayed policy decisions") --
+      `render_log_event_reuses_the_shared_explain_formatter_for_profile_transitions`
+      proves the rendered text is exactly
+      `explain::explain_recorded_decision(..).to_string()` (trailing
+      newline trimmed). Every other variant renders from its own
+      already-typed fields;
+      `render_log_event_covers_every_variant_with_nonempty_text` proves
+      every `LogEvent` variant (including the mutating-only ones this
+      binary never constructs, for the match's own exhaustiveness) renders
+      nonempty text with no embedded NUL.
+  - **Reuse widened, not duplicated:** `crate::record::open_record_output`
+    is reused directly (already `pub`); this module's own
+    `record_open_error_code` is a small (4-line), independently duplicated
+    exit-code mapping, matching the established precedent that
+    `record.rs`/`replay.rs` each already keep their own private
+    `io_error_code` copy rather than sharing one.
+  - **Red:** new tests referencing `observe::run_cli`/`observe::render_log_event`
+    (neither existed yet) were added to `src/daemon.rs`'s existing flat
+    `mod tests`; `timeout 120s cargo test --lib daemon:: -- --nocapture`
+    failed to compile with `E0425`/`E0433` "cannot find function
+    `run_cli`/`render_log_event` in module `observe`" (plus one incidental
+    `E0428` duplicate-fixture-name and one missing `ExitCode` import, both
+    fixed before treating this as clean RED).
+  - **Green:** `timeout 180s cargo test --lib daemon:: -- --nocapture` (52
+    tests, all passing, up from the pre-slice count) after one test-design
+    fix (`observe_cli_with_record_refuses_to_overwrite_an_existing_destination`
+    initially reused a "panics if any seam is touched" helper whose fixed
+    `read_config` closure tried to read a literal nonexistent `cfg.toml`
+    path for real, producing `ExitCode::Transport` instead of the intended
+    `ExitCode::PolicyRefusal` -- rewritten to call `observe::run_cli`
+    directly with a working `read_config` fake).
+
+- **2. Mode restriction / structural proof:** covered above (Item 1); the
+  `--observe`/`--foreground` checks happen before `resolve_context` is ever
+  called, and the panics-if-touched fakes make the "no daemon logic ran"
+  claim a runtime-enforced property, not just documentation.
+
+- **3. Reducer-backed replay (`src/replay.rs`):**
+  `PolicyDecisionConsumer` (module placement: `replay.rs`, not `policy.rs`
+  -- chosen to keep dependencies acyclic and to keep `policy.rs`'s own
+  "no clock/file/replay awareness" purity narrative intact; `replay.rs`
+  already needs to know about `crate::policy`/`crate::config`/`crate::action`
+  for this wiring, while `policy.rs` importing `crate::replay` would be the
+  first replay-shaped dependency in the pure reducer module) implements
+  `DecisionConsumer` by converting each `TraceSample` via
+  `crate::policy::PolicyInput::from_trace_sample`, calling
+  `crate::policy::step` against its own tracked `PolicyState`, and mapping
+  the result through `crate::action::trace_decision` (reused directly, not
+  re-derived) into a `ComputedDecision` -- so a live daemon's
+  `TraceDecision` and this consumer's `ComputedDecision` for the same
+  `(previous_state, Decision)` pair render byte-identically (proven by
+  `policy_decision_consumer_reason_text_matches_action_trace_decision_for_the_same_facts`).
+  - **Conversion-failure rule (adjudicated, per the task's own worked
+    reasoning):** `PolicyInput::from_trace_sample` can fail on a recorded
+    raw value that is not a valid domain value. Neither skip-and-hide nor
+    panic-on-untrusted-input is acceptable; the adjudicated rule treats a
+    conversion failure exactly like an ordinary invalid sample -- fed to
+    the reducer as `PolicyValidity::Invalid` with `issue_count: 1`, built
+    directly from the sample's own always-present `monotonic_ns` via a new
+    `PolicyInput::invalid(timestamp, issue_count)` constructor added to
+    `policy.rs` (the only production addition to that module this slice
+    made). `1` is this rule's own choice (`PolicyInputConversionError`
+    itself carries no numeric field): each conversion failure names
+    exactly one untrustworthy field.
+    `policy_decision_consumer_treats_a_conversion_failure_as_one_invalid_issue`
+    proves this directly (an out-of-range recorded CPU percentage still
+    produces a decision, transitioning `Responsive -> Degraded`).
+  - **CLI wiring (`select_consumer`/`resolve_policy_config`,
+    `run_production_cli`):** `framework-fanctl replay INPUT.jsonl --config FILE`
+    uses `PolicyDecisionConsumer` when `--config` resolves (read + parse +
+    validate, the identical pipeline every other entry point uses) to a
+    `Configuration` with a `[policy]` table present; `NullDecisionConsumer`
+    otherwise (`--config` absent, unreadable, invalid, or valid-but-no-`[policy]`
+    -- design's own whole-item-optional `[policy]`, Slice 4.1). Digest
+    validation (`--config`/`--allow-alternate-config`) is unconditional and
+    unaffected by this choice -- `select_consumer` never duplicates that
+    logic, only chooses which consumer `run_cli`'s own existing digest-gated
+    flow is handed. Existing `run_cli` tests were re-run unmodified and
+    stayed green (its own generic `consumer` parameter, unchanged).
+  - **Red:** new tests referencing `PolicyDecisionConsumer`/`select_consumer`
+    (neither existed) were added to `src/replay.rs`'s `mod tests`;
+    `timeout 120s cargo test --lib replay:: -- --nocapture` failed to
+    compile with `E0433`/`E0425` "cannot find type/function
+    `PolicyDecisionConsumer`/`select_consumer`".
+  - **Green:** `timeout 120s cargo test --lib replay:: -- --nocapture` (65
+    tests at this checkpoint, all passing).
+
+- **4. Fixture replay tests (`src/replay.rs`'s new fixture-replay test
+  group; `tests/fixtures/policy/observe.toml`):**
+  - **Policy config fixture:** design §15's candidate-default numbers
+    (20.0% CPU enter / 4.0 °C/s enter-rise / 5s minimum boost / 10.0% CPU
+    exit / 65 °C exit-below / 3 exit-valid-samples), checked in at
+    `tests/fixtures/policy/observe.toml`. `recovery_valid_samples = 3`
+    (rather than design §15's own worked-example value of `2`) is this
+    fixture's own adjudicated starting hypothesis, documented in the file
+    itself and here: design §15 predates the `recovery_valid_samples`
+    field (added in Slice 4.5), so it has no candidate default of its own
+    for it; mirroring the sibling `exit_valid_samples` dwell counter's
+    value is the natural starting point, not a design requirement.
+  - **Exact derived sequences (arithmetic performed before writing any
+    assertion, recorded here as required):**
+    - `idle.jsonl` (11 samples): every sample's aggregate CPU is 4.39-5.45%
+      (always `< 20.0`), every recorded `apu_rise.delta_millidegrees` is 0
+      or -1000 over ~1s (never `>= 4000` m°C/s). No sample satisfies either
+      entry criterion -> all 11 decisions are `Responsive -> Responsive`,
+      `Reason::RemainingResponsive`, no transitions. Test:
+      `idle_fixture_replay_is_all_remaining_responsive_with_no_transitions`.
+    - `transient-load.jsonl` (13 samples): samples 0-3 (cpu 4.6-5.9%, rise
+      0-1000 m°C/s) satisfy neither criterion -> `RemainingResponsive`.
+      Sample 4 (`monotonic_ns` 16000134398, cpu 28.26% `>= 20.0`, rise
+      17000 m°C/s over ~1.000001465s `>= 4000` m°C/s) satisfies **both**
+      criteria -> `EnteringBoost` (both `cpu_triggered`/`rise_triggered`
+      `Some`), entering `Boost { boost_started_at: 16000134398ns,
+      low_load_dwell_samples: 0 }`. Samples 5-8 (`monotonic_ns` 18000136817,
+      20000136571, 23000141236, 25000144747; cpu 28.29-29.71%, always
+      `> 10.0` exit threshold) each reset the dwell counter via
+      `BoostDwellResetReason::HighLoad` (elapsed-since-boost-start crosses
+      the 5s minimum between sample 6 and 7: 4.000002173s then
+      7.000006838s, so `duration.satisfied` flips `false -> true` exactly
+      there, but `dwell.satisfied` stays `false` throughout since the
+      counter never leaves 0). Samples 9-10 (`monotonic_ns` 29000142511,
+      34000144777; cpu 4.59%/4.82% `<= 10.0`, APU temperature
+      60850/53850 m°C `< 65000` ceiling) increment dwell to 1 then 2.
+      Sample 11 (`monotonic_ns` 39000146250; cpu 4.88% low-load,
+      temperature 51850 m°C `< 65000`) is the third consecutive qualifying
+      sample -- dwell reaches 3 (`exit_valid_samples`) with duration
+      already long satisfied (23000011852ns elapsed) -> `ExitingBoost`,
+      returning to `Responsive`. Sample 12 (cpu 4.64%, rise -1000 m°C/s,
+      i.e. cooling) stays `RemainingResponsive`. Test:
+      `transient_load_fixture_replay_produces_the_derived_boost_entry_and_exit_sequence`.
+    - `sustained-load.jsonl` (14 samples): samples 0-3 stay below both
+      thresholds -> `RemainingResponsive`. Sample 4 (`monotonic_ns`
+      9000663118, cpu 100% `>= 20.0`; rise 3000 m°C/s over ~1.000561329s,
+      which stays **below** the 4000 m°C/s threshold) satisfies the CPU
+      criterion alone -> `EnteringBoost { cpu_triggered: Some(..),
+      rise_triggered: None }`, entering `Boost { boost_started_at:
+      9000663118ns, .. }`. Samples 5-11 (`monotonic_ns` 13001668537
+      through 63000103652; cpu 99.87-100%, always `> 10.0`) reset dwell to
+      0 via `HighLoad` every time (duration crosses its 5s minimum between
+      sample 5, 4001005419ns, and sample 6, 6000007286ns, but dwell never
+      leaves 0). Samples 12-13 (`monotonic_ns` 69000145063, 73000107281;
+      cpu 4.76%/4.69% low-load, temperature 61850/58850 m°C `< 65000`)
+      increment dwell to 1 then 2 -- **one short** of the configured
+      `exit_valid_samples = 3` -- so the fixture ends still in `Boost`,
+      matching `tests/fixtures/trace-v1/PROVENANCE.md`'s own note that
+      "the capture window ends before the system returns fully to its idle
+      baseline." Test:
+      `sustained_load_fixture_replay_never_exits_boost_within_the_capture_window`.
+    - `synthetic-invalid-telemetry-recovery.jsonl` (8 hand-authored
+      samples, new fixture -- see its own dedicated
+      `tests/fixtures/trace-v1/PROVENANCE.md` entry): samples 0-1 valid ->
+      `RemainingResponsive`; sample 2 invalid (one synthetic issue) ->
+      `EnteringDegraded { issue_count: 1, previous: Responsive }`; sample 3
+      invalid again -> `RemainingDegraded` with
+      `DegradedRecoveryOutcome::Reset { issue_count: 1 }` (counter back to
+      0); samples 4-5 valid -> `RemainingDegraded` with
+      `DegradedRecoveryOutcome::Progressed` (counter 1, then 2, both below
+      `recovery_valid_samples = 3`); sample 6 valid (the third consecutive
+      valid sample) -> `RecoveringFromDegraded { consecutive_valid_samples:
+      3, required: 3, previous: Responsive }`, landing in `Responsive`;
+      sample 7 valid, low-load -> ordinary `RemainingResponsive`. Test:
+      `synthetic_invalid_telemetry_recovery_fixture_exercises_every_degraded_transition`.
+  - **Assertion method (robustness note):** every expected `Decision` is
+    built as a real `crate::policy::Decision`/`Reason` struct literal (not
+    a hand-transcribed string), with `duration`/`temperature`/`dwell`
+    sub-fields computed **programmatically** from the same decoded
+    `TraceSample` the consumer itself observed (via
+    `PolicyInput::from_trace_sample` inside the test) rather than
+    re-typing multi-digit floating-point CPU percentages or nanosecond
+    timestamps by hand -- so a transcription slip cannot make the expected
+    and actual sides agree by accident; the whole per-fixture sequence is
+    compared with one `assert_eq!(actual, expected)` on
+    `Vec<ComputedDecision>` (`ComputedDecision` is `PartialEq, Eq`).
+  - **AC/battery synthetic fixture -- deliberately not authored (adjudicated,
+    per the task's own explicit instruction):** `PolicyInput` excludes
+    power/AC-battery state entirely (`crate::policy`'s own top-of-file doc
+    comment: design §14 has no power-conditioned threshold), so a synthetic
+    battery-transition fixture would exercise no reducer-relevant path --
+    it would only pretend coverage the reducer cannot use. Recorded
+    explicitly (here and in `tests/fixtures/trace-v1/PROVENANCE.md`'s
+    "Pending scenarios" section) rather than silently omitted: AC/battery
+    and suspend/resume scenario evidence remains open pending Drew's
+    deferred captures.
+  - **Red:** the fixture-replay tests reference only already-green
+    production symbols (`PolicyDecisionConsumer`, `crate::policy::step`,
+    `crate::action::trace_decision`), so their own "RED" was behavioral,
+    not a compile failure: each was written from the hand-derived
+    arithmetic above *before* running it, then run once. All four passed
+    on the first run, confirming the hand-derivation was correct (no
+    assertion had to be adjusted after the fact) -- honestly recorded as
+    such rather than claimed as a compile-error RED step this piece never
+    had.
+  - **Green:** `timeout 120s cargo test --lib replay:: -- --nocapture` (72
+    tests, up from 65).
+
+- **5. Sequence/oscillation summary helper (`src/replay.rs`):**
+  `ReplaySummary { decision_count, transition_count, proposal_count,
+  time_in_state_ns }` + `pub fn summarize_replay(&ReplayOutput) -> ReplaySummary`
+  (pure, no new schema -- explicitly not written to disk, per the task's
+  own "not part of the on-disk trace" instruction; `encode_replay_output`'s
+  existing versioned machine output is unchanged). `transition_count` counts
+  ticks whose `previous_state != next_state`; `proposal_count` counts a
+  *new* non-empty desired profile, deliberately mirroring
+  `crate::action::observe::ObservePlanner::plan`'s own idempotency rule
+  (a `WriteDisposition::NoWrite`/empty-`desired_profile` tick neither counts
+  nor resets the "last proposed" tracking, exactly like that planner);
+  `time_in_state_ns` sums consecutive-tick `monotonic_ns` deltas by
+  `next_state` label, in first-seen order (the final tick's own trailing
+  duration is not counted -- there is no next tick to measure it against).
+  A plain `Display` impl renders it for the review. Tests:
+  `summarize_replay_counts_transitions_time_in_state_and_proposals`,
+  `summarize_replay_ignores_recorded_facts_and_counts_only_computed_decisions`,
+  `replay_summary_display_is_human_readable`.
+
+- **Quality gates (whole slice, run after every piece above):**
+  `timeout 60s cargo fmt --all` (one reformat pass needed, then clean),
+  `timeout 240s cargo clippy --all-targets --all-features -- -D warnings`
+  clean after three fixes (a `match_same_arms` merge in
+  `daemon::observe::daemon_error_code`, a `needless_pass_by_value` fix on
+  the fixture tests' own `expected_from` helper, and `#[allow(clippy::too_many_lines)]`
+  on the three exhaustive fixture-sequence test functions -- each is a long,
+  flat, linear sequence of "build this sample's expected `Decision`" blocks
+  by design, matching this module's own established test-verbosity style
+  rather than a refactor-worthy control-flow problem), `timeout 300s cargo
+  test --all-targets --all-features` (778 hardware-independent tests, up
+  from 762 before this slice; both hardware integration tests remained
+  ignored and were not selected), and `timeout 120s cargo +1.85.0 check
+  --all-targets --all-features` all passed.
+
+- **Safety:** no real `/proc`, `/sys`, DMI, hwmon, power-supply path, or
+  `/dev/cros_ec` was opened by any test or by this agent (every
+  `#[cfg(not(test))]` production adapter was compiled -- via clippy and the
+  MSRV check -- but never executed, per the task's explicit restriction).
+  No ignored/hardware test ran; `tests/hardware_readonly.rs`/
+  `tests/hardware_write.rs` were not touched. No new Cargo dependency,
+  `unsafe` code, or binary was added (only the existing `framework-fand`
+  stub was wired). No git write command ran.
+  `docs/impl-log/prompts/phase-3-claude.md` was not touched.
+
+- **Not validated here (parent-owned):** coverage
+  (`cargo +nightly-2026-07-18 llvm-cov`) and any `make mutation-*` target
+  were deliberately not run, per the task's explicit instruction.
+
+- **Not yet satisfied / honest gaps:** AC/battery and suspend/resume
+  scenario evidence remains open (see above, both places). The live-run,
+  comparison-review, threshold-recording, and Drew-review checklist items
+  are entirely orchestrator/Drew-owned and were not attempted. Slice 4.9's
+  mutating daemon arm is not implemented (by design -- this slice's own
+  "keep the 4.9 arm absent now so the proof is clean" instruction).
+
+### Slice 4.8 addendum: coverage-gate follow-up (2026-07-19)
+
+The orchestrator's broad gate failed at 98.18% workspace lines against the
+98.2% floor after the implementation half above. This addendum is a
+bounded, test-only follow-up closing the specific gaps the gate named, plus
+one non-behavioral visibility change purely for testability. No production
+logic changed.
+
+- **`src/daemon.rs`, `observe::record_open_error_code`/`io_error_code`/
+  `daemon_error_code`/`write_text_or_exit`:** these four helpers were
+  widened from private to `pub(super)` (each fn's own doc comment records
+  why). This crate's single top-level `daemon::tests` module is a sibling
+  of `pub mod observe`, not a descendant of it, so it could not reach these
+  private helpers directly for a golden-value unit test the way
+  `record.rs`'s identically-shaped helpers already are (there, `mod tests`
+  is a descendant of the same file-root module the helpers live in). Added,
+  mirroring `record.rs`'s own tests exactly:
+  `record_open_error_code_maps_each_variant_to_the_expected_exit_code`,
+  `io_error_code_maps_permission_denied_to_permission_and_everything_else_to_transport`,
+  `daemon_error_code_maps_every_variant_to_the_expected_exit_code` (covers
+  every arm including `LockAcquire`, which the arm's own comment already
+  documents as unreachable through this module's own `run_daemon` -- a
+  direct call is the only way to exercise it at all),
+  `write_text_or_exit_reports_broken_pipe_as_success_and_other_errors_as_presentation`,
+  plus `observe_cli_reports_broken_pipe_on_the_output_writer_as_a_clean_success`
+  driving the same `BrokenPipe` arm through a natural `run_cli` call.
+- **`src/daemon.rs`, `resolve_context`'s config-error mapping:** the parse
+  and no-`[policy]`-table branches were already covered by the
+  implementation half's own `observe_cli_maps_invalid_configuration_syntax_to_the_expected_exit_code`/
+  `observe_cli_rejects_a_configuration_with_no_policy_table`. Two branches
+  were not: `resolve_context`'s own `config::validate` failure call site
+  (distinct from `construct_planner`'s own `ObservePlanner::new` failure
+  branch, which happens to map to the same `ExitCode::InvalidConfigSemantics`
+  value but is a different line) and the configuration-read-failure
+  `io_error_code` call site. Added
+  `observe_cli_maps_a_semantic_configuration_violation_reached_via_resolve_context_to_invalid_config_semantics`
+  and `observe_cli_maps_a_configuration_read_failure_to_permission_or_transport`
+  (both `PermissionDenied` and a non-permission kind, through `run_cli`).
+- **`src/daemon.rs`, `run_cli`'s `DaemonOutcome::Terminated` presentation
+  arm:** only the `Cancelled` arm had a `run_cli`-level test before this.
+  Added `observe_cli_runs_to_termination_via_signal_and_reports_the_terminated_message`,
+  mirroring the existing `Cancelled` test's shape but driving the loop's
+  `Signal::Terminate` checkpoint instead, and asserting both
+  `ExitCode::Success` and the exact `"framework-fand: terminated\n"` output
+  text.
+- **`src/daemon.rs` lines 1896/1905 (per the task, the `?`-sink-propagation
+  lines):** left untouched, per the task's explicit instruction to not
+  chase this accepted class.
+- **`src/replay.rs`, `AnyDecisionConsumer::observe`'s `Null`/`Policy`
+  dispatch arms:** both arms were already exercised indirectly through
+  `PolicyDecisionConsumer`/`NullDecisionConsumer`'s own direct tests, but
+  never through the enum wrapper itself the way `run_production_cli`
+  actually uses it. Added
+  `any_decision_consumer_dispatches_through_both_the_null_and_policy_arms_via_replay`:
+  builds both variants with `select_consumer` and drives each through
+  `replay_records`, asserting the `Null` variant adds no `Computed` record
+  and the `Policy` variant does.
+- **`src/replay.rs` line ~1460, the `|| records.contains(trace_record)`
+  half of `replay_never_constructs_a_proposed_or_completed_action_the_input_did_not_already_contain`'s
+  assertion:** this was a gap in a test's own assertion, not production
+  code -- the existing fixture only contained `Metadata`/`Sample` records,
+  so the `matches!(trace_record, ProposedAction(_) | CompletedAction(_))`
+  guard was always false and the `||`'s right-hand side never ran at all.
+  Fixed by strengthening the same test's fixture to also include a
+  well-formed decision/proposed/completed-action sequence (reusing this
+  module's own `decision_record`/`action` fixture builders, already used
+  by `replay_records_passes_through_a_well_formed_decision_proposed_and_completed_action_sequence_unchanged`),
+  plus an explicit `saw_an_action_shaped_record` assertion so the test
+  cannot silently regress back to never exercising that arm.
+- **`src/replay.rs` line ~2038 (now ~2059 after the fixture-strengthening
+  edit above shifted it), the test-only `ExactFailingWriter::flush`:**
+  left uncovered. Confirmed by grep that no `.flush()` call exists anywhere
+  in `src/replay.rs`, production or test -- `write_text_or_exit` only ever
+  calls `output.write_all`. This `flush` implementation exists solely to
+  satisfy the `std::io::Write` trait bound and is genuinely never invoked,
+  the same accepted "never-called test seam" class the task's own
+  1063/1297/2086 references already are (guard types like `NeverConsumer`
+  that exist to prove a path is never touched, not to be exercised
+  themselves).
+- **Quality gates (this addendum only):** `timeout 60s cargo fmt --all`
+  (one reformat pass needed for line-wrapping on the new test code, then
+  `--check` clean), `timeout 240s cargo clippy --all-targets --all-features
+  -- -D warnings` clean with no new allows needed, `timeout 400s cargo test
+  --all-targets --all-features` all green (787 hardware-independent tests,
+  up from 778; both hardware integration tests remained ignored and were
+  not selected), and `timeout 120s cargo +1.85.0 check --all-targets
+  --all-features` clean.
+- **Safety:** no git write command ran; `docs/impl-log/prompts/*` was not
+  touched; no hardware path, real signal, ignored test, new dependency,
+  `unsafe`, or new binary was added. All changes are test-only except the
+  four `pub(super)` visibility widenings in `src/daemon.rs`, which change
+  no behavior.
+- **Not validated here (parent-owned):** coverage
+  (`cargo +nightly-2026-07-18 llvm-cov`) and any `make mutation-*` target
+  were not run, per the task's explicit instruction (the parent re-runs
+  these).
+
+**Coverage-gate follow-up correction (2026-07-19, parent-run):** the parent's
+`make mutation-daemon` run reported 9 missed mutants, all inside this
+slice's new `observe` production adapters -- `LiveOpenError::from_io`
+(the `==` comparison) and its `Display`, `ProcessCancellation::is_cancelled`,
+`NoReloadReader::read` (two mutants), `StderrLogSink::log`, two `delete !`
+mutants in `run_production_cli`, and one in the always-compiled, pure
+`TraceSink::flush`. Root cause: `LiveDaemonTelemetrySource` and the other
+OS/process-touching adapters had been left always-compiled, unlike
+`watch.rs`/`record.rs`'s established `#[cfg(not(test))]` pattern for their
+identically-shaped production adapters (see `docs/impl-log/README.md`'s
+coverage-exceptions table). Fixed by gating
+`LiveDaemonTelemetrySource`/`LiveOpenError`/`ProductionTelemetryClock`/
+`ProductionScheduleClock`/`ProductionSleeper`/`ProcessCancellation`/
+`NoSignalSource`/`NoReloadReader`/`StderrLogSink`/`run_production_cli`
+behind `#[cfg(not(test))]`, exactly mirroring `record.rs`'s own adapter set
+(including keeping `LiveOpenError` fully gated rather than splitting its
+pure `from_io`/`Display` logic out -- `record.rs`'s identical type is
+likewise gated as a whole, and `run_cli`/`ObserveArguments`/`TraceSink`/
+`resolve_context`/`daemon_error_code` and the rest of the testable seam
+were already always-compiled and already fully tested, so no further split
+was needed). `make mutation-daemon` gained two `--exclude-re` entries
+mirroring `mutation-record`'s exclusion-list style: the named gated-adapter
+set, and a separate entry for `TraceSink::flush`'s mutant, which is
+provably equivalent (`std::fs::File::flush` is unconditionally `Ok(())`, so
+the mutation that collapses the whole match to `Ok(())` cannot be
+behaviorally distinguished -- documented as its own coverage-exceptions row
+rather than folded into the adapter row, since it is not a `cfg(not(test))`
+gap). Re-run: `MUTANTS_JOBS=1 timeout 580s make mutation-daemon` -- 76
+mutants tested in 88s, 44 caught, 32 unviable, 0 missed, 0 timeouts.
+`docs/impl-log/README.md`'s coverage-exceptions table and Phase 4 Slice 4.7
+tooling-table row were both updated to record this; no other Slice 4.8
+behavior, test, or documentation changed.
 
 ## Slice 4.9: mutating daemon path and hardware approval stop
 

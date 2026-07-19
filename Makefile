@@ -288,7 +288,9 @@ mutation-daemon:
 	$(CARGO) mutants --features mutation-testing \
 		--jobs $(MUTANTS_JOBS) \
 		--file src/daemon.rs \
-		--exclude-re 'replace ModeHooks::startup_extra_log -> Option<LogEvent> with None'
+		--exclude-re 'replace ModeHooks::startup_extra_log -> Option<LogEvent> with None' \
+		--exclude-re 'TraceSink>::flush' \
+		--exclude-re 'LiveDaemonTelemetrySource|LiveOpenError|ProductionTelemetryClock|ProductionScheduleClock|ProductionSleeper|ProcessCancellation|NoSignalSource|NoReloadReader|StderrLogSink|run_production_cli'
 
 hardware-readonly:
 	$(CARGO) test --test hardware_readonly -- --ignored
