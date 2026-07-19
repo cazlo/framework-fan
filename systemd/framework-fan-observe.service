@@ -1,0 +1,91 @@
+# framework-fan-observe.service -- write-free observe-mode user service.
+#
+# Design source: docs/design.md §20 (development-first: begins as a user
+# service using the existing /dev/cros_ec access rule). Adjudicated in
+# Phase 4 Slice 4.10 -- see docs/impl-log/phase-4-policy-daemon.md's Slice
+# 4.10 completion evidence for the full rationale behind every value below.
+#
+# Device access: read-only. This unit only samples hwmon
+# (/sys/class/hwmon), /proc/stat, power-supply sysfs, and DMI identity
+# fields -- every one of them is world-readable on a stock Framework
+# Laptop 13 install, so this unit needs no DeviceAllow= directive or udev
+# rule of its own. `--observe` is also a structural, type-level guarantee
+# (see crate::action::observe's own doc comment): the daemon this unit
+# starts can never construct a write-capable EC transport, so it cannot
+# open /dev/cros_ec even if this file were misconfigured.
+#
+# Enabling this unit (or the mutating one, framework-fan.service) is
+# itself an operator action: nothing in this repository's build or test
+# commands installs, enables, or starts either unit
+# (tests/service_units.rs's own "install nothing" test). See
+# docs/operations.md's "User service" section for the install/enable/
+# journal-viewing commands an operator runs by hand.
+
+[Unit]
+Description=framework-fan write-free observe-mode policy daemon
+After=default.target
+
+# Bounds restart-loop duration so a persistently failing unit fails loudly
+# (systemctl --user status / journalctl --user -u) instead of spinning
+# forever: at most 5 restart attempts inside any 60-second window. With
+# RestartSec=2 below, a hard-looping failure exhausts this budget in well
+# under a minute, after which systemd leaves the unit in a stopped,
+# inspectable "failed" state rather than continuing to restart it.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/framework-fand --config %E/framework-fan/config.toml --observe --foreground
+# To also capture a trace for threshold review (docs/operations.md),
+# replace the ExecStart line above with:
+# ExecStart=%h/.local/bin/framework-fand --config %E/framework-fan/config.toml --observe --foreground --record %E/framework-fan/trace.jsonl
+Restart=on-failure
+RestartSec=2
+
+# Permanent-failure exit codes (src/status.rs's ExitCode) that no restart
+# can fix -- each names an operator action (fix the ExecStart arguments,
+# fix the configuration file, or run this unit on supported hardware), not
+# a transient condition:
+#   2  Usage                    -- malformed ExecStart arguments
+#   3  Unsupported              -- platform identity does not match
+#   9  InvalidConfigSyntax      -- configuration is not valid TOML-subset
+#   10 InvalidConfigSemantics   -- configuration fails schema/semantic checks
+#   11 UnsupportedConfigSchema  -- configuration declares an unsupported
+#                                  schema version
+# Restarting on any of these would just repeat the identical failure until
+# the StartLimit budget above is exhausted anyway; excluding them here
+# fails the unit immediately instead and points the operator at
+# `journalctl --user -u` sooner. Every other exit code (for example
+# Transport or LockContention) is deliberately left out: those failures
+# can plausibly clear on their own (a transient hwmon read hiccup,
+# momentary lock contention with a concurrent framework-fanctl
+# invocation), so Restart=on-failure's ordinary retry, still bounded by
+# StartLimit* above, applies to them instead.
+RestartPreventExitStatus=2 3 9 10 11
+
+# journald capture is already systemd's own default for a user-manager
+# service (no controlling /dev/tty, so StandardOutput/StandardError
+# default to "journal"); stated explicitly here for clarity and because
+# tests/service_units.rs pins it as part of this file's checked-in
+# contract.
+StandardOutput=journal
+StandardError=journal
+
+# KillMode/TimeoutStopSec are left at systemd's defaults
+# (KillMode=control-group, TimeoutStopSec=90s). This daemon has no real
+# SIGTERM handling today (docs/impl-log/phase-4-policy-daemon.md's Slice
+# 4.8/4.9 completion evidence, docs/operations.md's SIGTERM caveat): the
+# process's default disposition terminates it immediately on SIGTERM, so
+# TimeoutStopSec's SIGKILL escalation never actually triggers in
+# practice. This is safe for observe mode specifically -- no write ever
+# needs to complete on the way down, and every trace record is flushed as
+# its own complete line as it is written, so an immediate kill never
+# corrupts an in-progress trace.
+#
+# SuccessExitStatus is intentionally left unset: 0 (ExitCode::Success) is
+# the only exit code this daemon ever treats as ordinary success: adding
+# an unused directive here would document a decision that does not exist.
+
+[Install]
+WantedBy=default.target

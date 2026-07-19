@@ -1,0 +1,76 @@
+# framework-fan.service -- mutating (write-capable) policy daemon.
+#
+# ############################################################################
+# # DO NOT ENABLE OR START THIS UNIT WITHOUT DREW'S FRESH, EXPLICIT, CURRENT #
+# # APPROVAL FOR THE EXACT INVOCATION. THIS IS A HARDWARE-WRITE ACTION.     #
+# ############################################################################
+#
+# This unit is checked in for completeness (design §20/§23 Phase 4's own
+# "add user systemd service" criterion covers both invocation forms design
+# §16 defines), but running `systemctl --user start framework-fan.service`
+# reaches the same real EC SET/AUTO_FAN_CTRL write path as invoking
+# `framework-fand --config FILE --foreground` directly. AGENTS.md's
+# hardware-authority approval gate and docs/operations.md's "Mutating
+# invocation is gated on explicit operator intent" section both apply here
+# exactly as they would to a manual invocation: state the exact command,
+# expected writes, mutation lock, baseline capture, verification, and
+# recovery plan, and get explicit permission in the current conversation --
+# every time, regardless of this unit file's mere existence or any prior
+# approval. Enabling this unit is not itself covered by any approval
+# already given for a different command.
+#
+# Design source: docs/design.md §20. Adjudicated in Phase 4 Slice 4.10 --
+# see docs/impl-log/phase-4-policy-daemon.md's Slice 4.10 completion
+# evidence for the full rationale behind every value below. No test in this
+# repository ever runs systemctl/loginctl/journalctl or installs this file
+# to a live systemd path -- see tests/service_units.rs's own top-of-file
+# doc comment.
+#
+# Device access: write access to /dev/cros_ec. This unit relies on the
+# existing device-access rule design §20 already assumes for a user
+# service (the same access `framework-fand --foreground` needs when
+# invoked directly, and the same access `framework-fanctl apply`/`restore`
+# already require) -- no new udev rule is created or documented here. A
+# future hardened system unit (design §23 Phase 5) would instead use a
+# dedicated unprivileged account and an explicit DeviceAllow=/dev/cros_ec
+# rw cgroup rule, which a user unit cannot grant on its own.
+
+[Unit]
+Description=framework-fan mutating (write-capable) policy daemon -- requires explicit operator approval before every start
+After=default.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/framework-fand --config %E/framework-fan/config.toml --foreground
+Restart=on-failure
+RestartSec=2
+
+# See framework-fan-observe.service's identical RestartPreventExitStatus
+# comment for the exit-code-to-cause mapping; the same five permanent,
+# no-restart-can-fix-it codes apply to this unit unchanged (both unit's
+# ExecStart binary shares one process-wide ExitCode table, src/status.rs).
+RestartPreventExitStatus=2 3 9 10 11
+
+StandardOutput=journal
+StandardError=journal
+
+# KillMode/TimeoutStopSec are left at systemd's defaults for the identical
+# reason framework-fan-observe.service's own comment records: this binary
+# has no real SIGTERM handling yet (docs/impl-log/phase-4-policy-daemon.md's
+# Slice 4.8/4.9 completion evidence), so the promised stop_behavior =
+# "baseline" graceful-stop apply (docs/operations.md) cannot execute on a
+# real SIGTERM today -- the process's default disposition terminates it
+# immediately instead, and TimeoutStopSec's SIGKILL escalation never
+# triggers. On an unexpected stop the EC keeps the last verified profile
+# (docs/operations.md's own recovery section); `framework-fanctl apply
+# responsive`/`restore` are the documented recovery commands. Real signal
+# handling needs its own unsafe/FFI design decision, deferred to Phase 5
+# (design §23) rather than attempted in this slice.
+#
+# SuccessExitStatus is intentionally left unset; see
+# framework-fan-observe.service's identical note.
+
+[Install]
+WantedBy=default.target

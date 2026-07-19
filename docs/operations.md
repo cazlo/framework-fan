@@ -100,3 +100,67 @@ like running `framework-fanctl apply`/`restore` -- requires stating the
 exact command, expected writes, and recovery plan and getting explicit
 permission first, every time, regardless of prior approvals or the mere
 existence of a passing test suite.
+
+## User service
+
+Two checked-in systemd **user** unit files live under
+[`systemd/`](../systemd/): `framework-fan-observe.service` (the write-free
+default this phase actually supports running) and `framework-fan.service`
+(the mutating unit, checked in for completeness but gated exactly like every
+other mutating invocation -- see the section above). Neither file is ever
+installed, enabled, or started by this repository's own build or test
+commands (`tests/service_units.rs` asserts this directly); enabling one is
+always a deliberate operator action, described here for reference only --
+nothing below is run as part of any automated workflow.
+
+Both units are `Type=exec` with `Restart=on-failure`, `RestartSec=2`, and a
+bounded restart budget (`StartLimitIntervalSec=60`,
+`StartLimitBurst=5`) so a persistently failing unit fails loudly instead of
+looping forever. `RestartPreventExitStatus=2 3 9 10 11` excludes exactly the
+permanent-failure `src/status.rs::ExitCode` values (`Usage`, `Unsupported`,
+`InvalidConfigSyntax`, `InvalidConfigSemantics`, `UnsupportedConfigSchema`)
+from that retry budget: no restart can fix a bad `ExecStart` argument, an
+invalid configuration file, or running on unsupported hardware, so systemd
+stops immediately on any of those instead of spending the restart budget
+repeating an identical failure. Every unit's `ExecStart` names
+`%h/.local/bin/framework-fand --config %E/framework-fan/config.toml`
+(`%h` = the invoking user's home directory, `%E` = `$XDG_CONFIG_HOME` or
+`~/.config`) -- install the built binary to `~/.local/bin/framework-fand`
+and place your validated configuration at
+`~/.config/framework-fan/config.toml` (or wherever `$XDG_CONFIG_HOME`
+points) before enabling either unit.
+
+To install and enable the write-free observe unit yourself (never run by
+this repository's own tooling):
+
+```text
+mkdir -p ~/.config/systemd/user
+cp systemd/framework-fan-observe.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now framework-fan-observe.service
+```
+
+To view its journal:
+
+```text
+journalctl --user -u framework-fan-observe.service -f
+```
+
+**`SIGTERM` caveat:** neither unit's daemon has real `SIGTERM`/`SIGHUP`
+handling today (Phase 4 Slice 4.8/4.9's own recorded gap, restated in each
+unit file's comments) -- the process's default signal disposition
+terminates it immediately on `systemctl --user stop`/logout/shutdown, so
+`TimeoutStopSec`'s `SIGKILL` escalation never actually triggers. This is
+safe for the observe unit (no write is ever in flight, and every trace
+record is flushed as a complete line as it is written). For the mutating
+unit, it means the `stop_behavior = "baseline"` graceful-stop apply this
+project fake-tests cannot execute on a real stop today; the EC simply keeps
+the last verified profile, and the "Recovery commands" section above
+applies exactly as it would after a crash. Adding real signal handling
+needs its own `unsafe`/FFI design decision, deferred to Phase 5 (design
+§23) rather than attempted here.
+
+Installing, enabling, or starting `framework-fan.service` (the mutating
+unit) is a hardware-write action and requires the same explicit,
+conversation-time approval as any other mutating invocation described
+above -- the unit file's mere existence on disk is not that approval.

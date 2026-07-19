@@ -3501,19 +3501,307 @@ Parent broad gate and mutation (2026-07-19, orchestrator-run):
 
 ## Slice 4.10: user service and lifecycle tests
 
-- [ ] Decide the initial user-service format and document required device access.
-- [ ] Generate/install unit content through testable templates or checked-in
+- [x] Decide the initial user-service format and document required device access.
+- [x] Generate/install unit content through testable templates or checked-in
   files; do not require systemd in unit tests.
-- [ ] Test command/config paths, foreground behavior, restart policy, journald
+- [x] Test command/config paths, foreground behavior, restart policy, journald
   output assumptions, SIGTERM baseline behavior, and reload behavior.
-- [ ] Test restart loops after configuration/platform/permission failures are
+- [x] Test restart loops after configuration/platform/permission failures are
   bounded and diagnosable.
-- [ ] Test no service installation/start occurs as a side effect of ordinary
+- [x] Test no service installation/start occurs as a side effect of ordinary
   build/test commands.
 - [ ] Any real service start in mutating mode is another hardware-write action
   requiring immediate explicit permission.
 
 Checkpoint: `feat: add initial user service integration`
+
+Completion evidence (2026-07-19):
+
+- **Scope:** this slice adds two checked-in systemd **user** unit files and
+  an always-run text/filesystem integration test that pins their exact
+  contents and cross-checks their argument lists against the real CLI
+  parsers. **No `systemctl`/`loginctl`/`journalctl` command ran at any
+  point, no unit was copied to a live systemd path
+  (`~/.config/systemd`, `/etc/systemd`, `/usr/lib/systemd`), and no real,
+  non-observe `framework-fand` invocation occurred.** The "Any real
+  service start in mutating mode..." box above remains intentionally
+  unchecked -- it is a standing permission gate, not a task this slice
+  completes; see `docs/operations.md`'s own "Mutating invocation is gated
+  on explicit operator intent" section and its new "User service"
+  addendum, both unchanged in their gate language.
+
+- **Red:** `tests/service_units.rs` was written first, referencing
+  `systemd/framework-fan-observe.service`/`systemd/framework-fan.service`,
+  neither of which existed yet. `timeout 120s cargo test --test
+  service_units -- --nocapture` compiled cleanly (every symbol it
+  references -- `framework_fan::daemon::{observe,mutating}::run_cli` and
+  every trait/type it names -- was already `pub` from Slices 4.8/4.9) and
+  failed 10 of 11 tests, each with the identical, expected reason: `fs::
+  read_to_string` panicking with `Os { code: 2, kind: NotFound, .. }` on
+  the missing observe unit path (the mutating-unit tests fail for the same
+  reason once the observe file's own read succeeds first in later runs,
+  confirmed identically). The one test that did not depend on either unit
+  file (`ordinary_build_and_test_commands_install_nothing`, which only
+  reads the pre-existing `Makefile`/checks for `build.rs`) passed
+  immediately, as expected.
+
+- **Format decision:** a new top-level `systemd/` directory holds two
+  checked-in (not generated/templated) unit files:
+  `systemd/framework-fan-observe.service` and `systemd/framework-fan.service`.
+  Checked-in rather than templated: design §20 already gives concrete
+  candidate INI content, and this repository's own "no build.rs, prefer a
+  compact auditable local implementation over machinery" discipline
+  (`AGENTS.md`) argues against inventing a unit-generation code path for
+  two small, rarely-changing files an operator edits by hand. Both are
+  **user** services (`systemctl --user`), per design §20's own
+  development-first ordering ("Development begins in the foreground and
+  then as a user service using the existing `/dev/cros_ec` access rule");
+  a system service is explicitly deferred to Phase 5 (design §23).
+  - **Device access, documented factually, no new rules created:** the
+    observe unit's own comment states it needs only read access
+    (hwmon/`/proc`/DMI/power-supply, all world-readable on a stock
+    install) and that `--observe` is additionally a structural,
+    type-level guarantee (`crate::action::observe`'s own doc comment) that
+    the daemon it starts can never open `/dev/cros_ec` at all -- so no
+    `DeviceAllow=`/udev rule is needed for that unit. The mutating unit's
+    comment states it needs write access to `/dev/cros_ec` and explicitly
+    defers to "the existing device-access rule design §20 already assumes
+    for a user service" -- no new udev rule is created or documented by
+    this slice, matching the task's explicit instruction. Both comments
+    note that a hardened system unit's own `DeviceAllow=/dev/cros_ec rw`
+    cgroup rule (design §20's candidate hardening block) is a Phase 5
+    concern a user unit cannot grant on its own.
+
+- **Unit content decisions (design §20), each recorded in-file as well as
+  here:**
+  - **`ExecStart` binary path:** `%h/.local/bin/framework-fand`, *not*
+    design §20's own `/usr/local/bin/framework-fand` example -- that
+    example is explicitly for the candidate **system** unit's hardening
+    block; a **user** unit has no system-wide install location by
+    convention, and `%h/.local/bin` is the standard XDG
+    per-user-executable directory, consistent with this same `ExecStart`
+    line's `--config` specifier below.
+  - **`--config` path:** `%E/framework-fan/config.toml` (`%E` =
+    `$XDG_CONFIG_HOME`, falling back to `~/.config` -- systemd's own
+    specifier semantics), i.e. `~/.config/framework-fan/config.toml` by
+    default. Chosen over a fixed dotfile path for the same XDG-convention
+    reason as the binary path decision above.
+  - **`Restart=on-failure`, `RestartSec=2`.**
+  - **`StartLimitIntervalSec=60`/`StartLimitBurst=5`** (in `[Unit]`, the
+    modern systemd.unit(5) location -- design §20's own example predates
+    this slice's own restart-loop-bounding requirement and has no
+    `StartLimit*` directive to mirror): at most 5 restart attempts inside
+    any 60-second rolling window; with `RestartSec=2` a hard failure loop
+    exhausts this budget in well under a minute, after which systemd
+    leaves the unit in an inspectable `failed` state
+    (`systemctl --user status`/`journalctl --user -u`) instead of
+    restarting forever -- the "bounded and diagnosable" acceptance
+    criterion.
+  - **`RestartPreventExitStatus=2 3 9 10 11`:** the exact
+    `src/status.rs::ExitCode` numeric values for `Usage` (2),
+    `Unsupported` (3), `InvalidConfigSyntax` (9), `InvalidConfigSemantics`
+    (10), and `UnsupportedConfigSchema` (11) -- precisely the task's own
+    named permanent-failure categories ("usage, invalid config
+    syntax/semantics, unsupported platform"). Every other exit code
+    (`Transport`, `LockContention`, `Permission`, `MalformedResponse`,
+    `Verification`, `PolicyRefusal`, `Presentation`) is deliberately left
+    out of this list -- a conservative, adjudicated choice recorded in
+    each unit file's own comment: these can plausibly clear on their own
+    (a transient hwmon hiccup, momentary lock contention with a
+    concurrent `framework-fanctl` invocation), so `Restart=on-failure`'s
+    ordinary retry -- still bounded by `StartLimit*` above -- applies to
+    them instead of being guessed into either bucket without the task's
+    explicit direction.
+  - **`SuccessExitStatus`:** deliberately not set. `0`
+    (`ExitCode::Success`) is the only exit code this daemon ever treats as
+    ordinary success; adding an empty/no-op directive would document a
+    decision that does not exist. Recorded as a comment in both unit
+    files rather than left silently absent.
+  - **`StandardOutput=journal`/`StandardError=journal`:** already
+    systemd's own default for a user-manager service with no controlling
+    TTY, stated explicitly per the task's instruction ("default; note
+    it") and pinned by `both_units_declare_standard_output_and_error_to_journald`
+    so the checked-in contract cannot silently drift.
+  - **`KillMode`/`TimeoutStopSec`:** left at systemd's defaults
+    (`control-group`/90s), *not* overridden, with a comment in both unit
+    files explaining why the default is adequate given the SIGTERM gap
+    below (immediate default-disposition termination on `SIGTERM` means
+    `TimeoutStopSec`'s `SIGKILL` escalation never actually triggers in
+    practice either way).
+  - **`--observe --foreground`** (plus a commented alternate `ExecStart`
+    line adding `--record %E/framework-fan/trace.jsonl`) for the observe
+    unit; **`--foreground`** only (no `--observe`, no `--record`, design
+    §16's second invocation form has neither) for the mutating unit, with
+    a prominent boxed comment block stating the write-gate requirement
+    verbatim from `AGENTS.md`'s hardware-authority rules.
+  - **`[Install] WantedBy=default.target`** only, on both units -- the
+    standard user-unit enable target (the user-manager analogue of a
+    system unit's `multi-user.target`), and the only `[Install]` key
+    either file declares
+    (`neither_unit_declares_install_side_effects_beyond_wanted_by_default_target`).
+
+- **Honest, factual gap statement, restated in both unit files and in
+  `docs/operations.md`'s new section:** neither unit's daemon has real
+  `SIGTERM`/`SIGHUP` handling today (`NoSignalSource`/`ProcessCancellation`
+  always return nothing -- documented since Slice 4.8, restated in Slice
+  4.9's own honest-gaps list). Under systemd this means `SIGTERM` kills the
+  process via its default disposition immediately: acceptable for the
+  observe unit (per-line-flushed trace, no write ever in flight) but means
+  the mutating unit's `stop_behavior = "baseline"` graceful-stop promise
+  cannot execute on a real stop today -- the EC simply keeps the last
+  verified profile, and `docs/operations.md`'s existing recovery-command
+  order applies. This slice does **not** add signal handling (that needs
+  its own `unsafe`/FFI design decision, explicitly deferred to Phase 5,
+  design §23) -- it only documents the gap honestly everywhere an operator
+  would look (both unit files' own comments and `docs/operations.md`).
+
+- **Tests added (`tests/service_units.rs`, 11 tests, an ordinary,
+  always-compiled, never-`#[ignore]`d integration test -- this repository's
+  `tests/` directory previously held only the two ignored
+  `hardware_readonly.rs`/`hardware_write.rs` targets, so this is the first
+  ordinary integration-test file):**
+  - A small, test-local INI-subset reader (`parse_unit`, ~30 lines, no new
+    dependency) parses `[section]`/`key = value` text; not a systemd
+    unit-file parser (no line continuation, no quoting, no specifier
+    resolution -- `%h`/`%E` are asserted on as literal text throughout,
+    since no test here ever invokes systemd to resolve them).
+  - `observe_unit_exec_start_is_the_write_free_invocation`/
+    `mutating_unit_exec_start_omits_observe_and_record`/
+    `observe_unit_offers_an_optional_commented_record_line`: exact
+    `ExecStart` content per unit, including the observe unit's own
+    commented `--record` alternate.
+  - `both_units_share_the_same_bounded_restart_policy`/
+    `both_units_declare_standard_output_and_error_to_journald`: exact
+    `Restart`/`RestartSec`/`StartLimitIntervalSec`/`StartLimitBurst`/
+    `StandardOutput`/`StandardError` values on both files.
+  - `restart_prevent_exit_status_matches_the_permanent_failure_exit_codes`:
+    parses `RestartPreventExitStatus`'s numbers out of both unit files and
+    asserts them equal, as a sorted set, to
+    `[ExitCode::Usage, ExitCode::Unsupported, ExitCode::InvalidConfigSyntax,
+    ExitCode::InvalidConfigSemantics, ExitCode::UnsupportedConfigSchema]
+    .map(ExitCode::get)` read live from `framework_fan::status` -- the
+    "pin the cross-file contract" requirement: a future exit-code
+    renumbering in `src/status.rs` breaks this test rather than silently
+    leaving the checked-in unit files out of sync.
+  - `neither_unit_declares_install_side_effects_beyond_wanted_by_default_target`:
+    `[Install]` has exactly one key (`WantedBy=default.target`) on both
+    files.
+  - `ordinary_build_and_test_commands_install_nothing`: asserts
+    `build.rs` does not exist and that the checked-in `Makefile` neither
+    mentions `systemd` (case-insensitively) anywhere nor declares an
+    `install:` target -- a direct, honest text assertion on the actual
+    `Makefile`, not a synthetic fixture.
+  - `observe_unit_exec_start_arguments_are_accepted_by_the_real_observe_parser`/
+    `observe_unit_commented_record_alternate_is_also_accepted_by_the_real_observe_parser`/
+    `mutating_unit_exec_start_arguments_are_accepted_by_the_real_mutating_parser`:
+    each extracts its unit's `ExecStart` argument list (binary path
+    stripped) and drives it through the real, production
+    `framework_fan::daemon::{observe,mutating}::run_cli` -- not a
+    reimplemented parser -- with `read_config` deterministically returning
+    `NotFound` regardless of the literal, unresolved `%E`/`%h` path text,
+    and every other runtime seam (`telemetry`/`clock`/`sleeper`/
+    `cancellation`/`signals`/`reload_reader`/`log`/`read_identity`, plus
+    `mutating::run_cli`'s own extra `build_executor` seam) implemented by
+    a `NeverCalled`/`NeverCalledExecutor` stand-in that panics if ever
+    invoked. Each test asserts the returned exit code is exactly
+    `ExitCode::Transport` (the config-read-failure mapping both
+    `observe::resolve_context`/`mutating::resolve_context` share via
+    `observe::io_error_code`, since `NotFound` is not
+    `PermissionDenied`) -- proving the argument lists are *accepted*
+    (parsed past `--foreground`/mode checks, reaching configuration read)
+    rather than rejected as `ExitCode::Usage`/`ExitCode::PolicyRefusal`,
+    and, by construction (no panic), that none of the seams beyond
+    configuration read were ever reached.
+
+- **Lifecycle behavior tests: cited, not duplicated, per the task's own
+  instruction --**
+  - **Command/config path validation and foreground behavior** are
+    already exhaustively covered by each mode's own `run_cli`/
+    `run_never_touched_cli`-style test suite (Slice 4.8's
+    `observe::tests` and Slice 4.9's addendum `mutating::tests`, both
+    `src/daemon.rs`) -- this slice's own three parser-acceptance tests
+    above add only the missing link (that the *checked-in unit files'*
+    exact argument lists are valid inputs to those already-tested
+    parsers), not a second copy of that validation.
+  - **`SIGTERM` baseline behavior in mutating mode** is covered by the
+    existing fake `Signal::Terminate` test suite:
+    `mutating_graceful_baseline_stop_applies_the_baseline_through_the_real_ec_and_asserts_automatic_control`,
+    `mutating_stop_with_baseline_behavior_applies_the_baseline_through_the_same_planner_executor_path`,
+    `mutating_stop_with_baseline_behavior_already_confirmed_takes_no_final_action`,
+    `mutating_stop_with_baseline_behavior_writes_no_completed_action_record_when_the_final_apply_is_refused`
+    (Slice 4.9), and the CLI-seam-level
+    `mutating_cli_runs_two_ticks_to_termination_via_a_fake_build_executor_and_records_every_apply_call`
+    (Slice 4.9's coverage addendum), all in `src/daemon.rs`. The real,
+    unmodified-process-disposition gap (a real `SIGTERM` kills the process
+    before any of this fake-tested logic runs at all) is restated, not
+    silently resolved, in both unit files and `docs/operations.md`.
+  - **Reload behavior (`SIGHUP`)** is covered by the existing
+    `observe_sighup_reload_with_unchanged_digest_succeeds_without_fresh_metadata`/
+    `observe_sighup_reload_with_changed_digest_emits_fresh_metadata_and_swaps_context`/
+    `observe_sighup_reload_failure_keeps_prior_configuration_and_records_a_structured_error`/
+    `observe_sighup_reload_resets_planner_proposal_state_so_the_same_profile_is_reproposed`/
+    `observe_sighup_reload_rejected_by_the_planner_keeps_prior_configuration_and_records_a_structured_error`
+    (Slice 4.7/4.8) and `mutating_reload_resets_confirmed_state_so_the_same_profile_is_reapplied`/
+    `mutating_sighup_reload_with_changed_digest_emits_fresh_metadata_and_swaps_context`
+    (Slice 4.9), all `src/daemon.rs`. `NoReloadReader` carries the
+    identical honestly-recorded "never actually invoked in production"
+    gap as `NoSignalSource` (Slice 4.8's own doc comment) -- restated in
+    `docs/operations.md`'s new section rather than re-derived here.
+
+- **Docs:** `docs/operations.md` gained a new "User service" section
+  (after "Mutating invocation is gated on explicit operator intent"):
+  factual install/enable commands for the observe unit (never executed by
+  this agent -- `mkdir`/`cp`/`systemctl --user daemon-reload`/
+  `systemctl --user enable --now`, presented as text an operator runs, not
+  a command this session invoked), a `journalctl --user -u` viewing
+  command, the `SIGTERM` caveat restated with its consequence for the
+  mutating unit's graceful-stop promise, and an explicit restatement that
+  installing/enabling/starting `framework-fan.service` needs the same
+  conversation-time approval as any other mutating invocation.
+
+- **Green:** `timeout 120s cargo test --test service_units -- --nocapture`:
+  11 passed, 0 failed. `timeout 60s cargo fmt --all` (one reformat pass
+  for long `for unit in [...]` literals and a wrapped `.expect(..)` call,
+  then `--check` clean). `timeout 240s cargo clippy --all-targets
+  --all-features -- -D warnings` clean on the first pass, zero warnings.
+  `timeout 400s cargo test --all-targets --all-features`: 825
+  hardware-independent library tests (unchanged from Slice 4.9's own
+  addendum count -- this slice added no `src/`-tree test, only the new
+  integration-test file) plus the new 11 `service_units` tests, both
+  hardware integration tests still ignored and not selected, 0 failed.
+  `timeout 120s cargo +1.85.0 check --all-targets --all-features` passed.
+
+- **Safety:** no `systemctl`/`loginctl`/`journalctl` command ran at any
+  point; neither unit file was copied to `~/.config/systemd`,
+  `/etc/systemd`, or `/usr/lib/systemd`, or any other live systemd path.
+  No real, non-observe `framework-fand` invocation occurred; the reserved
+  Slice 4.9 checkpoint `test: validate policy switching on supported
+  hardware` remains uncreated. No real `/dev/cros_ec`, `/proc`, `/sys`,
+  DMI, hwmon, or power-supply path was opened -- every seam `tests/
+  service_units.rs` touches is either a panicking stand-in never actually
+  invoked, or a deterministic, path-independent `io::ErrorKind::NotFound`
+  closure. No ignored/hardware test ran; `tests/hardware_readonly.rs`/
+  `tests/hardware_write.rs` were not touched. No Cargo dependency,
+  `unsafe` code, or new binary was added (`systemd/*.service` are plain
+  text, not Rust). No git write command ran.
+  `docs/impl-log/prompts/phase-3-claude.md` was not read or touched.
+
+- **Not validated here (parent-owned):** coverage
+  (`cargo +nightly-2026-07-18 llvm-cov`) and `make check`/any
+  `make mutation-*` target were deliberately not run, per the task's
+  explicit instruction (this slice's new code is plain-text unit files and
+  one integration-test file with no `src/`-tree production change, so no
+  new `mutation-*` Makefile target was needed or added).
+
+- **Not yet satisfied / honest scope note:** the "Any real service start
+  in mutating mode..." checklist box remains open by design -- it is a
+  standing permission gate that only a future, explicitly approved
+  real-hardware session can close, not something this slice's own text/
+  filesystem-only scope could complete. No system-service hardening
+  (design §23 Phase 5: dedicated unprivileged account, `DeviceAllow=`
+  cgroup rule, `systemd-analyze security` review) was attempted -- design
+  §20 explicitly defers that to Phase 5, and this slice's own units are
+  both user services as instructed.
 
 ## Phase exit gate
 
