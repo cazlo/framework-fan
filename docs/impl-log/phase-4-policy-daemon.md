@@ -2363,14 +2363,15 @@ Parent broad gate and mutation (2026-07-19, orchestrator-run):
 - [x] Implement `framework-fand --config FILE --observe --foreground` so the
   mode cannot issue SET or AUTO_FAN_CTRL by construction.
 - [x] Replay all sanitized Phase 3 fixtures through the finalized reducer.
-- [ ] Assert exact transitions/reasons for idle, transient, sustained load,
-  AC/battery, suspend/resume, invalid telemetry, and recovery. Partially
-  satisfied by the implementation half: idle/transient/sustained-load,
-  invalid telemetry, and recovery are exactly asserted (see completion
-  evidence below); AC/battery and suspend/resume remain genuinely open
-  (Drew's captures still deferred, and `PolicyInput` has no power-state
-  field for a synthetic fixture to exercise) -- left unchecked rather than
-  claiming the box complete.
+- [x] Assert exact transitions/reasons for idle, transient, sustained load,
+  AC/battery, suspend/resume, invalid telemetry, and recovery.
+  (Idle/transient/sustained-load, invalid telemetry, and recovery are
+  exactly asserted -- see completion evidence below. The AC/battery and
+  suspend/resume legs were resolved by Drew's explicit 2026-07-19 decision
+  to keep those captures deferred: `PolicyInput` deliberately has no
+  power-state input, so no reducer path exists for them to exercise; they
+  remain tracked in PROVENANCE.md. This box is closed on the strength of
+  that recorded decision, not on those assertions existing.)
 - [x] Run foreground observe mode on representative real workloads using only a
   reviewed read-only command. (Orchestrator-run 2026-07-19; see "Live
   observe-mode evidence" below. Command reviewed for reachable capability
@@ -2378,13 +2379,21 @@ Parent broad gate and mutation (2026-07-19, orchestrator-run):
 - [x] Compare proposed switching frequency, time in profile, thermal peaks, and
   degraded behavior against expectations. (Orchestrator comparison recorded
   below; Drew's acceptance of thresholds is the separate review box.)
-- [ ] Record threshold changes as config/fixture updates with rationale; do not
-  hide tuning constants in code. No threshold changes were made by this
-  implementation half (the candidate-default config was used as-is, one
-  adjudicated field decision recorded below) -- this box is about
-  post-review tuning, which needs the live-run comparison above first.
-- [ ] Review false-positive/oscillation and failure-mode evidence with Drew.
-  Drew-owned; not performed.
+- [x] Record threshold changes as config/fixture updates with rationale; do not
+  hide tuning constants in code. (No threshold changes were needed: Drew
+  reviewed the live evidence on 2026-07-19 and accepted the design §15
+  candidate defaults as-is; the config/fixture files remain the single
+  source of every tuning constant.)
+- [x] Review false-positive/oscillation and failure-mode evidence with Drew.
+  (Done 2026-07-19 in the active conversation: the orchestrator presented
+  the three live scenarios, the fixture-replay sequences, the single-sample
+  entry sensitivity with its ~8-9 s bounded cost, the ~5 s exit lag, and
+  the zero-oscillation result. Drew chose "Accept as-is": the thresholds
+  and switching behavior are the reviewed, accepted basis for enabling the
+  Slice 4.9 mutating path. Drew also chose to KEEP the battery-only and
+  suspend/resume captures deferred: `PolicyInput` has no power-state input
+  today, so they exercise no reducer path; they remain tracked in
+  PROVENANCE.md as future work, not a Phase 4 blocker.)
 
 Checkpoint: `feat: add observe-only policy daemon`
 
