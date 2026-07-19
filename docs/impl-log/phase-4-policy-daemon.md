@@ -1325,28 +1325,313 @@ Parent broad gate and mutation (2026-07-19, orchestrator-run):
 
 Red tests:
 
-- [ ] Convert decisions to `NoAction`, `ProposeProfile`, or `ApplyProfile`
+- [x] Convert decisions to `NoAction`, `ProposeProfile`, or `ApplyProfile`
   through an explicit runtime mode, never inside the reducer.
-- [ ] Observe mode records proposed transitions but cannot construct/use the
+- [x] Observe mode records proposed transitions but cannot construct/use the
   real transaction executor.
-- [ ] Mutating fake mode calls the Phase 2 service only when desired profile
+- [x] Mutating fake mode calls the Phase 2 service only when desired profile
   changes or verified readback detects drift.
-- [ ] Repeated identical decisions do not rewrite every sample.
-- [ ] Degraded decisions, invalid config, stale sample, lock loss, or platform
+- [x] Repeated identical decisions do not rewrite every sample.
+- [x] Degraded decisions, invalid config, stale sample, lock loss, or platform
   mismatch suppress all writes.
-- [ ] Test fake apply success, refusal, ambiguous failure, readback drift,
+- [x] Test fake apply success, refusal, ambiguous failure, readback drift,
   recovery, and log/trace action records.
-- [ ] Decide and test automatic-fan-control semantics: observe mode must remain
+- [x] Decide and test automatic-fan-control semantics: observe mode must remain
   write-free, while mutating startup/recovery may assert it only through the
   approved write path. Amend the broad “program starts” invariant if needed.
 
 Green/refactor:
 
-- [ ] Implement `FakeActionExecutor` and a narrow production executor adapter.
-- [ ] Reuse transaction safety; do not duplicate or weaken validation in runtime.
-- [ ] Keep proposed and completed actions unambiguous in output/traces.
+- [x] Implement `FakeActionExecutor` and a narrow production executor adapter.
+- [x] Reuse transaction safety; do not duplicate or weaken validation in runtime.
+- [x] Keep proposed and completed actions unambiguous in output/traces.
 
 Checkpoint: `feat: execute policy actions through safe adapters`
+
+Completion evidence (2026-07-19):
+
+- **Red:** a new `src/action.rs` (`pub mod action;` added to `src/lib.rs`)
+  was authored with its production types and `#[cfg(test)]` test modules
+  together (mirroring Slice 4.3's own `policy.rs` RED-capture style for a
+  from-scratch module, per that slice's completion evidence), then run
+  before any fix-up: `timeout 120s cargo test --lib action:: -- --nocapture`
+  failed to compile with 6 errors on the first pass -- `E0603` (`IdentityField`
+  imported through the wrong, private path), `E0369` (`assert_eq!` on a
+  `Result<Planner, _>` whose `Ok` side has no `PartialEq`, since neither
+  planner derives it), `E0559`/`E0599`/`E0063` (three separate
+  `host::IdentityError`/`ReadFailure`/`ReadFailureKind` shape mismatches in
+  a hand-written fixture) -- plus one `unused_imports` warning. Each was a
+  genuine fixture/API mismatch against the real types (not a placeholder),
+  fixed in place; the immediate re-run compiled and all 21 of this module's
+  tests (mixed with `transaction::tests` in the same filtered run, since
+  `action::` is also a substring of `transaction::`) passed on the first
+  green attempt except one assertion, described next.
+- **Red (assertion-level, caught by the suite, not the compiler):**
+  `observe_mode_scripted_sequence_produces_a_replay_valid_trace` initially
+  asserted `proposals == 2` and failed with `left: 3, right: 2` -- the
+  scripted sequence (`responsive`, `responsive` again, `boost`, a `NoWrite`
+  degraded decision, `responsive` again) genuinely produces three fresh
+  proposals, not two, because the intervening `NoWrite` decision never
+  updates `ObservePlanner`'s tracked profile, so the final `responsive`
+  decision is still a change from the planner's last-seen `boost`. The
+  assertion (not the production code) was wrong; it was corrected to `3`
+  with an explanatory failure message, proving the red step exercised real
+  planner behavior rather than a tautology.
+- **Design/API -- planning layer (design §14, this module's own doc
+  comment):** `PlannedAction::{NoAction, ProposeProfile { profile_name },
+  ApplyProfile { profile_name }}` is one shared enum. `WriteDisposition::NoWrite`
+  always maps to `NoAction` before either planner even looks at its own
+  tracked state (`desired_profile_name` returns `None` and both `plan`
+  methods return immediately) -- proven end-to-end, not just against a
+  hand-built `Decision`, by
+  `mutating::tests::degraded_decision_from_the_real_reducer_never_reaches_the_executor`,
+  which builds a genuinely `Invalid` `TraceSample`, converts it with
+  `PolicyInput::from_trace_sample`, runs it through the real
+  `crate::policy::step`, and only then feeds the resulting `Decision` into
+  `MutatingPlanner::plan`, asserting `FakeActionExecutor::call_count() == 0`.
+  `policy.rs` itself was not touched -- confirmed by `git diff --stat`
+  showing only `src/action.rs`, `src/lib.rs`, `Makefile`,
+  `docs/impl-log/README.md`, `docs/design.md`, and this log changed by this
+  slice.
+- **Design/API -- mode separation (structural, per the task's required
+  shape):** `observe::ObservePlanner` has no executor field or type
+  parameter at all; `mutating::MutatingPlanner<X: ActionExecutor>` is the
+  only type that can call one. The `observe` submodule (from `pub mod
+  observe {` to the line closing it, immediately before `pub mod mutating
+  {`) contains zero occurrences of `crate::ec` or `crate::transaction` --
+  verified mechanically with `awk '/^pub mod observe \{/{flag=1} /^pub mod
+  mutating \{/{flag=0} flag' src/action.rs | grep -n "crate::ec\|crate::transaction"`,
+  which printed no matches, and recorded in this module's own top-of-file
+  doc comment (mirroring `record.rs`'s established "this module deliberately
+  has no EC transport, transaction, `SET`, or `AUTO_FAN_CTRL` import"
+  precedent). `observe::tests::never_produces_an_apply_profile_action` is
+  the data-level companion proof, mirroring `record.rs`'s own
+  `run_record_never_emits_a_proposed_or_completed_action_or_decision_record`:
+  a scripted grid of degraded and desired-profile decisions is fed through
+  `ObservePlanner` and every resulting `PlannedAction` is asserted to never
+  be `ApplyProfile`. `mutating::FakeActionExecutor` (the test double) also
+  never imports `crate::ec`; only `mutating::LinuxActionExecutor`
+  (`#[cfg(not(test))]`) and `mutating::classify_refusal`'s production half
+  do, and both require a real `E: crate::ec::ThermalEc` /
+  `H: crate::transaction::TransactionHost` type parameter to name, mirroring
+  `crate::transaction::LinuxTransactionHost`'s own established
+  `#[cfg(not(test))]` shape (`transaction.rs`'s doc comment, "Dry-run is
+  structurally unable to write").
+- **Design/API -- construction guard (invalid config never reaches a
+  planner):** `ObservePlanner::new`/`MutatingPlanner::new` both take `&`
+  `Configuration` and return `PlannerConstructionError::MissingPolicyConfig`
+  unless `Configuration::policy()` is `Some` -- the only way to obtain a
+  `Configuration` at all is `crate::config::validate`, so an unvalidated or
+  policy-absent configuration structurally cannot reach a planner.
+  `cannot_be_constructed_without_a_policy_configuration` (both planners)
+  proves the rejection with a fixture config that has profiles but no
+  `[policy]` table.
+- **Design/API -- refusal and ambiguity handling (adjudicated, recorded in
+  this module's own doc comment):** `mutating::ExecutorOutcome::Refused`
+  carries a `RefusalCategory`: `Transient` (most refusals -- a rejected
+  candidate, unreadable baseline, sibling-sensor drift, and so on) does
+  **not** update the planner's last-confirmed profile, so the identical
+  decision on the very next sample retries automatically
+  (`transient_refusal_does_not_update_last_applied_so_the_next_sample_retries`,
+  which asserts two executor calls for two identical decisions, the second
+  one succeeding). `Suppressing` (`crate::transaction::ApplyRefusal::LockContended`,
+  and a refusal whose evaluation carries a
+  `crate::thermal::ThermalRejectionReason::UnsupportedPlatform` reason)
+  additionally remembers the refused profile and returns `NoAction` without
+  calling the executor again while that profile stays the same, lifting the
+  moment the desired profile changes
+  (`suppressing_refusal_e_g_lock_contended_blocks_retries_until_the_profile_changes`,
+  three `plan` calls: refused, suppressed no-op, then a differing profile
+  that succeeds and re-enables calls). `ExecutorOutcome::Ambiguous` is
+  treated the same as `Suppressing` -- this module's own considered
+  extension beyond the two named categories, since automatically re-issuing
+  an unconfirmed transaction is exactly the "second blind write"
+  `crate::transaction`'s own module doc comment forbids one layer down
+  (`ambiguous_failure_surfaces_distinctly_and_is_never_silently_retried`).
+  `classify_refusal`'s two production classification branches are each
+  proven against a **real** `crate::transaction::ApplyRefusal` value, not a
+  hand-asserted mapping: `classify_refusal_marks_lock_contended_as_suppressing`
+  builds a genuine `ApplyRefusal::LockContended(LockError::Contended { .. })`;
+  `classify_refusal_marks_unsupported_platform_as_suppressing` calls the
+  real `crate::platform::SUPPORTED_PLATFORM.match_identity` against a
+  deliberately unsupported identity and the real
+  `crate::thermal::validate_candidate` to obtain a genuine `ThermalRefusal`,
+  then wraps it exactly as `LinuxActionExecutor` would;
+  `classify_refusal_marks_everything_else_as_transient` uses a real
+  `ProposeRefusal::IdentityUnreadable`. `classify_refusal` is exposed as
+  `pub(crate)` under `#[cfg(test)]` (and a plain private `fn` otherwise) so
+  these tests can call the identical function `LinuxActionExecutor` calls,
+  rather than re-deriving the classification rule in test code.
+- **Design/API -- readback drift and repair:** `MutatingPlanner::plan` takes
+  an explicit `verify_drift: bool`. When `false` and the desired profile is
+  unchanged, the executor is not called at all (`apply_success_confirms_the_profile_and_calls_the_executor_exactly_once`'s
+  second `plan` call proves zero additional calls). When `true`, the
+  executor is called even though the desired profile is unchanged;
+  `crate::transaction::apply_profile` always performs its own live `GET`
+  first and reports `NoOp` or `Applied` accordingly, so "drift then repair"
+  is simply an ordinary `Applied` outcome discovered on a verification
+  triggered call, not a separate code path
+  (`readback_drift_then_repair_is_an_ordinary_apply_outcome_on_a_verifying_call`:
+  first call applies, a same-profile no-verify call makes no second call, a
+  same-profile verify-requested call makes a second call and reports the
+  repair). The drift-check **cadence** (how often a real runtime loop sets
+  `verify_drift`) is explicitly left to Slice 4.7, per the task's own scope
+  boundary -- this slice only proves the mechanism.
+- **Automatic fan control (adjudicated, cited, not re-implemented):**
+  `crate::transaction::apply_profile` already asserts `AUTO_FAN_CTRL`
+  immediately after every fully verified `SET` (`transaction.rs`'s own
+  "`AUTO_FAN_CTRL` placement" doc section, and the
+  `ec.enable_automatic_fan_control()` call inside `apply_profile` itself,
+  `src/transaction.rs` line ~834). `LinuxActionExecutor::apply` calls
+  `crate::transaction::apply_profile` and nothing else that can write to
+  the EC; `grep -n "enable_automatic_fan_control\|set_thermal_config\|\.get_thermal_config"
+  src/action.rs` finds only this log's own prose citation, no call site --
+  this slice adds no second automatic-fan-control write path.
+  `observe::ObservePlanner` cannot assert it at all (no executor to call).
+  A standalone "assert automatic control once at process startup" invariant
+  is explicitly out of this slice's scope -- there is no process entry
+  point yet (Slice 4.9's own checklist already owns "test automatic fan
+  control assertion, initial profile apply"). `docs/design.md` §5 invariant
+  10 was amended in this same change to state explicitly that the
+  assertion applies only to a mutating invocation, never to observe-mode
+  operation, removing the ambiguity in "the program."
+- **Trace mapping (design §17, replay.rs's structural validation reused,
+  not re-implemented):** `trace_decision` builds `TraceDecision` from a
+  caller-supplied `previous_state` (the state passed into `crate::policy::step`)
+  and the resulting `Decision`; a `WriteDisposition::NoWrite` decision's
+  `desired_profile` field is the empty string, this slice's adjudicated
+  sentinel (TOML table keys, and therefore every real profile name, are
+  never empty) -- `trace_decision_uses_the_empty_string_sentinel_for_no_write`
+  proves it. `trace_action_from_endpoints` is the one place `TraceAction`'s
+  Kelvin fields are assembled; every other builder funnels through it.
+  `trace_action_for_profile` resolves a profile name against a validated
+  `Configuration` (`resolve_profile`, reusing `Configuration::profiles()`'s
+  already-resolved table -- the same table `baseline_profile_name`/
+  `boost_profile_name` are proven to resolve against) and reuses
+  `crate::profile::Profile::fan_off_kelvin`/`fan_max_kelvin` (`src/profile.rs`
+  lines 92-102) for the candidate endpoints -- the exact pure
+  Celsius-to-Kelvin seam `crate::transaction`'s own candidate construction
+  is built on, cited and reused rather than re-derived
+  (`trace_action_for_profile_reuses_the_resolved_profile_s_kelvin_endpoints`
+  asserts the exact Kelvin values against `Profile::fan_off_kelvin`/
+  `fan_max_kelvin`'s own output). `trace_action_from_diff` reuses
+  `crate::thermal::CandidateDiff` directly (`sensor`/`original`/`candidate`),
+  the identical seam `crate::transaction::propose_apply`/`apply_profile`
+  themselves return via `ValidatedCandidate::diff`; `LinuxActionExecutor`
+  maps every `ApplyOutcome::Completed` variant to its `CandidateDiff` via
+  this exact call, and test fixtures build one directly through
+  `CandidateDiff::for_restore` (the same `pub(crate)` constructor
+  `crate::transaction`'s own restore path already reuses, per that module's
+  doc comment, for an analogous "trusted data, not a fresh
+  `validate_candidate` result" reason).
+- **Round-trip proof (both modes), the task's explicit acceptance test:**
+  `tests::observe_mode_scripted_sequence_produces_a_replay_valid_trace` runs
+  a five-decision scripted sequence through `ObservePlanner`, emitting a
+  `Decision` + `ProposedAction` pair only for each of the three fresh
+  proposals (never for the repeated or `NoWrite` decisions), encodes with
+  `trace::encode_json_lines`, decodes, asserts the decoded records equal the
+  originals exactly (`assert_eq!(decoded, records)`), and runs
+  `replay::replay_records` with `replay::NullDecisionConsumer` (a record
+  never previously reused outside `replay.rs` itself), asserting `Ok` and an
+  unchanged record count.
+  `tests::mutating_mode_scripted_sequence_produces_a_replay_valid_trace`
+  does the same through `MutatingPlanner`/`FakeActionExecutor`, emitting
+  `Decision` + `ProposedAction` + `CompletedAction` (the completion built
+  from the exact same `CandidateDiff` the proposal used, satisfying
+  `replay.rs`'s exact sensor/candidate-Kelvin match rule between an
+  outstanding proposal and its completion) only for the one genuine
+  `ApplyProfile` action in its three-decision sequence. Both tests pass.
+- **Reuse, not duplication:** beyond the citations above, no new Kelvin
+  conversion, refusal taxonomy, or trace codec was written -- `action.rs`
+  contains zero `unsafe`, zero new `SemanticViolation`/`ThermalRejectionReason`
+  variant, and zero new JSON encode/decode logic; every fallible or
+  structural check it performs is a direct call into an existing typed API
+  (`Configuration::policy`, `Configuration::profiles`,
+  `Profile::fan_off_kelvin`/`fan_max_kelvin`, `CandidateDiff`'s accessors,
+  `crate::transaction::apply_profile`, `ThermalRejectionReason::UnsupportedPlatform`,
+  `trace::encode_json_lines`/`decode_json_lines`, `replay::replay_records`).
+- **Green:** `timeout 120s cargo test --lib action:: -- --nocapture` (112
+  tests reported by the filter, 21 of them this module's own -- the filter
+  substring `action::` also matches every `transaction::tests::*` path,
+  confirmed by inspection of the printed test names -- all passing).
+  `timeout 60s cargo fmt --all -- --check` clean after one `cargo fmt --all`
+  pass (reflowed several struct-literal/match-arm lines).
+  `timeout 240s cargo clippy --all-targets --all-features -- -D warnings`
+  clean after two rounds of fixes: `clippy::similar_names` (six local
+  bindings named `planned` in tests were judged too similar to the
+  `planner`/`executor` bindings in the same scope; renamed to `taken`/
+  `taken_again`/`taken_changed`/`no_verify_taken`/`verify_taken`, matching
+  no existing precedent in this codebase for that exact lint but following
+  its suggested resolution directly) and `clippy::doc_markdown` (one
+  un-backticked `PolicyConfig` in this module's own top-of-file doc
+  comment). `timeout 300s cargo test --all-targets --all-features`: 704
+  hardware-independent tests passed (up from Slice 4.5's 683; both hardware
+  integration tests remained ignored and were not selected), 0 failed.
+  `timeout 120s cargo +1.85.0 check --all-targets --all-features` passed
+  (this exercises `LinuxActionExecutor`/`classify_refusal`'s `#[cfg(not(test))]`
+  half too, since `--all-targets` compiles the library in its normal,
+  non-test profile as a dependency of the two binaries -- confirmed by the
+  check completing with zero errors, since a broken `#[cfg(not(test))]`
+  block would otherwise only surface here, never under `cargo test`).
+- **Makefile/tooling:** `make mutation-action` was added (`--features
+  mutation-testing --file src/action.rs --exclude-re 'LinuxActionExecutor'`,
+  mirroring `make mutation-status`'s `LinuxStatusHost` exclusion precedent
+  for the sole `cfg(not(test))` production adapter this slice introduces) --
+  **not run**, per the task's explicit instruction; a corresponding row was
+  added to `docs/impl-log/README.md`'s dependency/tooling table following
+  the established "implementation agent added the target and deferred
+  execution to the parent" phrasing.
+- **Safety:** no real `/proc`, `/sys`, DMI, hwmon, power-supply path, or
+  `/dev/cros_ec` was opened anywhere in this slice -- every mutating test
+  uses `FakeActionExecutor` (an in-memory queue, no `crate::ec` import at
+  all) or, for `classify_refusal`'s two production-branch tests, only pure
+  domain construction plus `crate::thermal::validate_candidate` called
+  directly with `Err(HwmonError::CrosEcNotFound)` telemetry (never a real
+  read). No ignored/hardware test, write-capable command, or git write
+  command ran (`git status --porcelain` shows only `src/action.rs`,
+  `src/lib.rs`, `Makefile`, `docs/impl-log/README.md`, `docs/design.md`,
+  and this log changed, plus the pre-existing, user-owned
+  `docs/impl-log/prompts/phase-3-claude.md` single-line diff, confirmed via
+  `git diff --stat` to be unchanged by this session and not read or
+  touched). No Cargo dependency, new `unsafe` code, or new binary was
+  added. `policy.rs` was not modified.
+- **Not validated here (parent-owned):** coverage
+  (`cargo +nightly-2026-07-18 llvm-cov`), `make check`, and `make
+  mutation-action` were deliberately not run.
+- **Not yet satisfied / honest scope note:** the drift-verification
+  **cadence** (how often, and under what runtime condition, a real daemon
+  loop would set `verify_drift: true`) is Slice 4.7's own scope, not
+  decided here -- this slice proves only the mechanism (an executor call
+  happens, and its outcome is handled identically to an ordinary apply,
+  whether or not the profile name changed). `LinuxActionExecutor` is not
+  wired into either binary and has no test exercising it against a real or
+  fake `ThermalEc` end-to-end (only its pure `classify_refusal` half is
+  directly tested); Slice 4.7/4.8 own wiring it into the daemon loop, and
+  `crate::transaction`'s own extensive `FakeEcTransport`-backed suite
+  already proves `apply_profile` itself end-to-end, so `LinuxActionExecutor`'s
+  own untested surface is exactly its thin `ApplyOutcome` ->
+  `ExecutorOutcome` mapping, not the transaction logic it delegates to.
+
+Parent broad gate and mutation (2026-07-19, orchestrator-run):
+
+- After independently inspecting the diff (the executor-free `ObservePlanner`
+  shape and its import-free module section, `MutatingPlanner`'s
+  confirmed/suppressed state machine and its retry rules, the replay
+  round-trip tests for both modes), the orchestrator's canonical
+  `timeout 500s make check` passed: 704 hardware-independent tests, then --
+  after the follow-ups below -- 706, with pinned-nightly coverage at 98.42%
+  workspace lines against the 98.2% floor.
+- First `MUTANTS_JOBS=1 make mutation-action` run: 30 mutants, 1 missed --
+  `PlannerConstructionError`'s `Display` replaced with empty output survived
+  (the same class as Slice 4.1's `StopBehavior` finding). The orchestrator
+  added the golden-string assertion directly to
+  `cannot_be_constructed_without_a_policy_configuration`, plus focused
+  assertions covering the previously unexercised `configuration()`
+  accessors on both planners and `FakeActionExecutor::calls`. Re-run: 30
+  mutants, 17 caught, 13 unviable, 0 missed, 0 timeouts.
+- `action.rs`'s remaining listed line misses are test-module `panic!`
+  guards and two never-taken test-helper match arms -- the accepted
+  instrumentation-artifact pattern, verified individually.
 
 ## Slice 4.7: deterministic foreground runtime
 

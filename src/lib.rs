@@ -3,6 +3,7 @@
 //! The implementation is currently being designed. See `docs/design.md` for
 //! the intended architecture and safety invariants.
 
+pub mod action;
 pub mod config;
 pub mod cpu;
 pub mod ec;

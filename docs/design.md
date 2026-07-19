@@ -139,7 +139,18 @@ The following invariants apply to every write:
 9. Dynamic profiles may initially be only as aggressive as, or more aggressive
    than, the configured baseline profile.
 10. Automatic fan control is asserted when the program starts and after any
-    recovery operation.
+    recovery operation. This applies only to a mutating daemon or CLI
+    invocation -- one capable of reaching `apply`/`restore`'s write-capable
+    transaction path. Observe-mode operation (`framework-fand --observe`, any
+    dry-run, `status`, `watch`, `record`, `replay`, or `explain`) never
+    asserts automatic fan control, or any other EC write, at all; it has no
+    way to construct or call the write-capable transport (Phase 4 Slice
+    4.6's `crate::action::observe` module is the concrete example of this
+    structural guarantee at the action-planning layer). This clause was
+    added during Phase 4 Slice 4.6's implementation, recorded in
+    `docs/impl-log/phase-4-policy-daemon.md`'s Slice 4.6 completion
+    evidence, to remove the ambiguity in "the program" between observe and
+    mutating invocations.
 
 If the daemon exits, the EC continues automatic control using the last applied
 profile. If it exits while in a more aggressive profile, the result is safe but
