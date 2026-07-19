@@ -8,15 +8,60 @@
 //! injected-capability parameter anywhere it could reach a clock, a file, or
 //! `crate::ec`/`crate::transaction`. This module imports neither.
 //!
-//! This slice defines the reducer's state/decision/reason *shapes* and a
-//! no-I/O shell only. It contains no transition threshold logic: Slices
-//! 4.3-4.5 implement Responsive->Boost, Boost->Responsive, and Degraded
-//! transitions. Until then, [`step`] always returns a "no transition, no
-//! write" [`Decision`] carrying an explicit [`Reason::RemainingResponsive`],
-//! [`Reason::RemainingBoost`], or [`Reason::RemainingDegraded`] variant --
-//! never a placeholder "not yet implemented" value -- so every already-typed
-//! dwell counter/timestamp the later slices need is exercised end to end
-//! before any comparison exists.
+//! Slice 4.2 defined the reducer's state/decision/reason *shapes* and a
+//! no-I/O shell with no transition threshold logic. Slice 4.3 (this change)
+//! implements the first real transition: `Responsive` -> `Boost` entry on
+//! measured CPU utilization and/or APU temperature rise (design §14).
+//! `Boost` -> `Responsive` dwell/exit (Slice 4.4) and `Degraded` transitions
+//! (Slice 4.5) are still unimplemented: `Boost` and `Degraded` samples still
+//! return the unchanged "remaining" shell decision Slice 4.2 established,
+//! carrying an explicit [`Reason::RemainingBoost`] or
+//! [`Reason::RemainingDegraded`] variant -- never a placeholder "not yet
+//! implemented" value.
+//!
+//! # Entry criteria (Slice 4.3, design §14)
+//!
+//! `Responsive` enters `Boost` when a *valid* sample's measured aggregate
+//! CPU utilization is at or above [`crate::config::PolicyConfig::enter_cpu_percent`],
+//! or its measured APU-rise ratio is at or above
+//! [`crate::config::PolicyConfig::enter_apu_rise_millidegrees_per_second`],
+//! or both (an OR of either signal alone or both together). **Decided rule:
+//! both comparisons are INCLUSIVE at the boundary** -- a measured value
+//! exactly equal to its threshold triggers entry, matching design §14's
+//! "at or above" wording; test names spell out `_inclusive` at exactly-at
+//! boundary cases. A missing measurement (`aggregate_cpu_percent`/`apu_rise`
+//! is `None` -- e.g. the sample's own upstream prerequisites were not met,
+//! such as no prior APU temperature to pair or a zero/backwards sampling
+//! interval, which `crate::sampler::apu_rise`/`elapsed_interval` already
+//! refuse) simply does not satisfy that criterion; it is not an error and
+//! never panics. An *invalid* sample ([`PolicyValidity::Invalid`]) never
+//! enters `Boost` regardless of measured values -- for now it remains
+//! `Responsive` with the unchanged [`Reason::RemainingResponsive`] shell
+//! reason, an honest interim behavior Slice 4.5 will replace by redirecting
+//! invalid samples to `Degraded` instead.
+//!
+//! The APU-rise comparison is exact integer arithmetic
+//! ([`PolicyApuRise::is_at_least_millidegrees_per_second`], mirroring
+//! [`crate::sampler::ApuTemperatureRise::is_at_least_millidegrees_per_second`]'s
+//! widening-multiplication cross comparison byte-for-byte in terms of this
+//! module's own fields), never a float-rounded degrees-per-second ratio.
+//! This is only possible because [`crate::config::PolicyConfig`] now also
+//! validates and exposes `enter_apu_rise_c_per_second`'s exact millidegree-
+//! per-second integer derivation (Slice 4.3's extension to Slice 4.1's
+//! validation, `crate::config::SemanticViolation::PolicyRiseThresholdNotWholeMillidegrees`).
+//!
+//! # Disposition (Slice 4.3, adjudicated design decision)
+//!
+//! Every valid-state decision is now declarative rather than
+//! change-triggered: remaining (or newly entering) `Responsive` names
+//! [`crate::config::PolicyConfig::baseline_profile_name`] as the desired
+//! profile, and remaining (or newly entering) `Boost` names
+//! [`crate::config::PolicyConfig::boost_profile_name`]. This is a
+//! reducer-level "what profile should be active" fact, independent of the
+//! separate, later, runtime-level idempotency concern of not re-issuing an
+//! identical EC write every tick (design §14). [`WriteDisposition::NoWrite`]
+//! remains reserved for `Degraded` (Slice 4.5); this slice does not touch
+//! `Degraded`'s shell, which still always returns `NoWrite`.
 //!
 //! # Input-type decision (design §14 amendment)
 //!
@@ -86,6 +131,30 @@ impl PolicyApuRise {
     #[must_use]
     pub const fn elapsed_nanos(self) -> u64 {
         self.elapsed_nanos
+    }
+
+    /// Compares this measured rise against `threshold` millidegrees per
+    /// second (Phase 4 Slice 4.3) using the same exact, widening-arithmetic
+    /// cross multiplication as
+    /// [`crate::sampler::ApuTemperatureRise::is_at_least_millidegrees_per_second`]
+    /// -- never display rounding or a floating-point ratio -- so a rise
+    /// exactly at a threshold boundary compares identically no matter how
+    /// large `delta_millidegrees`/`elapsed_nanos` are (`u128` widening
+    /// arithmetic never overflows for any valid `i64`/`u64` pair, unlike a
+    /// naive `i64` multiplication). Duplicated here in terms of this type's
+    /// own fields, rather than delegating to that method, because this
+    /// policy-owned type has no way back to a real `ApuTemperatureRise`
+    /// (see this module's top-level input-type decision).
+    #[must_use]
+    pub fn is_at_least_millidegrees_per_second(self, threshold: i64) -> bool {
+        let Ok(threshold) = u64::try_from(threshold) else {
+            return true;
+        };
+        let Ok(delta) = u128::try_from(self.delta_millidegrees) else {
+            return false;
+        };
+        delta.saturating_mul(1_000_000_000)
+            >= u128::from(threshold) * u128::from(self.elapsed_nanos)
     }
 }
 
@@ -348,15 +417,81 @@ impl fmt::Display for WriteDisposition {
     }
 }
 
-/// A structured reason [`step`] reached its [`Decision`], carrying the exact
-/// values it was decided on. This slice's shell has no threshold to compare
-/// against yet, so every variant carries only the current state's own
-/// already-typed data -- never an invented comparison.
+/// The exact CPU-utilization comparison that triggered `Responsive` ->
+/// `Boost` entry (design §14, Phase 4 Slice 4.3): measured aggregate CPU
+/// utilization at or above the configured entry threshold. **Inclusive at
+/// the boundary** -- `measured == threshold` triggers (this slice's decided
+/// rule) -- carried here as the exact typed values compared, never a
+/// re-derived string.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CpuEntryTrigger {
+    pub measured: CpuUtilization,
+    pub threshold: CpuUtilization,
+}
+
+impl fmt::Display for CpuEntryTrigger {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "cpu {} >= threshold {}",
+            self.measured, self.threshold
+        )
+    }
+}
+
+/// The exact APU-rise comparison that triggered `Responsive` -> `Boost`
+/// entry (design §14, Phase 4 Slice 4.3): the measured
+/// millidegree/nanosecond ratio at or above the configured integer
+/// millidegrees-per-second threshold
+/// ([`crate::config::PolicyConfig::enter_apu_rise_millidegrees_per_second`]),
+/// compared with [`PolicyApuRise::is_at_least_millidegrees_per_second`]'s
+/// exact widening arithmetic -- never a float-rounded ratio. **Inclusive at
+/// the boundary**, mirroring [`CpuEntryTrigger`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RiseEntryTrigger {
+    pub measured_delta_millidegrees: i64,
+    pub measured_elapsed_nanos: u64,
+    pub threshold_millidegrees_per_second: i64,
+}
+
+impl fmt::Display for RiseEntryTrigger {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "rise {}m\u{b0}C over {}ns >= threshold {}m\u{b0}C/s",
+            self.measured_delta_millidegrees,
+            self.measured_elapsed_nanos,
+            self.threshold_millidegrees_per_second
+        )
+    }
+}
+
+/// A structured reason [`step`] reached its [`Decision`], carrying the exact
+/// values it was decided on. Every variant carries only already-typed data
+/// -- never a re-derived string -- and (Slice 4.3 onward) [`EnteringBoost`]
+/// carries exactly which signal(s) triggered, and the exact measured and
+/// threshold values compared for each.
+///
+/// [`EnteringBoost`]: Reason::EnteringBoost
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Reason {
-    /// Slice 4.2's shell: `Responsive` has no entry criteria implemented
-    /// yet (Slice 4.3).
+    /// `Responsive` remains `Responsive`: on a valid sample, neither entry
+    /// criterion was satisfied (each measurement was below its threshold,
+    /// or missing); on an invalid sample, entry is refused outright
+    /// regardless of measured values (Slice 4.3 -- Slice 4.5 will redirect
+    /// invalid samples to `Degraded` instead of this variant).
     RemainingResponsive,
+    /// `Responsive` -> `Boost`: at least one entry criterion was satisfied
+    /// on a valid sample (design §14's OR of either signal alone or both
+    /// together). `cpu_triggered`/`rise_triggered` is `Some` for exactly
+    /// the signal(s) that were actually at or above their threshold --
+    /// `None` when that signal's measurement was missing or below
+    /// threshold. At least one is always `Some` (`step` only constructs
+    /// this variant when true).
+    EnteringBoost {
+        cpu_triggered: Option<CpuEntryTrigger>,
+        rise_triggered: Option<RiseEntryTrigger>,
+    },
     /// Slice 4.2's shell: `Boost` has no dwell/exit criteria implemented
     /// yet (Slice 4.4).
     RemainingBoost {
@@ -371,8 +506,25 @@ pub enum Reason {
 impl fmt::Display for Reason {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::RemainingResponsive => formatter
-                .write_str("remaining responsive: no entry criteria implemented until slice 4.3"),
+            Self::RemainingResponsive => {
+                formatter.write_str("remaining responsive: no entry criteria satisfied")
+            }
+            Self::EnteringBoost {
+                cpu_triggered,
+                rise_triggered,
+            } => {
+                formatter.write_str("entering boost (")?;
+                match cpu_triggered {
+                    Some(cpu) => write!(formatter, "{cpu}")?,
+                    None => formatter.write_str("cpu not triggered")?,
+                }
+                formatter.write_str("; ")?;
+                match rise_triggered {
+                    Some(rise) => write!(formatter, "{rise}")?,
+                    None => formatter.write_str("rise not triggered")?,
+                }
+                formatter.write_str(")")
+            }
             Self::RemainingBoost {
                 boost_started_at,
                 low_load_dwell_samples,
@@ -393,31 +545,90 @@ impl fmt::Display for Reason {
 
 /// [`step`]'s complete output: the next state, whether a write may be
 /// requested, and a structured reason.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Decision {
     pub next_state: PolicyState,
     pub disposition: WriteDisposition,
     pub reason: Reason,
 }
 
+/// Evaluates `Responsive`'s two entry criteria against a valid sample
+/// (design §14, Phase 4 Slice 4.3): aggregate CPU utilization and APU-rise,
+/// each compared INCLUSIVE of its configured threshold (this slice's
+/// decided rule). A missing measurement (`None`) simply does not satisfy
+/// that criterion -- never an error. Returns `(cpu_triggered,
+/// rise_triggered)`; the caller enters `Boost` when at least one is `Some`.
+fn evaluate_entry_criteria(
+    config: &PolicyConfig,
+    sample: &PolicyInput,
+) -> (Option<CpuEntryTrigger>, Option<RiseEntryTrigger>) {
+    let threshold = config.enter_cpu_percent();
+    let cpu_triggered = sample
+        .aggregate_cpu_percent()
+        .filter(|measured| *measured >= threshold)
+        .map(|measured| CpuEntryTrigger {
+            measured,
+            threshold,
+        });
+
+    let threshold_millidegrees_per_second = config.enter_apu_rise_millidegrees_per_second();
+    let rise_triggered = sample
+        .apu_rise()
+        .filter(|rise| rise.is_at_least_millidegrees_per_second(threshold_millidegrees_per_second))
+        .map(|rise| RiseEntryTrigger {
+            measured_delta_millidegrees: rise.delta_millidegrees(),
+            measured_elapsed_nanos: rise.elapsed_nanos(),
+            threshold_millidegrees_per_second,
+        });
+
+    (cpu_triggered, rise_triggered)
+}
+
 /// The pure policy reducer (design §14).
 ///
-/// This slice (4.2) intentionally ignores `config` and `sample`: no
-/// threshold comparison exists yet (Responsive->Boost, Boost->Responsive,
-/// and Degraded transitions are Slices 4.3-4.5). Every call returns the
-/// input state unchanged, [`WriteDisposition::NoWrite`], and a
-/// `Reason::Remaining*` variant carrying that state's own dwell data. This
+/// `Responsive` -> `Boost` entry is implemented (Phase 4 Slice 4.3, see this
+/// module's top-of-file doc comment for the decided entry-criteria and
+/// disposition rules). `Boost`'s dwell/exit criteria (Slice 4.4) and
+/// `Degraded`'s recovery criteria (Slice 4.5) remain unimplemented: those
+/// two states still return their Slice-4.2-era "remaining" shell decision,
+/// unchanged except `Boost`'s disposition now also names the boost profile
+/// (a declarative fact that required no new dwell logic to add). This
 /// function never reads a clock or file, sleeps, logs, or executes an
 /// action -- its signature (only shared references in, one owned value out)
 /// is the proof.
 #[must_use]
-pub fn step(_config: &PolicyConfig, state: &PolicyState, _sample: &PolicyInput) -> Decision {
+pub fn step(config: &PolicyConfig, state: &PolicyState, sample: &PolicyInput) -> Decision {
     match *state {
-        PolicyState::Responsive => Decision {
-            next_state: PolicyState::Responsive,
-            disposition: WriteDisposition::NoWrite,
-            reason: Reason::RemainingResponsive,
-        },
+        PolicyState::Responsive => {
+            let (cpu_triggered, rise_triggered) = if sample.validity() == PolicyValidity::Valid {
+                evaluate_entry_criteria(config, sample)
+            } else {
+                (None, None)
+            };
+            if cpu_triggered.is_some() || rise_triggered.is_some() {
+                Decision {
+                    next_state: PolicyState::Boost {
+                        boost_started_at: sample.timestamp(),
+                        low_load_dwell_samples: 0,
+                    },
+                    disposition: WriteDisposition::DesiredProfile(
+                        config.boost_profile_name().to_owned(),
+                    ),
+                    reason: Reason::EnteringBoost {
+                        cpu_triggered,
+                        rise_triggered,
+                    },
+                }
+            } else {
+                Decision {
+                    next_state: PolicyState::Responsive,
+                    disposition: WriteDisposition::DesiredProfile(
+                        config.baseline_profile_name().to_owned(),
+                    ),
+                    reason: Reason::RemainingResponsive,
+                }
+            }
+        }
         PolicyState::Boost {
             boost_started_at,
             low_load_dwell_samples,
@@ -426,7 +637,7 @@ pub fn step(_config: &PolicyConfig, state: &PolicyState, _sample: &PolicyInput) 
                 boost_started_at,
                 low_load_dwell_samples,
             },
-            disposition: WriteDisposition::NoWrite,
+            disposition: WriteDisposition::DesiredProfile(config.boost_profile_name().to_owned()),
             reason: Reason::RemainingBoost {
                 boost_started_at,
                 low_load_dwell_samples,
@@ -714,7 +925,7 @@ mod tests {
     fn reason_golden_encoding_for_every_variant() {
         assert_eq!(
             Reason::RemainingResponsive.to_string(),
-            "remaining responsive: no entry criteria implemented until slice 4.3"
+            "remaining responsive: no entry criteria satisfied"
         );
         assert_eq!(
             Reason::RemainingBoost {
@@ -730,6 +941,65 @@ mod tests {
             }
             .to_string(),
             "remaining degraded (3 consecutive valid samples): no recovery criteria implemented until slice 4.5"
+        );
+    }
+
+    #[test]
+    fn cpu_entry_trigger_golden_encoding() {
+        let trigger = CpuEntryTrigger {
+            measured: CpuUtilization::new(25.0).expect("valid"),
+            threshold: CpuUtilization::new(20.0).expect("valid"),
+        };
+        assert_eq!(trigger.to_string(), "cpu 25% >= threshold 20%");
+    }
+
+    #[test]
+    fn rise_entry_trigger_golden_encoding() {
+        let trigger = RiseEntryTrigger {
+            measured_delta_millidegrees: 4_000,
+            measured_elapsed_nanos: 1_000_000_000,
+            threshold_millidegrees_per_second: 4_000,
+        };
+        assert_eq!(
+            trigger.to_string(),
+            "rise 4000m\u{b0}C over 1000000000ns >= threshold 4000m\u{b0}C/s"
+        );
+    }
+
+    #[test]
+    fn entering_boost_reason_golden_encoding_for_every_trigger_combination() {
+        let cpu = CpuEntryTrigger {
+            measured: CpuUtilization::new(25.0).expect("valid"),
+            threshold: CpuUtilization::new(20.0).expect("valid"),
+        };
+        let rise = RiseEntryTrigger {
+            measured_delta_millidegrees: 4_000,
+            measured_elapsed_nanos: 1_000_000_000,
+            threshold_millidegrees_per_second: 4_000,
+        };
+        assert_eq!(
+            Reason::EnteringBoost {
+                cpu_triggered: Some(cpu),
+                rise_triggered: None,
+            }
+            .to_string(),
+            "entering boost (cpu 25% >= threshold 20%; rise not triggered)"
+        );
+        assert_eq!(
+            Reason::EnteringBoost {
+                cpu_triggered: None,
+                rise_triggered: Some(rise),
+            }
+            .to_string(),
+            "entering boost (cpu not triggered; rise 4000m\u{b0}C over 1000000000ns >= threshold 4000m\u{b0}C/s)"
+        );
+        assert_eq!(
+            Reason::EnteringBoost {
+                cpu_triggered: Some(cpu),
+                rise_triggered: Some(rise),
+            }
+            .to_string(),
+            "entering boost (cpu 25% >= threshold 20%; rise 4000m\u{b0}C over 1000000000ns >= threshold 4000m\u{b0}C/s)"
         );
     }
 
@@ -942,7 +1212,7 @@ mod tests {
         assert_eq!(input.apu_rise(), None);
     }
 
-    // ---- step shell behavior --------------------------------------------
+    // ---- step shell behavior (Boost/Degraded, unchanged by Slice 4.3) ----
 
     fn arbitrary_input() -> PolicyInput {
         let (_, second) = valid_telemetry_pair();
@@ -950,26 +1220,23 @@ mod tests {
     }
 
     #[test]
-    fn step_from_responsive_stays_responsive_with_no_write() {
-        let decision = step(
-            &policy_config(),
-            &PolicyState::Responsive,
-            &arbitrary_input(),
-        );
-        assert_eq!(decision.next_state, PolicyState::Responsive);
-        assert_eq!(decision.disposition, WriteDisposition::NoWrite);
-        assert_eq!(decision.reason, Reason::RemainingResponsive);
-    }
-
-    #[test]
     fn step_from_boost_stays_boost_and_preserves_dwell_data() {
+        // Slice 4.4 still owns Boost's dwell/exit criteria: the state and
+        // reason are unchanged from Slice 4.2's shell. Only the
+        // disposition changes in this slice, from `NoWrite` to the
+        // declarative `DesiredProfile(boost)` (this slice's adjudicated
+        // disposition decision) -- reading `config.boost_profile_name()`
+        // required no new dwell logic.
         let state = PolicyState::Boost {
             boost_started_at: seconds(5),
             low_load_dwell_samples: 2,
         };
         let decision = step(&policy_config(), &state, &arbitrary_input());
         assert_eq!(decision.next_state, state);
-        assert_eq!(decision.disposition, WriteDisposition::NoWrite);
+        assert_eq!(
+            decision.disposition,
+            WriteDisposition::DesiredProfile("boost".to_owned())
+        );
         assert_eq!(
             decision.reason,
             Reason::RemainingBoost {
@@ -981,6 +1248,8 @@ mod tests {
 
     #[test]
     fn step_from_degraded_stays_degraded_and_preserves_previous_context() {
+        // Unchanged by this slice: `NoWrite` remains reserved for
+        // `Degraded` until Slice 4.5.
         let state = PolicyState::Degraded {
             consecutive_valid_samples: 1,
             previous: PreviousPolicyState::Boost {
@@ -1010,9 +1279,9 @@ mod tests {
         let first = step(&config, &state, &input);
         let second = step(&config, &state, &input);
         assert_eq!(first, second);
-        // Distinct config/sample values (with the state held fixed) never
-        // change this slice's shell decision either -- there is no
-        // threshold comparison implemented yet to react to them.
+        // `Boost`'s shell still does not read `sample` at all in this
+        // slice (dwell/exit criteria are Slice 4.4): a distinct sample,
+        // state held fixed, still produces the identical decision.
         let other_input = {
             let (first_sample, _) = valid_telemetry_pair();
             PolicyInput::from_telemetry_sample(&first_sample)
@@ -1021,12 +1290,8 @@ mod tests {
         assert_eq!(first, third);
     }
 
-    #[test]
-    fn step_never_touches_config_or_sample_fields_beyond_the_state() {
-        // A second, differently-configured PolicyConfig produces the exact
-        // same shell decision for the same state: proof by observation that
-        // `step` does not read `config` in this slice.
-        let responsive_only_source = "version = 1\n\
+    fn other_policy_config() -> PolicyConfig {
+        let source = "version = 1\n\
              baseline_profile = \"responsive\"\n\
              \n\
              [profiles.responsive.apu]\n\
@@ -1039,24 +1304,431 @@ mod tests {
              \n\
              [policy]\n\
              sample_interval_ms = 2000\n\
-             enter_cpu_percent = 30.0\n\
-             enter_apu_rise_c_per_second = 6.0\n\
+             enter_cpu_percent = 50.0\n\
+             enter_apu_rise_c_per_second = 10.0\n\
              minimum_boost_seconds = 10\n\
              exit_cpu_percent = 5.0\n\
              exit_apu_below_c = 60\n\
              exit_valid_samples = 5\n\
              boost_profile = \"boost\"\n";
-        let document = config::parse(responsive_only_source).expect("valid syntax");
+        let document = config::parse(source).expect("valid syntax");
         let configuration: Configuration =
             config::validate(&document, &direct_apu_profile_policy()).expect("valid semantics");
-        let other_config = configuration.policy().expect("policy present").clone();
+        configuration.policy().expect("policy present").clone()
+    }
 
-        let decision_a = step(
-            &policy_config(),
-            &PolicyState::Responsive,
-            &arbitrary_input(),
+    #[test]
+    fn responsive_entry_decisions_now_read_configured_thresholds() {
+        // Slice 4.2's shell-era invariant "step never touches config" no
+        // longer holds for `Responsive`: entry criteria (this slice) *are*
+        // config thresholds. `arbitrary_input()`'s 40% CPU utilization is
+        // at or above `policy_config()`'s 20% enter threshold (enters
+        // boost) but strictly below `other_policy_config()`'s 50% enter
+        // threshold; its 4000 m°C/s rise is at or above `policy_config()`'s
+        // 4000 m°C/s threshold but strictly below `other_policy_config()`'s
+        // 10000 m°C/s threshold. The identical input therefore now produces
+        // genuinely different decisions under the two configs.
+        let input = arbitrary_input();
+        let entered = step(&policy_config(), &PolicyState::Responsive, &input);
+        assert_eq!(
+            entered.next_state,
+            PolicyState::Boost {
+                boost_started_at: input.timestamp(),
+                low_load_dwell_samples: 0,
+            }
         );
-        let decision_b = step(&other_config, &PolicyState::Responsive, &arbitrary_input());
-        assert_eq!(decision_a, decision_b);
+
+        let remained = step(&other_policy_config(), &PolicyState::Responsive, &input);
+        assert_eq!(remained.next_state, PolicyState::Responsive);
+        assert_eq!(remained.reason, Reason::RemainingResponsive);
+        assert_ne!(entered, remained);
+    }
+
+    // ---- step: Responsive -> Boost entry criteria (Slice 4.3) -----------
+
+    /// Builds a [`PolicyInput`] with exact, independently controlled
+    /// aggregate CPU percent and APU-rise fields via [`TraceSample`] (whose
+    /// raw fields carry no domain-bounds checking beyond finiteness --
+    /// unlike a real [`TelemetrySample`], which would require running the
+    /// full hwmon/`/proc/stat` pipeline for every boundary value tested
+    /// here). `context`/`temperatures_millicelsius` reuse
+    /// [`valid_trace_sample`]'s fixture defaults, which this slice's entry
+    /// criteria never inspect.
+    fn trace_input(
+        monotonic_ns: u64,
+        valid: bool,
+        aggregate_cpu_percent: Option<f64>,
+        apu_rise: Option<(i64, u64)>,
+    ) -> PolicyInput {
+        let mut sample = valid_trace_sample();
+        sample.monotonic_ns = monotonic_ns;
+        sample.validity = if valid {
+            TraceValidity {
+                valid: true,
+                issues: Vec::new(),
+            }
+        } else {
+            TraceValidity {
+                valid: false,
+                issues: vec![TraceIssue {
+                    category: "hwmon".into(),
+                    detail: "stale epoch".into(),
+                    context: "temp4_input".into(),
+                }],
+            }
+        };
+        sample.cpu_utilization = aggregate_cpu_percent.map(|percent| TraceCpuUtilization {
+            aggregate_percent: Some(percent),
+            cores: Vec::new(),
+        });
+        sample.apu_rise =
+            apu_rise.map(
+                |(delta_millidegrees, elapsed_nanos)| TraceApuTemperatureRise {
+                    delta_millidegrees,
+                    elapsed_nanos,
+                },
+            );
+        PolicyInput::from_trace_sample(&sample).expect("test fixture is a valid recorded sample")
+    }
+
+    fn enter_boost(config: &PolicyConfig, input: &PolicyInput) -> Decision {
+        step(config, &PolicyState::Responsive, input)
+    }
+
+    // -- CPU utilization boundary (enter_cpu_percent = 20.0%) --
+
+    #[test]
+    fn cpu_strictly_below_entry_threshold_remains_responsive() {
+        let input = trace_input(1, true, Some(19.999), None);
+        let decision = enter_boost(&policy_config(), &input);
+        assert_eq!(decision.next_state, PolicyState::Responsive);
+        assert_eq!(decision.reason, Reason::RemainingResponsive);
+        assert_eq!(
+            decision.disposition,
+            WriteDisposition::DesiredProfile("responsive".to_owned())
+        );
+    }
+
+    #[test]
+    fn cpu_exactly_at_entry_threshold_enters_boost_inclusive() {
+        // Decided rule: entry comparisons are INCLUSIVE -- measured ==
+        // threshold enters.
+        let input = trace_input(1, true, Some(20.0), None);
+        let config = policy_config();
+        let decision = enter_boost(&config, &input);
+        assert_eq!(
+            decision.next_state,
+            PolicyState::Boost {
+                boost_started_at: input.timestamp(),
+                low_load_dwell_samples: 0,
+            }
+        );
+        assert_eq!(
+            decision.disposition,
+            WriteDisposition::DesiredProfile("boost".to_owned())
+        );
+        assert_eq!(
+            decision.reason,
+            Reason::EnteringBoost {
+                cpu_triggered: Some(CpuEntryTrigger {
+                    measured: CpuUtilization::new(20.0).unwrap(),
+                    threshold: config.enter_cpu_percent(),
+                }),
+                rise_triggered: None,
+            }
+        );
+    }
+
+    #[test]
+    fn cpu_strictly_above_entry_threshold_enters_boost() {
+        let input = trace_input(1, true, Some(25.0), None);
+        let decision = enter_boost(&policy_config(), &input);
+        assert!(matches!(decision.next_state, PolicyState::Boost { .. }));
+        assert!(matches!(
+            decision.reason,
+            Reason::EnteringBoost {
+                cpu_triggered: Some(_),
+                rise_triggered: None,
+            }
+        ));
+    }
+
+    // -- APU rise boundary (enter_apu_rise_c_per_second = 4.0 ->
+    // 4000 m°C/s) --
+
+    #[test]
+    fn apu_rise_strictly_below_entry_threshold_remains_responsive() {
+        let input = trace_input(1, true, None, Some((3_999, 1_000_000_000)));
+        let decision = enter_boost(&policy_config(), &input);
+        assert_eq!(decision.next_state, PolicyState::Responsive);
+        assert_eq!(decision.reason, Reason::RemainingResponsive);
+    }
+
+    #[test]
+    fn apu_rise_exactly_at_entry_threshold_enters_boost_inclusive() {
+        // Decided rule: entry comparisons are INCLUSIVE -- measured ==
+        // threshold enters.
+        let input = trace_input(1, true, None, Some((4_000, 1_000_000_000)));
+        let decision = enter_boost(&policy_config(), &input);
+        assert!(matches!(
+            decision.reason,
+            Reason::EnteringBoost {
+                cpu_triggered: None,
+                rise_triggered: Some(RiseEntryTrigger {
+                    measured_delta_millidegrees: 4_000,
+                    measured_elapsed_nanos: 1_000_000_000,
+                    threshold_millidegrees_per_second: 4_000,
+                }),
+            }
+        ));
+    }
+
+    #[test]
+    fn apu_rise_strictly_above_entry_threshold_enters_boost() {
+        let input = trace_input(1, true, None, Some((4_001, 1_000_000_000)));
+        let decision = enter_boost(&policy_config(), &input);
+        assert!(matches!(decision.next_state, PolicyState::Boost { .. }));
+    }
+
+    #[test]
+    fn apu_rise_exact_ratio_over_a_non_one_second_interval_enters_boost_inclusive() {
+        // 8000 m°C over 2s = exactly 4000 m°C/s: the same INCLUSIVE
+        // boundary as the 1-second case, reached through cross
+        // multiplication rather than a coincidentally round interval.
+        let input = trace_input(1, true, None, Some((8_000, 2_000_000_000)));
+        let decision = enter_boost(&policy_config(), &input);
+        assert!(matches!(decision.next_state, PolicyState::Boost { .. }));
+    }
+
+    #[test]
+    fn apu_rise_exact_ratio_over_a_non_one_second_interval_remains_responsive_when_below() {
+        // 7999 m°C over 2s = 3999.5 m°C/s, strictly below 4000 m°C/s.
+        let input = trace_input(1, true, None, Some((7_999, 2_000_000_000)));
+        let decision = enter_boost(&policy_config(), &input);
+        assert_eq!(decision.next_state, PolicyState::Responsive);
+    }
+
+    // -- OR behavior: neither/cpu-only/rise-only/both (design §14) --
+
+    #[test]
+    fn step_remains_responsive_when_both_signals_are_missing_on_a_valid_sample() {
+        let input = trace_input(1, true, None, None);
+        let decision = enter_boost(&policy_config(), &input);
+        assert_eq!(decision.next_state, PolicyState::Responsive);
+        assert_eq!(decision.reason, Reason::RemainingResponsive);
+        assert_eq!(
+            decision.disposition,
+            WriteDisposition::DesiredProfile("responsive".to_owned())
+        );
+    }
+
+    #[test]
+    fn step_remains_responsive_when_both_signals_are_present_but_below_threshold() {
+        let input = trace_input(1, true, Some(10.0), Some((1_000, 1_000_000_000)));
+        let decision = enter_boost(&policy_config(), &input);
+        assert_eq!(decision.next_state, PolicyState::Responsive);
+        assert_eq!(decision.reason, Reason::RemainingResponsive);
+    }
+
+    #[test]
+    fn step_remains_responsive_when_rise_delta_is_negative_a_falling_temperature() {
+        // A falling temperature (negative delta_millidegrees) must never
+        // trigger rise entry end-to-end through step(), even paired with a
+        // long elapsed interval that would otherwise make a positive rise
+        // trivially exceed the threshold.
+        let input = trace_input(1, true, None, Some((-50_000, 1_000_000_000)));
+        let decision = enter_boost(&policy_config(), &input);
+        assert_eq!(decision.next_state, PolicyState::Responsive);
+        assert_eq!(decision.reason, Reason::RemainingResponsive);
+    }
+
+    #[test]
+    fn step_enters_boost_when_only_cpu_triggers_and_rise_is_missing() {
+        let input = trace_input(1, true, Some(25.0), None);
+        let decision = enter_boost(&policy_config(), &input);
+        assert!(matches!(
+            decision.reason,
+            Reason::EnteringBoost {
+                cpu_triggered: Some(_),
+                rise_triggered: None,
+            }
+        ));
+    }
+
+    #[test]
+    fn step_enters_boost_when_only_rise_triggers_and_cpu_is_missing() {
+        let input = trace_input(1, true, None, Some((4_001, 1_000_000_000)));
+        let decision = enter_boost(&policy_config(), &input);
+        assert!(matches!(
+            decision.reason,
+            Reason::EnteringBoost {
+                cpu_triggered: None,
+                rise_triggered: Some(_),
+            }
+        ));
+    }
+
+    #[test]
+    fn step_enters_boost_when_both_cpu_and_rise_trigger_together() {
+        let input = trace_input(1, true, Some(25.0), Some((4_001, 1_000_000_000)));
+        let decision = enter_boost(&policy_config(), &input);
+        assert!(matches!(
+            decision.reason,
+            Reason::EnteringBoost {
+                cpu_triggered: Some(_),
+                rise_triggered: Some(_),
+            }
+        ));
+    }
+
+    // -- invalid samples never enter boost --
+
+    #[test]
+    fn invalid_sample_does_not_enter_boost_even_when_measurements_exceed_thresholds() {
+        // Slice 4.5 will redirect invalid samples to `Degraded` instead;
+        // until then this is an honest interim behavior, not a hidden gap:
+        // an invalid sample simply cannot enter `Boost`, even when its
+        // (untrustworthy) measured values would have triggered entry.
+        let input = trace_input(1, false, Some(100.0), Some((50_000, 1_000_000_000)));
+        let decision = enter_boost(&policy_config(), &input);
+        assert_eq!(decision.next_state, PolicyState::Responsive);
+        assert_eq!(decision.reason, Reason::RemainingResponsive);
+        assert_eq!(
+            decision.disposition,
+            WriteDisposition::DesiredProfile("responsive".to_owned())
+        );
+    }
+
+    // -- entry sets exact boost_started_at/dwell --
+
+    #[test]
+    fn entering_boost_sets_boost_started_at_to_the_triggering_samples_own_timestamp_exactly() {
+        let input = trace_input(42_000_000_000, true, Some(25.0), None);
+        let decision = enter_boost(&policy_config(), &input);
+        assert_eq!(
+            decision.next_state,
+            PolicyState::Boost {
+                boost_started_at: seconds(42),
+                low_load_dwell_samples: 0,
+            }
+        );
+    }
+
+    // -- idempotency --
+
+    #[test]
+    fn step_from_responsive_below_both_thresholds_is_idempotent_across_repeated_calls() {
+        let config = policy_config();
+        let input = trace_input(1, true, Some(10.0), Some((1_000, 1_000_000_000)));
+        let first = enter_boost(&config, &input);
+        let second = enter_boost(&config, &input);
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn step_from_responsive_entering_boost_is_idempotent_across_repeated_calls() {
+        let config = policy_config();
+        let input = trace_input(1, true, Some(25.0), Some((4_001, 1_000_000_000)));
+        let first = enter_boost(&config, &input);
+        let second = enter_boost(&config, &input);
+        assert_eq!(first, second);
+    }
+
+    // -- aggressiveness invariant --
+
+    #[test]
+    fn boost_profile_named_by_policy_config_is_never_less_aggressive_than_baseline_by_construction()
+    {
+        // `crate::config::validate`'s `validate_baseline_relationships`
+        // already rejects any profile (including `policy.boost_profile`)
+        // that is not at least as aggressive as `baseline_profile` -- this
+        // test pins that a config `validate` accepted truly carries that
+        // guarantee end to end for the exact profiles this slice's
+        // `EnteringBoost`/`RemainingBoost` dispositions name.
+        let source = "version = 1\n\
+             baseline_profile = \"responsive\"\n\
+             \n\
+             [profiles.responsive.apu]\n\
+             fan_off_c = 55\n\
+             fan_max_c = 85\n\
+             \n\
+             [profiles.boost.apu]\n\
+             fan_off_c = 50\n\
+             fan_max_c = 80\n\
+             \n\
+             [policy]\n\
+             sample_interval_ms = 1000\n\
+             enter_cpu_percent = 20.0\n\
+             enter_apu_rise_c_per_second = 4.0\n\
+             minimum_boost_seconds = 5\n\
+             exit_cpu_percent = 10.0\n\
+             exit_apu_below_c = 65\n\
+             exit_valid_samples = 3\n\
+             boost_profile = \"boost\"\n";
+        let document = config::parse(source).expect("valid syntax");
+        let configuration: Configuration =
+            config::validate(&document, &direct_apu_profile_policy()).expect("valid semantics");
+        let policy = configuration.policy().expect("policy present");
+        let baseline = configuration.baseline_profile();
+        let (_, boost) = configuration
+            .profiles()
+            .iter()
+            .find(|(name, _)| name == policy.boost_profile_name())
+            .expect("policy.boost_profile always resolves once validate() succeeds");
+        assert!(boost.is_at_least_as_aggressive_as(baseline));
+    }
+
+    // ---- PolicyApuRise::is_at_least_millidegrees_per_second -------------
+    // (mirrors crate::sampler::ApuTemperatureRise's identical precedent,
+    // in terms of this policy-owned type's own fields.)
+
+    fn policy_apu_rise(delta_millidegrees: i64, elapsed_nanos: u64) -> PolicyApuRise {
+        trace_input(0, true, None, Some((delta_millidegrees, elapsed_nanos)))
+            .apu_rise()
+            .expect("apu_rise was populated by construction")
+    }
+
+    #[test]
+    fn policy_apu_rise_comparison_is_exact_at_the_millidegree_boundary() {
+        assert!(!policy_apu_rise(3_999, 1_000_000_000).is_at_least_millidegrees_per_second(4_000));
+        assert!(policy_apu_rise(4_000, 1_000_000_000).is_at_least_millidegrees_per_second(4_000));
+        assert!(policy_apu_rise(4_001, 1_000_000_000).is_at_least_millidegrees_per_second(4_000));
+    }
+
+    #[test]
+    fn policy_apu_rise_comparison_cross_multiplies_over_non_one_second_intervals() {
+        assert!(policy_apu_rise(8_000, 2_000_000_000).is_at_least_millidegrees_per_second(4_000));
+        assert!(!policy_apu_rise(7_999, 2_000_000_000).is_at_least_millidegrees_per_second(4_000));
+    }
+
+    #[test]
+    fn policy_apu_rise_comparison_uses_widening_arithmetic_for_values_that_would_overflow_naive_i64_multiplication()
+     {
+        // `i64::MAX * 1_000_000_000` overflows `i64` (and even `i64`
+        // multiplication in release mode would silently wrap); the
+        // production comparison must widen to `u128` before multiplying,
+        // exactly like `crate::sampler::ApuTemperatureRise`'s own
+        // precedent, so this neither panics nor gives a wrong answer.
+        let rise = policy_apu_rise(i64::MAX, 2_000_000_000);
+        assert!(rise.is_at_least_millidegrees_per_second(1_000));
+    }
+
+    #[test]
+    fn policy_apu_rise_comparison_treats_a_negative_threshold_as_always_satisfied() {
+        // Defensive only: policy.enter_apu_rise_c_per_second is validated to
+        // be strictly positive (SemanticViolation::PolicyRiseThresholdNotPositive
+        // in config.rs), so a negative threshold cannot reach here through
+        // validated config -- but if it somehow did, this must never falsely
+        // withhold entry, so any measured rise compares as "at least" a
+        // negative threshold.
+        assert!(policy_apu_rise(1, 1_000_000_000).is_at_least_millidegrees_per_second(-1));
+    }
+
+    #[test]
+    fn policy_apu_rise_comparison_rejects_a_falling_temperature_delta() {
+        // A negative delta_millidegrees means the APU cooled between the two
+        // samples, not rose; this must never compare as "at least" any
+        // non-negative threshold, however small.
+        assert!(!policy_apu_rise(-1, 1_000_000_000).is_at_least_millidegrees_per_second(0));
     }
 }

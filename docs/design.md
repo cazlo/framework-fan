@@ -545,6 +545,18 @@ exactly like `baseline_profile` does, and is subject to the same §5
 invariant 9 aggressiveness rule every non-baseline profile already satisfies:
 it must never be less aggressive than the baseline.
 
+`policy.enter_apu_rise_c_per_second` (an amendment made during Slice 4.3's
+implementation, recorded in `docs/impl-log/phase-4-policy-daemon.md`'s
+Slice 4.3 completion evidence) must also convert exactly to a whole number
+of millidegrees per second (`value * 1000`, with no floating-point
+rounding): the reducer (§14) compares this threshold against
+`crate::sampler::ApuTemperatureRise`'s raw integer millidegree/nanosecond
+fields using the same exact widening-arithmetic cross multiplication that
+type already uses, never a float-rounded degrees-per-second ratio, so the
+configured threshold itself must already be an exact integer number of
+millidegrees per second (e.g. `4.0` is accepted; `0.0001` and `4.001` are
+rejected).
+
 The initial implementation supports only the direct APU sensor. Other sensor
 curves require an explicit design amendment and dedicated measurements.
 

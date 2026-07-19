@@ -788,6 +788,19 @@ pub enum SemanticViolation {
         /// The non-positive value found.
         value: f64,
     },
+    /// `policy.enter_apu_rise_c_per_second` was finite and strictly
+    /// positive, but `value * 1000` is not an exact whole number of
+    /// millidegrees per second (e.g. `0.0001` -> `0.1`), or overflows `i64`.
+    /// The reducer (Phase 4 Slice 4.3) compares this threshold against
+    /// [`crate::sampler::ApuTemperatureRise`]'s raw
+    /// millidegree/nanosecond fields with exact integer widening
+    /// arithmetic, never a float-rounded comparison, so the configured
+    /// threshold itself must already be an exact integer number of
+    /// millidegrees per second.
+    PolicyRiseThresholdNotWholeMillidegrees {
+        /// The value found, whose `* 1000` was not an exact integer.
+        value: f64,
+    },
     /// `policy.exit_cpu_percent` was not strictly below
     /// `policy.enter_cpu_percent`.
     PolicyExitCpuPercentNotBelowEnter {
@@ -918,6 +931,11 @@ impl fmt::Display for SemanticViolation {
                 formatter,
                 "policy.enter_apu_rise_c_per_second {value} must be strictly positive"
             ),
+            Self::PolicyRiseThresholdNotWholeMillidegrees { value } => write!(
+                formatter,
+                "policy.enter_apu_rise_c_per_second {value} must convert to a whole number of \
+                 millidegrees per second (value * 1000 must be an exact integer)"
+            ),
             Self::PolicyExitCpuPercentNotBelowEnter { exit, enter } => write!(
                 formatter,
                 "policy.exit_cpu_percent {exit} must be strictly below policy.enter_cpu_percent {enter}"
@@ -1002,20 +1020,27 @@ impl fmt::Display for StopBehavior {
 /// tuning (design §14), not silent defaults this type would ever fill in.
 ///
 /// `enter_apu_rise_c_per_second` is kept as the finite, strictly positive
-/// degrees-Celsius-per-second value design §15 documents; deciding how a
-/// future reducer compares it against [`crate::sampler::ApuTemperatureRise`]
-/// (which works in raw millidegrees/nanoseconds, not floating degrees per
-/// second) is left to the slice that implements that comparison.
+/// degrees-Celsius-per-second value design §15 documents (and is still what
+/// [`crate::trace::ConfigurationDigest`] folds in, unchanged since Slice
+/// 4.1); `enter_apu_rise_millidegrees_per_second` is its exact derived
+/// integer form (Phase 4 Slice 4.3), validated at parse time to convert
+/// exactly (`value * 1000`, no rounding) so the reducer can compare it
+/// against [`crate::sampler::ApuTemperatureRise`]'s raw
+/// millidegree/nanosecond fields with the same integer widening arithmetic
+/// that type's own `is_at_least_millidegrees_per_second` uses, never a
+/// float-rounded comparison.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PolicyConfig {
     sample_interval: Duration,
     enter_cpu_percent: CpuUtilization,
     enter_apu_rise_c_per_second: f64,
+    enter_apu_rise_millidegrees_per_second: i64,
     minimum_boost: Duration,
     exit_cpu_percent: CpuUtilization,
     exit_apu_below_c: Celsius,
     exit_valid_samples: u32,
     boost_profile: String,
+    baseline_profile: String,
 }
 
 impl PolicyConfig {
@@ -1036,6 +1061,15 @@ impl PolicyConfig {
     #[must_use]
     pub const fn enter_apu_rise_c_per_second(&self) -> f64 {
         self.enter_apu_rise_c_per_second
+    }
+
+    /// Returns the exact millidegree-Celsius-per-second derivation of
+    /// `enter_apu_rise_c_per_second` (`value * 1000`), validated exact at
+    /// parse time (Phase 4 Slice 4.3) so the reducer never has to re-derive
+    /// or float-round it.
+    #[must_use]
+    pub const fn enter_apu_rise_millidegrees_per_second(&self) -> i64 {
+        self.enter_apu_rise_millidegrees_per_second
     }
 
     /// Returns the configured minimum boost duration.
@@ -1067,6 +1101,15 @@ impl PolicyConfig {
     #[must_use]
     pub fn boost_profile_name(&self) -> &str {
         &self.boost_profile
+    }
+
+    /// Returns the name of the profile the reducer applies while
+    /// `Responsive` (Phase 4 Slice 4.3) -- the same name as the top-level
+    /// `baseline_profile`, resolved once at validation time so the reducer
+    /// never has to re-resolve it through [`Configuration`].
+    #[must_use]
+    pub fn baseline_profile_name(&self) -> &str {
+        &self.baseline_profile
     }
 }
 
@@ -1190,7 +1233,9 @@ pub fn validate(
     let profiles = validate_profiles_table(root, policy, &mut violations);
     validate_baseline_relationships(baseline_name.as_deref(), &profiles, &mut violations);
     let policy_config = match root.get("policy") {
-        Some(Node::Table(table)) => validate_policy_fields(table, &profiles, &mut violations),
+        Some(Node::Table(table)) => {
+            validate_policy_fields(table, baseline_name.as_deref(), &profiles, &mut violations)
+        }
         _ => None,
     };
 
@@ -1406,8 +1451,16 @@ fn validate_baseline_relationships(
 /// unknown keys, run cross-field checks against whichever fields did
 /// resolve, then use `?` to bail out only once every field is confirmed
 /// present so the caller still sees every other violation collected above.
+///
+/// `baseline_name` is the already-validated top-level `baseline_profile`
+/// (Phase 4 Slice 4.3): its resolution against `profiles` was already
+/// proven, or already reported as [`SemanticViolation::UnknownBaselineProfile`],
+/// by [`validate_baseline_relationships`], so this function only re-resolves
+/// the name against `profiles` -- it never pushes a new violation for an
+/// unresolved baseline.
 fn validate_policy_fields(
     table: &Table,
+    baseline_name: Option<&str>,
     profiles: &[(String, Profile)],
     violations: &mut Vec<SemanticViolation>,
 ) -> Option<PolicyConfig> {
@@ -1418,8 +1471,7 @@ fn validate_policy_fields(
         violations,
     );
     let enter_cpu_percent = read_policy_percent("enter_cpu_percent", table, violations);
-    let enter_apu_rise_c_per_second =
-        read_policy_rise("enter_apu_rise_c_per_second", table, violations);
+    let enter_apu_rise = read_policy_rise("enter_apu_rise_c_per_second", table, violations);
     let minimum_boost = read_policy_positive_duration(
         "minimum_boost_seconds",
         table,
@@ -1430,6 +1482,12 @@ fn validate_policy_fields(
     let exit_apu_below_c = read_policy_celsius("exit_apu_below_c", table, violations);
     let exit_valid_samples = read_policy_positive_count("exit_valid_samples", table, violations);
     let boost_profile = read_boost_profile(table, profiles, violations);
+    let baseline_profile_name = baseline_name.and_then(|name| {
+        profiles
+            .iter()
+            .find(|(profile_name, _)| profile_name == name)
+            .map(|(profile_name, _)| profile_name.clone())
+    });
 
     for (key, _) in table.entries() {
         if !POLICY_KEYS.contains(&key.as_str()) {
@@ -1457,12 +1515,15 @@ fn validate_policy_fields(
     Some(PolicyConfig {
         sample_interval: sample_interval?,
         enter_cpu_percent: enter_cpu_percent?,
-        enter_apu_rise_c_per_second: enter_apu_rise_c_per_second?,
+        enter_apu_rise_c_per_second: enter_apu_rise.map(|(raw, _)| raw)?,
+        enter_apu_rise_millidegrees_per_second: enter_apu_rise
+            .map(|(_, millidegrees)| millidegrees)?,
         minimum_boost: minimum_boost?,
         exit_cpu_percent: exit_cpu_percent?,
         exit_apu_below_c: exit_apu_below_c?,
         exit_valid_samples: exit_valid_samples?,
         boost_profile: boost_profile?.0,
+        baseline_profile: baseline_profile_name?,
     })
 }
 
@@ -1581,12 +1642,17 @@ fn read_policy_percent(
 }
 
 /// Reads `policy.enter_apu_rise_c_per_second`: a finite, strictly positive
-/// degrees-Celsius-per-second threshold.
+/// degrees-Celsius-per-second threshold that must also convert to an exact
+/// whole number of millidegrees per second (`value * 1000`, Phase 4 Slice
+/// 4.3 -- see [`SemanticViolation::PolicyRiseThresholdNotWholeMillidegrees`]).
+/// Returns both the original degrees-per-second value (still what
+/// [`crate::trace::ConfigurationDigest`] folds in, unchanged) and the exact
+/// derived millidegrees-per-second integer.
 fn read_policy_rise(
     field: &'static str,
     table: &Table,
     violations: &mut Vec<SemanticViolation>,
-) -> Option<f64> {
+) -> Option<(f64, i64)> {
     match table.get(field) {
         None => {
             violations.push(SemanticViolation::MissingKey {
@@ -1602,8 +1668,13 @@ fn read_policy_rise(
             } else if *raw <= 0.0 {
                 violations.push(SemanticViolation::PolicyRiseThresholdNotPositive { value: *raw });
                 None
+            } else if let Some(millidegrees) = exact_millidegrees_per_second(*raw) {
+                Some((*raw, millidegrees))
             } else {
-                Some(*raw)
+                violations.push(SemanticViolation::PolicyRiseThresholdNotWholeMillidegrees {
+                    value: *raw,
+                });
+                None
             }
         }
         Some(node) => {
@@ -1616,6 +1687,47 @@ fn read_policy_rise(
             None
         }
     }
+}
+
+/// Converts a finite, strictly positive degrees-Celsius-per-second value to
+/// an exact millidegrees-per-second integer, or `None` if `value * 1000` is
+/// not exactly representable as an integer (e.g. `0.0001` -> `0.1`, or a
+/// non-exact spelling like `4.001` -> `4001.0000000000005`) or does not fit
+/// `i64`.
+///
+/// The only check performed is the round-trip `integer as f64 == scaled`
+/// comparison, deliberately without a separate `is_finite()`/`.fract() ==
+/// 0.0` guard in front of it -- that guard would be redundant
+/// (`cargo mutants` proved its `||` can be flipped to `&&` without any test
+/// noticing), because the round-trip alone already rejects every case it
+/// would have caught:
+///
+/// - A non-integer `scaled` (e.g. `0.1` or `4001.0000000000005`) truncates
+///   towards zero on the `as i64` cast, so the truncated integer's `f64`
+///   round-trip cannot equal the fractional original.
+/// - `+/-inf` saturates the `as i64` cast to `i64::MAX`/`i64::MIN` (Rust's
+///   float-to-int cast is saturating), and neither bound's `f64` round-trip
+///   equals infinity.
+/// - `NaN` casts to `0`, and `0.0 != NaN` under IEEE 754 comparison (`NaN`
+///   is unequal to everything, including itself).
+///
+/// `NaN` and `+/-inf` are additionally unreachable in practice here: callers
+/// (see [`read_policy_rise`]) only invoke this after already checking
+/// `value.is_finite()`, and a finite `value * 1000` cannot itself become
+/// non-finite except by overflowing to `+/-inf`, which the round-trip check
+/// above still catches.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::float_cmp,
+    reason = "the exactness of this conversion is what is being checked -- the round-trip \
+              comparison against the original f64 is the correctness proof, not a place \
+              where silent precision loss or float rounding could go unnoticed"
+)]
+fn exact_millidegrees_per_second(value: f64) -> Option<i64> {
+    let scaled = value * 1_000.0;
+    let integer = scaled as i64;
+    (integer as f64 == scaled).then_some(integer)
 }
 
 /// Reads `policy.exit_apu_below_c`, reusing [`Celsius::new`] verbatim like
@@ -2420,6 +2532,11 @@ enter_cpu_percent = 20.0
         assert_eq!(policy_config.exit_apu_below_c(), celsius(65));
         assert_eq!(policy_config.exit_valid_samples(), 3);
         assert_eq!(policy_config.boost_profile_name(), "boost");
+        assert_eq!(policy_config.baseline_profile_name(), "responsive");
+        assert_eq!(
+            policy_config.enter_apu_rise_millidegrees_per_second(),
+            4_000
+        );
     }
 
     #[test]
@@ -3337,6 +3454,98 @@ enter_cpu_percent = 20.0
         );
     }
 
+    // ---- enter_apu_rise_c_per_second exact-millidegree rule (Phase 4
+    // Slice 4.3): the reducer compares this threshold against
+    // `crate::sampler::ApuTemperatureRise`'s exact integer
+    // millidegree/nanosecond fields, so the configured value must convert
+    // to a whole number of millidegrees per second with no float rounding.
+
+    #[test]
+    fn enter_apu_rise_non_exact_millidegrees_is_rejected() {
+        // 0.0001 * 1000 = 0.1, not a whole number of millidegrees per
+        // second.
+        let violations = policy_violations_with_field_line("enter_apu_rise_c_per_second = 0.0001");
+        assert!(
+            violations.contains(
+                &SemanticViolation::PolicyRiseThresholdNotWholeMillidegrees { value: 0.0001 }
+            ),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn enter_apu_rise_non_exact_spelling_is_rejected() {
+        // 4.001 * 1000 = 4001.0000000000005 in IEEE 754 double precision --
+        // not an exact integer -- so this "looks like" a whole millidegree
+        // count but is not one.
+        let violations = policy_violations_with_field_line("enter_apu_rise_c_per_second = 4.001");
+        assert!(
+            violations.contains(
+                &SemanticViolation::PolicyRiseThresholdNotWholeMillidegrees { value: 4.001 }
+            ),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn enter_apu_rise_overflowing_millidegrees_conversion_is_rejected() {
+        // Finite, strictly positive, and syntactically "whole" once scaled,
+        // but 1_000_000_000_000_000_000.0 (1e18) * 1000 = 1e21 does not fit
+        // i64: the saturating cast clamps to i64::MAX, whose f64 round-trip
+        // does not equal 1e21, so this is caught rather than silently
+        // accepted as a wildly wrong threshold. This module's grammar has no
+        // scientific-notation float spelling (`parse_rejects_malformed_numbers`
+        // proves `"1e10"` is `InvalidNumber`), so the plain-decimal spelling
+        // is used here, mirroring this file's other overflowing-literal
+        // tests.
+        let value = 1_000_000_000_000_000_000.0_f64;
+        let violations = policy_violations_with_field_line(
+            "enter_apu_rise_c_per_second = 1000000000000000000.0",
+        );
+        assert!(
+            violations
+                .contains(&SemanticViolation::PolicyRiseThresholdNotWholeMillidegrees { value }),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn enter_apu_rise_exact_values_validate_and_derive_millidegrees() {
+        for (degrees, expected_millidegrees) in [
+            (4.0_f64, 4_000_i64),
+            (0.1, 100),
+            (5.5, 5_500),
+            (1_234_567.891, 1_234_567_891),
+        ] {
+            let line = format!("enter_apu_rise_c_per_second = {degrees:?}");
+            let lines: Vec<&str> = policy_field_lines()
+                .iter()
+                .map(|(name, default_line)| {
+                    if *name == "enter_apu_rise_c_per_second" {
+                        line.as_str()
+                    } else {
+                        *default_line
+                    }
+                })
+                .collect();
+            let source = source_with_policy_lines(&lines);
+            let document = parse(&source).unwrap();
+            let configuration = validate(&document, &policy())
+                .unwrap_or_else(|error| panic!("{degrees} unexpectedly invalid: {error}"));
+            let policy_config = configuration.policy().expect("policy present");
+            assert_eq!(
+                policy_config.enter_apu_rise_c_per_second().to_bits(),
+                degrees.to_bits(),
+                "degrees mismatch for {degrees}"
+            );
+            assert_eq!(
+                policy_config.enter_apu_rise_millidegrees_per_second(),
+                expected_millidegrees,
+                "millidegrees mismatch for {degrees}"
+            );
+        }
+    }
+
     #[test]
     fn exit_apu_below_c_below_absolute_zero_is_rejected() {
         let violations = policy_violations_with_field_line("exit_apu_below_c = -1000");
@@ -3409,7 +3618,10 @@ enter_cpu_percent = 20.0
                        exit_valid_samples = 3\n\
                        boost_profile = \"responsive\"\n";
         let document = parse(source).unwrap();
-        assert!(validate(&document, &policy()).is_ok());
+        let configuration = validate(&document, &policy()).unwrap();
+        let policy_config = configuration.policy().expect("policy present");
+        assert_eq!(policy_config.boost_profile_name(), "responsive");
+        assert_eq!(policy_config.baseline_profile_name(), "responsive");
     }
 
     #[test]
@@ -3623,6 +3835,11 @@ enter_cpu_percent = 20.0
             (
                 SemanticViolation::PolicyRiseThresholdNotPositive { value: 0.0 },
                 "policy.enter_apu_rise_c_per_second 0 must be strictly positive",
+            ),
+            (
+                SemanticViolation::PolicyRiseThresholdNotWholeMillidegrees { value: 4.001 },
+                "policy.enter_apu_rise_c_per_second 4.001 must convert to a whole number of \
+                 millidegrees per second (value * 1000 must be an exact integer)",
             ),
             (
                 SemanticViolation::PolicyExitCpuPercentNotBelowEnter {

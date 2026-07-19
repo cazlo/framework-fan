@@ -466,21 +466,351 @@ Parent broad gate and mutation (2026-07-19, orchestrator-run):
 
 Red tests:
 
-- [ ] Enter on CPU utilization below/at/above the configured threshold.
-- [ ] Enter on APU rise below/at/above the configured threshold.
-- [ ] Define and test OR behavior when either/both entry signals trigger.
+- [x] Enter on CPU utilization below/at/above the configured threshold.
+- [x] Enter on APU rise below/at/above the configured threshold.
+- [x] Define and test OR behavior when either/both entry signals trigger.
 - [ ] Test temperature-rise calculation across valid intervals and reject stale,
-  zero-interval, or missing-prior-temperature inputs.
-- [ ] Test entry retains/sets exact boost-start time from sample monotonic time.
-- [ ] Test an already-responsive sample below thresholds remains idempotent.
-- [ ] Assert chosen boost profile is never less aggressive than baseline.
+  zero-interval, or missing-prior-temperature inputs. Not re-tested here:
+  `crate::sampler::apu_rise`/`elapsed_interval` already refuse zero/backwards
+  intervals and stale/missing-prior-temperature pairing upstream (proven by
+  `sampler.rs`'s own tests), and `PolicyInput::apu_rise` is simply `None`
+  when the sampler never produced a rise -- this slice's own
+  `step_remains_responsive_when_both_signals_are_missing_on_a_valid_sample`/
+  `step_enters_boost_when_only_cpu_triggers_and_rise_is_missing` prove the
+  reducer's *consumption* of a missing rise is correct, but re-deriving
+  interval validity here would duplicate, not extend, that coverage.
+- [x] Test entry retains/sets exact boost-start time from sample monotonic time.
+- [x] Test an already-responsive sample below thresholds remains idempotent.
+- [x] Assert chosen boost profile is never less aggressive than baseline.
 
 Green/refactor:
 
-- [ ] Implement only Responsive behavior and structured entry reasons.
-- [ ] Mutation-test comparison operators at every threshold boundary.
+- [x] Implement only Responsive behavior and structured entry reasons.
+- [ ] Mutation-test comparison operators at every threshold boundary
+  (parent-owned: `make mutation-policy`).
 
 Checkpoint: `feat: enter boost from measured load`
+
+Completion evidence (2026-07-19):
+
+- **Red:** New tests were added to `src/policy.rs`'s `mod tests` and
+  `src/config.rs`'s `mod tests` first, then run before any production
+  change.
+  - `src/config.rs`: the new tests reference
+    `SemanticViolation::PolicyRiseThresholdNotWholeMillidegrees` and
+    `PolicyConfig::enter_apu_rise_millidegrees_per_second`/`baseline_profile_name`,
+    which did not exist yet. `timeout 120s cargo test --lib config:: --
+    --nocapture` failed to compile with 8 errors: 4 `E0599` "no variant
+    named `PolicyRiseThresholdNotWholeMillidegrees`" (one per new test use
+    site), `E0560`/`E0609`/`E0615` for the two missing `PolicyConfig`
+    fields/accessors used in struct-literal, field-access, and method-call
+    position respectively, matching Slice 4.1's own compile-error-style RED
+    evidence. This was captured by temporarily reverting only the
+    production additions (keeping the new tests in place), running the
+    suite, then restoring the production code -- not by a from-scratch
+    implementation order, since the config extension and its tests were
+    designed together as one small, mechanical unit mirroring three
+    already-established sibling validation functions
+    (`read_policy_percent`/`read_policy_celsius`'s finite-then-bounds
+    shape, and `read_boost_profile`'s "resolve a name against `profiles`,
+    no new violation needed" shape for `baseline_profile_name`).
+  - `src/policy.rs`: the reducer rewrite and its tests were developed
+    together from the start (unlike `config.rs`), so RED was captured
+    directly by running the *old* Slice-4.2-era shell tests against the
+    *new* test additions before implementing `step`'s new behavior:
+    `timeout 120s cargo test --lib policy:: -- --nocapture` compiled
+    cleanly (every new symbol referenced -- `Reason::EnteringBoost`,
+    `CpuEntryTrigger`, `RiseEntryTrigger`,
+    `PolicyApuRise::is_at_least_millidegrees_per_second` -- was added to
+    production code in the same pass as the type/struct/enum
+    declarations, before `step` itself was rewritten) and failed 4 of 22
+    tests at that checkpoint: `step_from_responsive_stays_responsive_with_no_write`
+    (arbitrary_input's 40% CPU is at/above the 20% threshold -- the
+    Slice-4.2 shell's "always Responsive" assumption is now false),
+    `step_from_boost_stays_boost_and_preserves_dwell_data` (disposition
+    `NoWrite` vs. the new `DesiredProfile("boost")`),
+    `step_never_touches_config_or_sample_fields_beyond_the_state` (its
+    entire premise -- that `step` ignores `config`/`sample` for
+    `Responsive` -- is what this slice deliberately makes false), and
+    `reason_golden_encoding_for_every_variant` (the `RemainingResponsive`
+    golden string named Slice 4.3 as still-future). All four failures were
+    the exact, expected reason: Slice 4.2's shell-era assumptions, not a
+    typo or unrelated regression.
+- **Design/API -- entry criteria and disposition (design §14, decided
+  rules recorded here and in `src/policy.rs`'s module doc comment):**
+  - **Inclusive boundary (decided rule):** both entry comparisons trigger
+    on `measured >= threshold`, never strict `>`. Test names spell out
+    `_inclusive` at every exactly-at-threshold case
+    (`cpu_exactly_at_entry_threshold_enters_boost_inclusive`,
+    `apu_rise_exactly_at_entry_threshold_enters_boost_inclusive`, and the
+    non-1-second-interval equivalent
+    `apu_rise_exact_ratio_over_a_non_one_second_interval_enters_boost_inclusive`).
+  - **OR behavior:** `evaluate_entry_criteria` independently evaluates
+    both signals; `step` enters `Boost` when either (or both) is `Some`.
+    All four combinations are tested:
+    `step_remains_responsive_when_both_signals_are_missing_on_a_valid_sample`/
+    `step_remains_responsive_when_both_signals_are_present_but_below_threshold`
+    (neither),
+    `step_enters_boost_when_only_cpu_triggers_and_rise_is_missing`
+    (cpu-only, rise missing),
+    `step_enters_boost_when_only_rise_triggers_and_cpu_is_missing`
+    (rise-only, cpu missing), and
+    `step_enters_boost_when_both_cpu_and_rise_trigger_together` (both).
+    `Reason::EnteringBoost { cpu_triggered: Option<CpuEntryTrigger>,
+    rise_triggered: Option<RiseEntryTrigger> }` records exactly which
+    signal(s) triggered and the exact measured/threshold values compared
+    for each -- `entering_boost_reason_golden_encoding_for_every_trigger_combination`
+    golden-encodes all three reachable combinations (a fourth,
+    `cpu_triggered: None, rise_triggered: None`, is never constructed by
+    `step` and is not display-tested for that reason -- the `Display` impl
+    has no `unreachable!` branch for it, so this is a documented
+    non-gap, not a hidden one).
+  - **Missing prerequisites:** `PolicyInput::aggregate_cpu_percent()`/`apu_rise()`
+    being `None` simply fails that criterion's `Option::filter` --
+    `evaluate_entry_criteria` never unwraps or panics on a missing
+    measurement. An *invalid* sample (`PolicyValidity::Invalid`) skips
+    criteria evaluation entirely (`sample.validity() ==
+    PolicyValidity::Valid` gates the call to `evaluate_entry_criteria`)
+    and always remains `Responsive` with the unchanged
+    `Reason::RemainingResponsive`, proven by
+    `invalid_sample_does_not_enter_boost_even_when_measurements_exceed_thresholds`
+    (validity `Invalid`, CPU 100%, rise far above threshold -- still
+    remains `Responsive`). This is an honest interim behavior, documented
+    in the module's doc comment: Slice 4.5 will redirect invalid samples
+    to `Degraded` instead of this variant.
+  - **Exact APU-rise comparison:** `PolicyApuRise::is_at_least_millidegrees_per_second`
+    duplicates `crate::sampler::ApuTemperatureRise::is_at_least_millidegrees_per_second`'s
+    widening-`u128`-multiplication cross comparison byte-for-byte in terms
+    of `PolicyApuRise`'s own fields (duplicated, not delegated, because
+    this policy-owned type has no way back to a real `ApuTemperatureRise`
+    -- Slice 4.2's already-documented input-type decision).
+    `policy_apu_rise_comparison_is_exact_at_the_millidegree_boundary`
+    proves the 3999/4000/4001-over-1s boundary exactly;
+    `policy_apu_rise_comparison_cross_multiplies_over_non_one_second_intervals`
+    proves an 8000-over-2s/7999-over-2s pair (the same 4000 m°C/s ratio,
+    reached by cross multiplication rather than a coincidentally round
+    1-second interval);
+    `policy_apu_rise_comparison_uses_widening_arithmetic_for_values_that_would_overflow_naive_i64_multiplication`
+    uses `delta_millidegrees: i64::MAX` (which overflows a naive
+    `i64 * 1_000_000_000` multiplication, and would even overflow release-mode
+    wrapping silently to a wrong sign) and asserts the correct `true` result
+    with no panic.
+  - **Disposition (adjudicated design decision, recorded in
+    `src/policy.rs`'s module doc comment):** every valid-state decision is
+    now declarative: remaining `Responsive` names
+    `config.baseline_profile_name()`; entering or remaining `Boost` names
+    `config.boost_profile_name()`. `WriteDisposition::NoWrite` remains
+    reserved for `Degraded` (unchanged, still Slice 4.5's job) --
+    `step_from_degraded_stays_degraded_and_preserves_previous_context`
+    still asserts `NoWrite` and needed no change. `Boost`'s
+    `RemainingBoost` shell disposition change
+    (`step_from_boost_stays_boost_and_preserves_dwell_data`) required no
+    new dwell logic -- reading `config.boost_profile_name()` was
+    sufficient, exactly as the task anticipated, so `Boost`'s dwell/exit
+    logic itself remains entirely Slice 4.4's.
+- **Config extension (Phase 4 Slice 4.1's own documented deferral,
+  resolved here):** `crate::config::PolicyConfig::enter_apu_rise_c_per_second`
+  was previously stored only as the finite, strictly positive f64 degrees-
+  per-second value design §15 documents, with its "eventual reducer
+  comparison representation" explicitly deferred to whichever slice first
+  needed it (Slice 4.1's own doc comment). This slice extends
+  `validate_policy_fields`/`read_policy_rise` to additionally require
+  `value * 1000` to be an *exact* integer (no floating-point rounding),
+  and stores the derived integer as a new
+  `PolicyConfig::enter_apu_rise_millidegrees_per_second` field/accessor.
+  A new field-specific violation,
+  `SemanticViolation::PolicyRiseThresholdNotWholeMillidegrees`, is raised
+  when it is not (`enter_apu_rise_non_exact_millidegrees_is_rejected` for
+  `0.0001` -> `0.1`, `enter_apu_rise_non_exact_spelling_is_rejected` for
+  `4.001` -> `4001.0000000000005`, and
+  `enter_apu_rise_overflowing_millidegrees_conversion_is_rejected` for a
+  value whose `* 1000` overflows `i64` -- the saturating float-to-`i64`
+  cast clamps to `i64::MAX`, and the round-trip `integer as f64 == scaled`
+  check catches that the clamped value no longer equals the original
+  scaled magnitude).
+  `enter_apu_rise_exact_values_validate_and_derive_millidegrees` proves
+  four exact values (`4.0`, `0.1`, `5.5`, `1_234_567.891`) both keep their
+  original f64 (`enter_apu_rise_c_per_second`, still what
+  `crate::trace::ConfigurationDigest` folds in, byte-for-byte unchanged --
+  `trace::tests::provenance_six_line_configuration_digest_matches_the_checked_in_fixture_value`
+  and every other Slice-4.1 digest test still pass unmodified, proving no
+  digest change occurred) and derive the correct integer. The `#[allow(
+  clippy::cast_precision_loss, clippy::cast_possible_truncation,
+  clippy::float_cmp)]` on the new `exact_millidegrees_per_second` helper
+  is deliberate and documented inline: the exactness of the conversion is
+  what is being checked, so the round-trip float comparison is the
+  correctness proof, not a place where silent precision loss could go
+  unnoticed.
+- **`PolicyConfig::baseline_profile_name` (this slice's other config
+  extension, for the disposition decision above):** `validate_policy_fields`
+  now also accepts the already-validated top-level `baseline_profile` name
+  and re-resolves it against `profiles` (mirroring `read_boost_profile`'s
+  existing resolution shape) into a new `PolicyConfig::baseline_profile`
+  field/`baseline_profile_name()` accessor. No new
+  `SemanticViolation` variant was needed: an unresolved baseline is
+  already reported as `SemanticViolation::UnknownBaselineProfile` by the
+  pre-existing `validate_baseline_relationships` call, so
+  `validate_policy_fields` only ever sees a `baseline_name` that either
+  resolves or (via the shared `violations` accumulator) already dooms the
+  whole `Configuration` regardless of what `PolicyConfig` computes.
+  `documented_responsive_boost_example_validates` and
+  `boost_profile_may_name_the_baseline_profile_itself` were extended
+  in-place with `baseline_profile_name()` assertions (the latter also
+  covers the degenerate case where `boost_profile` and `baseline_profile`
+  name the same profile). The baseline name is **not** additionally
+  folded into `trace::ConfigurationDigest`'s `[policy]` field list: it is
+  already folded once, unconditionally, at the top level
+  (`configuration.baseline_profile_name()`, `trace.rs` line ~92) --
+  folding it again from `PolicyConfig` would be redundant, not more
+  precise, and the task explicitly called this out ("do not fold it
+  twice").
+- **`docs/design.md` §15 amendment:** one paragraph was added (mirroring
+  Slice 4.1's `boost_profile` amendment paragraph precedent exactly)
+  documenting `policy.enter_apu_rise_c_per_second`'s new exact-millidegree
+  requirement, with the `4.0`-accepted/`0.0001`-and-`4.001`-rejected
+  examples. §14's existing "when configured criteria are met" wording was
+  left unchanged -- it already reads compatibly with the inclusive
+  decided rule and does not contradict it.
+- **Reuse, not duplication:** `evaluate_entry_criteria` reads
+  `PolicyConfig::enter_cpu_percent()`/`enter_apu_rise_millidegrees_per_second()`
+  through the existing accessors with no reparsing.
+  `CpuUtilization`'s derived `PartialOrd` (already present since before
+  this slice) is used directly for the inclusive `>=` comparison -- no new
+  percent-comparison code was written. `PolicyApuRise::is_at_least_millidegrees_per_second`
+  is the one deliberate exception to "reuse, not duplicate" (see above):
+  duplication was the documented, considered choice given `ApuTemperatureRise`
+  has no public constructor path from this policy-owned type.
+- **Green:** `timeout 120s cargo test --lib policy:: -- --nocapture` (45
+  tests, up from 22) and `timeout 120s cargo test --lib config:: --
+  --nocapture` (102 tests, up from 98 -- Slice 4.1's own 97 plus the
+  parent's `stop_behavior_display_matches_its_toml_spelling`
+  mutation-follow-up test, plus this slice's 4 new tests) both passed.
+  `timeout 60s cargo fmt --all -- --check` (clean after one `cargo fmt
+  --all` pass to reflow long match arms/struct-literal fields).
+  `timeout 240s cargo clippy --all-targets --all-features -- -D warnings`
+  clean after three fixes: `clippy::single_match_else` on
+  `read_policy_rise`'s new `match exact_millidegrees_per_second(..)` (
+  rewritten as `if let`/`else`, mirroring the module's existing `if
+  let`-heavy style), and `clippy::float_cmp` on
+  `exact_millidegrees_per_second`'s round-trip check plus one test-only
+  illustrative assertion (the latter removed rather than allowed, since it
+  was not load-bearing for the test). `timeout 300s cargo test
+  --all-targets --all-features` (637 hardware-independent tests, up from
+  610; both hardware integration tests remained ignored and were not
+  selected). `timeout 120s cargo +1.85.0 check --all-targets
+  --all-features` passed.
+- **Safety:** `grep`-confirmed no `crate::ec` or `crate::transaction`
+  import anywhere in `src/policy.rs` (only named in its own doc comment,
+  as before). No `unsafe` anywhere in `src/policy.rs`/`src/config.rs`. No
+  real `/proc`, `/sys`, DMI, hwmon, power-supply path, or `/dev/cros_ec`
+  was opened -- every new boundary-value test uses the `TraceSample`-based
+  `trace_input` fixture (raw fields, no domain-bounds checking beyond
+  finiteness, exactly like the Slice-4.2-era
+  `policy_input_from_trace_sample_*` tests already did) rather than
+  driving the real hwmon/`/proc/stat` pipeline for every threshold
+  boundary. No ignored/hardware test, write-capable command, or git write
+  command ran. No Cargo dependency, `unsafe` code, or new binary was
+  added. `docs/impl-log/prompts/phase-3-claude.md` was not read or
+  touched (confirmed via `git diff` showing only its pre-existing,
+  already-uncommitted single-line addition, unchanged by this session).
+- **Not validated here (parent-owned):** coverage
+  (`cargo +nightly-2026-07-18 llvm-cov`) and `make mutation-policy`/`make
+  mutation-config` were deliberately not run.
+- **Not yet satisfied / honest scope note:** `Reason`/`Decision` dropped
+  their `Eq` derive (kept `PartialEq`) this slice, because
+  `CpuEntryTrigger` carries a `CpuUtilization` (itself `PartialEq`-only,
+  wrapping `f64` -- the same reason `PolicyInput` was already
+  `PartialEq`-only since Slice 4.2). No code outside `src/policy.rs`
+  consumed `Reason`/`Decision`/`Eq` before this slice (`grep`-confirmed),
+  so this is a zero-impact, forced consequence of carrying an
+  already-typed `CpuUtilization` value rather than re-deriving a raw
+  `f64`, not a design compromise. `Boost`'s and `Degraded`'s dwell/exit
+  and recovery criteria remain entirely unimplemented, exactly as Slices
+  4.4/4.5 own; this slice touched `Boost`'s shell only to add its
+  declarative disposition, per the task's explicit allowance.
+
+### Slice 4.3 addendum: mutation/coverage gate follow-ups (2026-07-19)
+
+The parent orchestrator's `cargo mutants`/coverage gate on Slice 4.3 found
+one behaviorally-equivalent mutation survivor and two uncovered defensive
+branches. All three were fixed directly (no exclusions, no drive-by
+refactors):
+
+- **Mutation survivor eliminated in
+  `config::exact_millidegrees_per_second`:** `cargo mutants` proved the
+  leading `if !scaled.is_finite() || scaled.fract() != 0.0 { return None;
+  }` guard's `||` -> `&&` mutant was behaviorally equivalent -- no test
+  could distinguish it, because the subsequent `(integer as f64 ==
+  scaled)` round-trip check already rejects every case that guard existed
+  to catch: a non-integer `scaled` truncates on the `as i64` cast, so its
+  `f64` round-trip cannot equal the fractional original; `+/-inf`
+  saturates the cast to `i64::MAX`/`i64::MIN`, whose round-trip cannot
+  equal infinity; and `NaN` casts to `0`, and `0.0 != NaN`. Rather than
+  document an exclusion for an equivalent mutant, the guard was deleted
+  outright -- the function is now just the saturating cast plus the
+  round-trip comparison, with the doc comment rewritten to state exactly
+  why that alone is sufficient (including that `NaN`/`+-inf` are also
+  unreachable in practice here, since callers only invoke this after
+  `value.is_finite()` is already checked in `read_policy_rise`). The
+  `#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation,
+  clippy::float_cmp)]` list was reviewed and left as-is -- all three lints
+  are still triggered by the remaining two-line body, so nothing was
+  prunable. Re-ran `timeout 120s cargo test --lib config:: -- --nocapture`
+  (102 tests, all passing, unchanged in count and unchanged in behavior):
+  the non-exact-spelling case (`4.001`), the sub-integer case (`0.0001`),
+  the `i64`-overflowing-large case (`1e18`-magnitude), and the
+  exactly-representable cases (`4.0`, `0.1`, `5.5`, `1_234_567.891`) all
+  still pass with no test edits, confirming the simplification changed no
+  observable behavior.
+- **Coverage: `SemanticViolation::PolicyRiseThresholdNotWholeMillidegrees`
+  Display arm (config.rs ~934-935):** the existing
+  `semantic_violations_have_stable_display_messages` golden-string table
+  (the module's established stable-display precedent, already covering
+  every sibling `PolicyRiseThreshold*`/`Policy*` variant) was missing this
+  one variant's case. Added `(SemanticViolation::PolicyRiseThresholdNotWholeMillidegrees
+  { value: 4.001 }, "policy.enter_apu_rise_c_per_second 4.001 must convert
+  to a whole number of millidegrees per second (value * 1000 must be an
+  exact integer)")` immediately after the existing
+  `PolicyRiseThresholdNotPositive` case, matching the table's style and
+  reusing the `4.001` fixture value already established by
+  `enter_apu_rise_non_exact_spelling_is_rejected`.
+- **Coverage: `PolicyApuRise::is_at_least_millidegrees_per_second`'s two
+  defensive early returns (policy.rs ~150/~153):** neither the
+  negative-`threshold` short-circuit (`true`, unreachable via validated
+  config since `enter_apu_rise_c_per_second` is required strictly
+  positive) nor the negative-`delta_millidegrees` short-circuit (`false`,
+  a falling temperature) had a direct test, mirroring the precedent
+  already set by `sampler.rs`'s
+  `rise_exposes_raw_ratio_and_handles_negative_threshold_and_cooling`.
+  Added two direct unit tests using the existing `policy_apu_rise` test
+  helper:
+  `policy_apu_rise_comparison_treats_a_negative_threshold_as_always_satisfied`
+  (asserts `policy_apu_rise(1, 1_000_000_000).is_at_least_millidegrees_per_second(-1)`
+  is `true`) and
+  `policy_apu_rise_comparison_rejects_a_falling_temperature_delta`
+  (asserts `policy_apu_rise(-1, 1_000_000_000).is_at_least_millidegrees_per_second(0)`
+  is `false`). Also added one end-to-end test proving the falling-delta
+  case never reaches `Boost` through the full reducer, not just the
+  isolated comparison:
+  `step_remains_responsive_when_rise_delta_is_negative_a_falling_temperature`
+  builds a valid `PolicyInput` via `trace_input(1, true, None, Some((-50_000,
+  1_000_000_000)))` (no CPU signal, a sharply falling APU temperature over
+  a full second) and asserts `enter_boost` returns `PolicyState::Responsive`
+  with `Reason::RemainingResponsive`, matching `sampler.rs`'s equivalent
+  test style. Re-ran `timeout 120s cargo test --lib policy:: --
+  --nocapture`: 48 tests (up from 45), all passing.
+- **Full gate re-run after all three fixes:** `timeout 60s cargo fmt --all
+  --check` clean (no reformatting needed). `timeout 240s cargo clippy
+  --all-targets --all-features -- -D warnings` clean, zero warnings.
+  `timeout 300s cargo test --all-targets --all-features`: 640
+  hardware-independent tests passed (up from 637; both hardware
+  integration tests remained ignored), 0 failed. `timeout 120s cargo
+  +1.85.0 check --all-targets --all-features` passed. Coverage/mutation/
+  `make check` were intentionally not re-run here (parent-owned, per the
+  task's explicit instruction).
+- **Safety:** no new dependency, `unsafe` code, or binary was added; no
+  hardware path was touched (all new/changed tests use the existing
+  `TraceSample`-based `trace_input` fixture); no git write command ran.
 
 ## Slice 4.4: Boost dwell and exit transitions
 
