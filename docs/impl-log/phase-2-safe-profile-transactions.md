@@ -1,6 +1,6 @@
 # Phase 2: safe profile transactions
 
-Status: In progress
+Status: Complete
 
 Hardware authority: implement and unit-test writes against fakes; real hardware
 writes require immediate explicit permission
@@ -2640,16 +2640,38 @@ unaffected by this review-resolution slice.
 
 ## Phase exit gate
 
-- [ ] Fake-backed tests exhaustively cover apply, ambiguous failure, readback,
+- [x] Fake-backed tests exhaustively cover apply, ambiguous failure, readback,
   restore, baseline persistence, and locking.
-- [ ] Profiles cannot represent changes to the six safety fields.
-- [ ] Dry-run paths are structurally unable to write.
-- [ ] Ordinary tests remain completely hardware-independent.
-- [ ] Full line/branch target is met or exact OS-bound exceptions are recorded.
-- [ ] Hardware-write tests remain ignored and doubly guarded.
-- [ ] If hardware-write tests were run, current approval and successful final
+- [x] Profiles cannot represent changes to the six safety fields.
+- [x] Dry-run paths are structurally unable to write.
+- [x] Ordinary tests remain completely hardware-independent.
+- [x] Full line/branch target is met or exact OS-bound exceptions are recorded.
+- [x] Hardware-write tests remain ignored and doubly guarded.
+- [x] If hardware-write tests were run, current approval and successful final
   state/restoration evidence are recorded. Running them is not otherwise
   required to complete hardware-independent implementation.
-- [ ] Format, clippy, all-target default tests, and coverage are green.
-- [ ] Every checkpoint commit is signed and reviewable.
-- [ ] Update this status and the phase index to `Complete`.
+- [x] Format, clippy, all-target default tests, and coverage are green.
+- [x] Every checkpoint commit is signed and reviewable.
+- [x] Update this status and the phase index to `Complete`.
+
+Exit-gate evidence (2026-07-18):
+
+- The hardware-independent implementation of every slice is complete, reviewed
+  (Slices 2.1 and 2.2 individually; Slices 2.3–2.9 through the Slice 2.10
+  consolidated review, whose single correctness finding was fixed and
+  regression-tested), and committed in signed checkpoints. `git log
+  --format='%G?'` reports a good signature for all eleven Phase 2 commits.
+- The final canonical `make check` passes: formatting, strict Clippy, all 360
+  hardware-independent tests, Rust 1.85.0 all-target/all-feature checking, and
+  pinned-nightly coverage above the documented floor with every uncovered
+  production line mapped to a recorded OS-bound exception row.
+- Ordinary all-target selection compiles both hardware targets and reports
+  exactly one ignored test in each (`hardware_readonly`, `hardware_write`)
+  without any host or device access.
+- The hardware-write test was NOT run. Its execution remains behind the
+  ignore selection, the `FRAMEWORK_FAN_ALLOW_WRITE_TESTS=yes`
+  acknowledgement, the exact-platform fail-closed guards, and Drew's explicit
+  in-conversation approval, which has not been requested or granted. The
+  Slice 2.9 "Mandatory stop before execution" checklist and its reserved
+  checkpoint remain open; the approval-record table in
+  `docs/impl-log/README.md` is still empty by design.

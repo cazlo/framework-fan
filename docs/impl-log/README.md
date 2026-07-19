@@ -30,7 +30,7 @@ correspond to code, tests, or recorded evidence in the repository history.
 | Phase | Checklist | Status | Hardware authority reached |
 |---|---|---|---|
 | 1. Protocol and inspection | [phase-1-protocol-and-inspection.md](phase-1-protocol-and-inspection.md) | Complete | Read-only only |
-| 2. Safe profile transactions | [phase-2-safe-profile-transactions.md](phase-2-safe-profile-transactions.md) | In progress | Write-capable code; gated tests |
+| 2. Safe profile transactions | [phase-2-safe-profile-transactions.md](phase-2-safe-profile-transactions.md) | Complete | Write-capable code; gated tests (hardware-write test prepared, never run) |
 | 3. Observability and replay | [phase-3-observability-and-replay.md](phase-3-observability-and-replay.md) | Not started | Read-only/observe only |
 | 4. Policy daemon | [phase-4-policy-daemon.md](phase-4-policy-daemon.md) | Not started | Writes only after explicit review and permission |
 | 5. Hardened deployment | [phase-5-hardened-deployment.md](phase-5-hardened-deployment.md) | Not started | Deployment-specific approval |
