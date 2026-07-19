@@ -796,7 +796,11 @@ fn to_celsius(value: Kelvin) -> Celsius {
         .expect("a decoded ThermalConfig field always converts to Celsius by construction")
 }
 
-fn safety_contradictions(safety: &ThermalSafetyThresholds) -> Vec<SafetyContradiction> {
+/// `pub(crate)` (not private) so [`crate::transaction`] can reuse the
+/// identical live-safety-threshold sanity check for sibling sensors captured
+/// into the boot-scoped baseline (Slice 2.6's "unexpected sensor drift"
+/// check), rather than reimplementing a second copy of it.
+pub(crate) fn safety_contradictions(safety: &ThermalSafetyThresholds) -> Vec<SafetyContradiction> {
     let mut found = Vec::new();
     let host = safety.host();
     let release = safety.host_release();

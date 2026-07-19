@@ -15,3 +15,4 @@ pub mod snapshot;
 pub mod status;
 pub mod telemetry;
 pub mod thermal;
+pub mod transaction;

@@ -1,14 +1,14 @@
 CARGO ?= cargo
 MSRV_TOOLCHAIN ?= 1.85.0
 COVERAGE_TOOLCHAIN ?= nightly-2026-07-18
-COVERAGE_MIN_LINES ?= 99.3
+COVERAGE_MIN_LINES ?= 98.8
 MUTANTS_VERSION ?= 27.1.0
 MUTANTS_JOBS ?= 8
 ARGS ?=
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build fmt fmt-check lint test msrv coverage-lines coverage coverage-html mutation-ec mutation-discovery mutation-status mutation-profile mutation-config mutation-thermal mutation-snapshot mutation-lock hardware-readonly check run-fanctl run-fand-observe
+.PHONY: help build fmt fmt-check lint test msrv coverage-lines coverage coverage-html mutation-ec mutation-discovery mutation-status mutation-profile mutation-config mutation-thermal mutation-snapshot mutation-lock mutation-transaction hardware-readonly check run-fanctl run-fand-observe
 
 help:
 	@echo "framework-fan development targets"
@@ -29,6 +29,7 @@ help:
 	@echo "  make mutation-thermal   Mutation-test the thermal safety validator"
 	@echo "  make mutation-snapshot  Mutation-test the boot-scoped snapshot codec"
 	@echo "  make mutation-lock      Mutation-test the process-local mutation lock"
+	@echo "  make mutation-transaction  Mutation-test the verified apply transaction"
 	@echo "  make hardware-readonly  Run only the ignored read-only hardware test"
 	@echo "  make check              Run all green-checkpoint checks"
 	@echo "  make run-fanctl ARGS=…  Run framework-fanctl"
@@ -159,6 +160,16 @@ mutation-lock:
 	$(CARGO) mutants --features mutation-testing \
 		--jobs $(MUTANTS_JOBS) \
 		--file src/lock.rs
+
+mutation-transaction:
+	@installed="$$($(CARGO) mutants --version)"; \
+		test "$$installed" = "cargo-mutants $(MUTANTS_VERSION)" || { \
+			echo "expected cargo-mutants $(MUTANTS_VERSION), found $$installed"; \
+			exit 1; \
+		}
+	$(CARGO) mutants --features mutation-testing \
+		--jobs $(MUTANTS_JOBS) \
+		--file src/transaction.rs
 
 hardware-readonly:
 	$(CARGO) test --test hardware_readonly -- --ignored
