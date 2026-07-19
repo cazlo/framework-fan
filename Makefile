@@ -8,7 +8,7 @@ ARGS ?=
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build fmt fmt-check lint test msrv coverage-lines coverage coverage-html mutation-ec mutation-discovery mutation-status mutation-profile mutation-config mutation-thermal mutation-snapshot mutation-lock mutation-transaction hardware-readonly check run-fanctl run-fand-observe
+.PHONY: help build fmt fmt-check lint test msrv coverage-lines coverage coverage-html mutation-ec mutation-discovery mutation-status mutation-profile mutation-config mutation-thermal mutation-snapshot mutation-lock mutation-transaction hardware-readonly hardware-write check run-fanctl run-fand-observe
 
 help:
 	@echo "framework-fan development targets"
@@ -31,6 +31,11 @@ help:
 	@echo "  make mutation-lock      Mutation-test the process-local mutation lock"
 	@echo "  make mutation-transaction  Mutation-test the verified apply transaction"
 	@echo "  make hardware-readonly  Run only the ignored read-only hardware test"
+	@echo "  make hardware-write     Run only the ignored write-capable hardware test"
+	@echo "                          (requires Drew's prior approval; you must supply"
+	@echo "                          FRAMEWORK_FAN_ALLOW_WRITE_TESTS=yes yourself, e.g."
+	@echo "                          'FRAMEWORK_FAN_ALLOW_WRITE_TESTS=yes make hardware-write';"
+	@echo "                          this target never sets it)"
 	@echo "  make check              Run all green-checkpoint checks"
 	@echo "  make run-fanctl ARGS=…  Run framework-fanctl"
 	@echo "  make run-fand-observe   Run the daemon in write-free observe mode"
@@ -173,6 +178,17 @@ mutation-transaction:
 
 hardware-readonly:
 	$(CARGO) test --test hardware_readonly -- --ignored
+
+# Deliberately does not set FRAMEWORK_FAN_ALLOW_WRITE_TESTS itself (design
+# §19.5/AGENTS.md's hardware authority section): the human invoking this
+# target must supply the acknowledgement in their own shell, exactly as if
+# they had typed the full suggested command directly, e.g.
+# `FRAMEWORK_FAN_ALLOW_WRITE_TESTS=yes make hardware-write`. Obtain Drew's
+# explicit approval in the current conversation immediately before running
+# this, every time -- the acknowledgement and the existence of this target
+# are guards, not permission.
+hardware-write:
+	$(CARGO) test --test hardware_write -- --ignored
 
 check: fmt-check lint test msrv coverage
 

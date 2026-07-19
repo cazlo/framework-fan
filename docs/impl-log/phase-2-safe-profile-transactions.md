@@ -2287,18 +2287,18 @@ Completion evidence (2026-07-18):
 
 Preparation may be completed without performing a write:
 
-- [ ] Create a separately named `tests/hardware_write.rs`; mark all tests ignored.
-- [ ] Require the exact acknowledgement
+- [x] Create a separately named `tests/hardware_write.rs`; mark all tests ignored.
+- [x] Require the exact acknowledgement
   `FRAMEWORK_FAN_ALLOW_WRITE_TESTS=yes` in addition to ignore selection.
-- [ ] Fail closed unless the full supported-platform fingerprint and live sensor
+- [x] Fail closed unless the full supported-platform fingerprint and live sensor
   layout match.
-- [ ] Capture and validate the current complete configuration before SET.
-- [ ] Choose bounded endpoints inside platform policy limits.
-- [ ] Install a scope guard that attempts verified restoration on all ordinary
+- [x] Capture and validate the current complete configuration before SET.
+- [x] Choose bounded endpoints inside platform policy limits.
+- [x] Install a scope guard that attempts verified restoration on all ordinary
   exits and reports restoration failure prominently.
-- [ ] Reassert automatic fan control and verify post-test state.
-- [ ] Refuse to start if reliable capture/readback/restoration cannot be proven.
-- [ ] Review the exact command and code diff without running it.
+- [x] Reassert automatic fan control and verify post-test state.
+- [x] Refuse to start if reliable capture/readback/restoration cannot be proven.
+- [x] Review the exact command and code diff without running it.
 
 Mandatory stop before execution:
 
@@ -2315,6 +2315,148 @@ Suggested command after—not before—approval:
 FRAMEWORK_FAN_ALLOW_WRITE_TESTS=yes \
   cargo test --test hardware_write -- --ignored
 ```
+
+Preparation evidence (2026-07-18):
+
+- Before the target existed, `cargo test --test hardware_write --no-run`
+  failed with "no test target named `hardware_write`," establishing the red
+  without selecting any ignored test or touching hardware (mirroring Slice
+  1.7's identical red-evidence pattern). `tests/hardware_write.rs` was then
+  created; `cargo test --all-targets --no-run` compiled it cleanly on the
+  first attempt, and the ordinary `cargo test --all-targets --all-features`
+  run reports exactly one ignored test
+  (`applies_and_restores_a_bounded_profile_on_supported_hardware`) with its
+  full ignore reason, performing no host or device access -- the same
+  "compiles and lists it without running" evidence Slice 1.7 established for
+  `hardware_readonly`. `make check` (`fmt-check`, strict Clippy, the full
+  355-test hardware-independent suite, Rust 1.85.0 MSRV, and pinned-nightly
+  `--lib` coverage at the existing 98.2%-line floor) passes unchanged; the
+  new integration test file is compile-checked by the all-target suite and
+  is not `--lib` unit-coverage material, so no coverage-floor change was
+  needed. No `--ignored` selection, no `--test hardware_write` invocation in
+  any form, no `FRAMEWORK_FAN_ALLOW_WRITE_TESTS` value, and no real
+  `/dev/cros_ec`/sysfs/DMI path was ever touched while preparing or
+  reviewing this slice.
+- **Guard structure (checked in this exact order, every check before the
+  first that could touch hardware)**: (1) `FRAMEWORK_FAN_ALLOW_WRITE_TESTS`
+  must equal exactly `"yes"` (`require_write_acknowledgement`), checked
+  before any filesystem/sysfs/device access at all, and worded to state
+  explicitly that the variable is an additional guard, not permission
+  (`AGENTS.md`); (2) the live identity matches
+  `platform::SUPPORTED_PLATFORM` exactly (`host::read_default_platform_identity`
+  + `match_identity`, identical to `hardware_readonly.rs`); (3) `cros_ec`
+  hwmon discovery, the complete four-sensor label layout, and one fresh,
+  epoch-checked telemetry sample (`hwmon::discover_default_cros_ec` +
+  `read_sample` + `require_epoch`); (4) a read-only pre-flight GET of every
+  supported sensor through `ec::open_default_thermal_reader` (the same
+  GET-only capability and the same four sensors `hardware_readonly.rs`
+  proves), establishing this test's own proof that the GET/decode path --
+  which readback and restoration both depend on -- is reliable before
+  anything write-capable is opened; this is the concrete reading of "refuse
+  to start if reliable capture/readback/restoration cannot be proven
+  beforehand." Only after all four guards pass does the test resolve the
+  real runtime directory, construct the candidate profile, open the
+  write-capable EC, and arm the restoration scope guard, immediately before
+  the one `transaction::apply_profile` call that can issue a `SET`.
+- **Reuse of the production transaction service, not a parallel path**:
+  capture, validation, and the write are performed by
+  `transaction::apply_profile` -- the identical function `framework-fanctl
+  apply`'s non-dry-run path calls (Slice 2.8) -- which itself composes
+  `snapshot::capture_original_snapshot`/`load_original_snapshot` (the
+  boot-scoped baseline), `lock::acquire_lock` (the process-local mutation
+  lock), and `thermal::validate_candidate` (every design §5 invariant).
+  Restoration is performed by `transaction::restore`, the identical function
+  `framework-fanctl restore` calls. Neither function's own logic is
+  duplicated or reimplemented; the test only supplies the profile, policy,
+  runtime directory, epoch, clock seam, and a journaling `ThermalEc`
+  wrapper.
+- **Chosen bounded endpoints**: sensor 3 (`cpu@4c`, the direct APU sensor),
+  `fan_off = 55 °C`, `fan_max = 85 °C` -- design §15's exact, already-documented
+  `responsive` profile. This was chosen over an arbitrary
+  barely-different-from-live candidate because it is the one candidate this
+  project has already measured and documented the real-world effect of
+  (design §2: a substantially faster fan ramp with no change to idle
+  behavior or any throttle/shutdown threshold, observed on BIOS 03.20)
+  rather than an untested point. It sits inside
+  `platform::direct_apu_profile_policy()`'s bounds (`fan_off` 40-75 °C,
+  `fan_max` 60-95 °C, set in Slice 2.1) with margin on both sides. If the
+  live configuration already exactly equals 55/85,
+  `ApplyOutcome::Completed(ApplyCompletion::NoOp(_))` is returned and the
+  test panics on purpose (recorded in `expect_applied`'s own doc comment):
+  a `NoOp` issues no `SET` and so cannot exercise or prove a real
+  write/readback/restore cycle, and this is a deliberate choice to fail
+  loudly rather than silently pass without ever writing anything.
+- **Expected exact EC command order on real hardware, once approved**: (1)
+  four read-only GETs, sensors 0-3 in `platform::SUPPORTED_SENSORS` order
+  (guard 4's pre-flight proof); (2) `apply_profile`'s own sequence for
+  sensor 3 -- GET (live read for validation), and, only on the first mutating
+  operation this boot, three further GETs in ascending index order (sensors
+  0, 1, 2, to assemble the fresh boot-scoped baseline; skipped and reused
+  from the
+  existing snapshot file on any later call within the same boot), then the
+  one `SET` (0x0050) writing fan_off 328 K/fan_max 358 K to sensor 3, then
+  one readback GET, then one `AUTO_FAN_CTRL` (0x0052); (3) one further,
+  independent readback GET on sensor 3 issued directly by the test body
+  after `apply_profile` returns; (4) the scope guard's `Drop`, which opens a
+  **second, freshly-opened** write-capable handle (not the one `apply_profile`
+  used) and calls `transaction::restore`, whose own per-sensor loop (design
+  §12/§24, restoration order = ascending sensor index 0-3, from Slice 2.7)
+  issues one GET per sensor, a `SET` + readback GET only for sensors that
+  differ from the captured baseline (sensor 3 will differ; siblings
+  ordinarily will not, since nothing else was written), and one final
+  `AUTO_FAN_CTRL` reassertion after every sensor is confirmed. No command
+  outside `{GET 0x0051 v1, SET 0x0050 v1, AUTO_FAN_CTRL 0x0052}` is ever
+  issued; no manual RPM/PWM or raw-command API is reachable from this file
+  at all (it only imports `ec::{ThermalEc, ThermalReadEc}` and the
+  `transaction`/`snapshot`/`lock`-composing production functions above).
+- **Scope guard and restoration-failure reporting**: `RestoreGuard` is armed
+  (holding only the runtime directory, the epoch, and a shared `Rc<RefCell<Vec<RecordedCommand>>>`
+  command journal -- no borrowed EC handle) immediately before
+  `apply_profile` is called, so its `Drop` fires on every ordinary exit from
+  that point forward, including a panicking assertion anywhere afterward.
+  `Drop::drop` deliberately opens a **fresh** write-capable handle through
+  `ec::open_default_thermal_writer` rather than reusing whatever handle the
+  test body held, then calls `transaction::restore` on it -- the identical,
+  independently-tested (Slice 2.7) recovery path a human would invoke by
+  running `framework-fanctl restore`; this was a judgment call favoring a
+  handle unaffected by whatever caused an earlier panic over reusing a
+  possibly-implicated one. `restore` itself reasserts automatic fan control
+  and performs its own per-sensor readback verification; the guard only
+  interprets the typed `RestoreOutcome` it returns. Any outcome other than
+  `RestoreOutcome::Completed(RestoreCompletion::Restored { .. })` (an
+  unconfirmed automatic-control reassertion, a refusal, or an ambiguous
+  partial restore) calls `report_restoration_failure`, which prints an
+  unmissable, multi-line stderr banner naming the exact problem and the
+  design §24 recovery steps, then -- unless a panic is already unwinding
+  (checked via `std::thread::panicking`, so a second panic never masks the
+  original failure by aborting the process) -- panics a second time so a
+  failed restoration can never be silently swallowed by test-harness output
+  capture.
+- **Judgment calls recorded**: (1) one comprehensive ignored test rather
+  than several, mirroring `hardware_readonly.rs`'s own one-test precedent;
+  (2) `SampleEpoch::new(0)` for both the apply and the restore call, matching
+  `run_apply_cli`/`run_restore_cli`'s own hardcoded convention exactly rather
+  than inventing a new epoch value; (3) the `make hardware-write` target was
+  added (mirroring the existing `make hardware-readonly` precedent) because
+  it can be made to match the checklist's suggested command exactly
+  (`cargo test --test hardware_write -- --ignored`) with the Makefile itself
+  never setting `FRAMEWORK_FAN_ALLOW_WRITE_TESTS` -- the human must still
+  supply it in their own shell (e.g. `FRAMEWORK_FAN_ALLOW_WRITE_TESTS=yes make
+  hardware-write`), and without it the test's own guard 1 still fails closed
+  before any hardware access; this was verified with `make -n hardware-write`
+  (a dry-run print of the recipe, not an execution) rather than by running
+  the target. `make help` documents both the exact prefix syntax and that the
+  target never sets the acknowledgement itself.
+- **Nothing was executed**: no `--ignored` selection, no `cargo test --test
+  hardware_write` invocation in any form (with or without `--no-run`), no
+  hardware-write or hardware-readonly command, no `FRAMEWORK_FAN_ALLOW_WRITE_TESTS`
+  value set in any executed command's environment, no `/dev/cros_ec`/real
+  `/sys`/`/proc`/DMI path access, and no `framework-fanctl` invocation in a
+  mutating mode. `docs/impl-log/README.md`'s hardware-write approval record
+  table remains empty; the "Mandatory stop before execution" checklist above
+  remains entirely unchecked, and the checkpoint below is not yet reached --
+  both belong to Drew's explicit approval and the orchestrator's subsequent
+  run, not to this preparation slice.
 
 Checkpoint only after approved execution and verified restoration:
 `test: verify bounded profile transaction on supported hardware`
