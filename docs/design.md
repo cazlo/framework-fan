@@ -602,8 +602,8 @@ framework-fanctl validate [--config FILE]
 Planned daemon options:
 
 ```text
-framework-fand --config FILE --observe --foreground [--record OUTPUT.jsonl]
-framework-fand --config FILE --foreground
+framework-fand --config FILE --observe --foreground [--record OUTPUT.jsonl] [--log-level info|debug]
+framework-fand --config FILE --foreground [--log-level info|debug]
 ```
 
 `--record OUTPUT.jsonl` (an amendment made during Phase 4 Slice 4.8's
@@ -618,6 +618,15 @@ stderr regardless. `framework-fand`'s mutating (non-`--observe`) mode is
 Slice 4.9's own job and is not implemented by Slice 4.8; the binary refuses
 to run without `--observe` with a structured, distinct exit code rather
 than silently falling through to a not-yet-implemented write path.
+
+`--log-level info` is the default and is intended for long-running service
+operation: it suppresses steady-state reducer decisions while retaining actual
+policy-state changes and every startup, lifecycle, degradation/recovery,
+configuration, action, readback, lock-loss, and shutdown event. `--log-level
+debug` restores the decision explanation for every sampling tick. Trace
+recording is deliberately separate: `--record` still persists every tick for
+short diagnostic captures, is not rotated or size-bounded, and therefore must
+never appear in a long-running checked-in service unit.
 
 **Diagnostic probe binary (added during Phase 4.5 Slice 4.5.2's
 implementation, recorded in
@@ -677,7 +686,8 @@ decision sequence, not only the final state.
 ## 18. Observability
 
 Foreground and daemon operation emit structured logs to stderr, which systemd
-captures in journald. Log levels are runtime configurable.
+captures in journald. Log levels are runtime configurable: `info` is the
+event-only default, while `debug` includes every sampling-tick decision.
 
 Important events include:
 
@@ -795,13 +805,19 @@ the CI report must remain inspectable rather than publishing only a percentage.
 
 ## 20. Systemd operation
 
-Development begins in the foreground and then as a user service using the
-existing `/dev/cros_ec` access rule. This keeps iteration and debugging simple.
+Development begins in the foreground and may use the write-free observe user
+service. Phase 5 selects a dedicated unprivileged **system service** for the
+long-term mutating daemon so fan policy does not depend on login. The user and
+system mutating forms must never run concurrently.
 
-After the policy is stable, deployment may move to a system service so fan
-policy does not depend on an interactive login. The system service should use a
-dedicated unprivileged account and the narrowest device/filesystem access that
-works.
+Unix device-node permission and systemd's device-cgroup policy are distinct.
+The package supplies a narrow udev rule for `SUBSYSTEM=="misc"`,
+`KERNEL=="cros_ec"`, group `framework-fan`, mode `0660`; the unit separately
+uses `DevicePolicy=closed` and `DeviceAllow=/dev/cros_ec rw`. The unit uses the
+static `framework-fan` account/group, root-owned configuration at
+`/etc/framework-fan/config.toml`, and `RuntimeDirectory=framework-fan` with
+`XDG_RUNTIME_DIR=/run/framework-fan` for the existing boot-scoped
+snapshot/lock resolver.
 
 Initial service behavior:
 
@@ -817,7 +833,12 @@ Candidate hardening for a system unit:
 ```ini
 [Service]
 Type=exec
-ExecStart=/usr/local/bin/framework-fand --config /etc/framework-fan.toml
+User=framework-fan
+Group=framework-fan
+ExecStart=/usr/local/bin/framework-fand --config /etc/framework-fan/config.toml --foreground --log-level info
+RuntimeDirectory=framework-fan
+RuntimeDirectoryMode=0700
+Environment=XDG_RUNTIME_DIR=/run/framework-fan
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=yes
@@ -830,8 +851,11 @@ DeviceAllow=/dev/cros_ec rw
 ```
 
 The final unit must also retain read access to the required hwmon and DMI sysfs
-paths. Hardening is verified with `systemd-analyze security` and functional
-integration tests; directives are not added merely for appearance.
+paths. Normal units use event-only logging, never enable unbounded trace
+recording, and apply a per-unit journald burst ceiling; host-wide journal
+retention remains the operator's journald policy. Hardening is verified with
+`systemd-analyze security` and functional integration tests; directives are
+not added merely for appearance.
 
 ## 21. Concurrency and ownership
 
@@ -995,7 +1019,6 @@ After a BIOS/EC update:
 - Exact dependency set and minimum supported Rust version.
 - Whether Linux ioctl code is adapted locally or first proposed as a reusable
   public API in Framework's `framework_lib`.
-- Initial user-service versus system-service installation format.
 - Exact policy entry/exit thresholds after observe-mode traces.
 - Whether AC/battery profiles are useful; no less-aggressive battery profile is
   planned until thermal behavior is measured.

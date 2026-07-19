@@ -3,8 +3,8 @@
 //! Two invocation forms (design §16):
 //!
 //! ```text
-//! framework-fand --config FILE --observe --foreground [--record OUTPUT.jsonl]
-//! framework-fand --config FILE --foreground
+//! framework-fand --config FILE --observe --foreground [--record OUTPUT.jsonl] [--log-level info|debug]
+//! framework-fand --config FILE --foreground [--log-level info|debug]
 //! ```
 //!
 //! This file dispatches on `--observe`'s literal presence in `argv` --

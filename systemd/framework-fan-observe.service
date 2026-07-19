@@ -36,10 +36,7 @@ StartLimitBurst=5
 
 [Service]
 Type=exec
-ExecStart=%h/.local/bin/framework-fand --config %E/framework-fan/config.toml --observe --foreground
-# To also capture a trace for threshold review (docs/operations.md),
-# replace the ExecStart line above with:
-# ExecStart=%h/.local/bin/framework-fand --config %E/framework-fan/config.toml --observe --foreground --record %E/framework-fan/trace.jsonl
+ExecStart=%h/.local/bin/framework-fand --config %E/framework-fan/config.toml --observe --foreground --log-level info
 Restart=on-failure
 RestartSec=2
 
@@ -71,6 +68,8 @@ RestartPreventExitStatus=2 3 9 10 11
 # contract.
 StandardOutput=journal
 StandardError=journal
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=60
 
 # KillMode/TimeoutStopSec are left at systemd's defaults
 # (KillMode=control-group, TimeoutStopSec=90s). Since Phase 4.5 Slice

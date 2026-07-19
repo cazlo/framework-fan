@@ -1,12 +1,12 @@
 # framework-fan deployment decision record
 
-Status: draft analysis for Drew's decision (Phase 5 Slice 5.1)
+Status: accepted 2026-07-19 (Phase 5 Slice 5.1)
 
 This document compares the two service models design §20/§23 anticipate
 (continue as a **user** systemd service, or promote to a dedicated **system**
 service), threat-models the current single-user-laptop deployment, and lays
 out the Phase 5 slice-content options that follow from each choice. It is an
-analysis, not the decision -- see "Decision: PENDING Drew's decision" below.
+analysis and records Drew's decision in §6.
 
 Sources read: `docs/design.md` §5, §20, §21, §24; `docs/operations.md`;
 `systemd/framework-fan.service`; `systemd/framework-fan-observe.service`;
@@ -73,6 +73,14 @@ phase-5-hardened-deployment.md`.
   log) that does not exist today in any form -- not even a documented
   starting point, since the user-service path never needed to name the
   mechanism.
+
+  A read-only host inspection at decision time resolved the question for this
+  laptop: `/dev/cros_ec` was `root:root 0660` with a named `drew:rw-` ACL,
+  and `udevadm` reported `SUBSYSTEM=misc`, `DEVNAME=/dev/cros_ec`. No matching
+  cros-EC rule existed under the standard checked locations in `/etc`, `/run`,
+  or `/usr/lib/udev/rules.d`. The dedicated account would therefore receive no
+  access from the existing named-user ACL; the selected system model needs its
+  own `misc/cros_ec` group rule.
 
 ### 1.4 Runtime snapshot location
 
@@ -330,42 +338,19 @@ binary.
 
 ## 3. Relevant Phase 4 facts
 
-- **The SIGTERM/SIGHUP gap is real and unresolved.** Per `docs/operations.
-  md`'s "SIGTERM caveat" and `docs/impl-log/phase-4-policy-daemon.md`
-  (Slice 4.8/4.9 completion evidence, restated at Slice 4.10 lines
-  ~3651-3677), neither shipped unit's daemon has real `SIGTERM`/`SIGHUP`
-  handling today: `NoSignalSource`/`ProcessCancellation` are stub
-  production adapters that never report a signal, so the process's default
-  signal disposition terminates it immediately on `systemctl --user stop`/
-  logout/shutdown. `TimeoutStopSec`'s `SIGKILL` escalation never actually
-  triggers in practice. For the observe unit this is safe (no write is ever
-  in flight, and every trace record is flushed as a complete line as
-  written). **For the mutating unit, it means the `stop_behavior =
-  "baseline"` graceful-stop apply cannot execute on a real stop today** --
-  the EC simply keeps the last verified profile, and the documented
-  recovery commands (`apply responsive`/`restore`) apply exactly as they
-  would after a crash. Real signal handling needs its own `unsafe`/FFI
-  design decision or a new dependency and was deliberately deferred to
-  Phase 5 (design §23), not attempted in Phase 4.
-- **This gap is orthogonal to the service-model choice.** A system-service
-  migration inherits it unchanged: a system unit's `SIGTERM` on `systemctl
-  stop`/shutdown hits the identical unhandled-signal code path a user
-  unit's does. Fixing it is independent work (also Phase 5) that applies
-  equally to either model; it is not a reason to prefer one model over the
-  other, but it is a reason unattended mutating operation (of either kind)
-  remains a real gap regardless of which model Drew picks.
-- **The user units are already checked in and functionally described.**
-  `systemd/framework-fan-observe.service` and `systemd/framework-fan.service`
-  exist today, are pinned by `tests/service_units.rs`
-  (`ordinary_build_and_test_commands_install_nothing` and the rest of that
-  suite), and are never installed/enabled/started by any of this
-  repository's own build or test commands.
+- **Correction after this draft:** Phase 4.5 Slice 4.5.3 subsequently added
+  real `SIGTERM`/`SIGHUP`/sleep lifecycle handling and live-validated the
+  suspend quiesce fix. The original draft's signal-gap argument against a
+  system service is obsolete and did not govern the final decision.
+- **Phase 4 supplied two user-unit drafts.** Phase 5 retains the observe user
+  unit and promotes the mutating unit to the selected system-service model.
+  Both remain pinned by `tests/service_units.rs` and are never installed,
+  enabled, or started by repository build/test commands.
 - **Starting any mutating service needs Drew's fresh approval regardless of
   model.** AGENTS.md's hardware-authority gate and `docs/operations.md`'s
   "Mutating invocation is gated on explicit operator intent" section both
-  apply identically to `systemctl --user start framework-fan.service`,
-  `systemctl start` on a future system unit, and a bare `framework-fand
-  --foreground` invocation: exact command, expected writes, and recovery
+  apply identically to `systemctl start framework-fan.service` and a bare
+  `framework-fand --foreground` invocation: exact command, expected writes, and recovery
   plan, every time, regardless of the unit file's mere existence or any
   prior approval. This document does not itself grant or imply any such
   approval, and picking a service model in this document does not start
@@ -468,7 +453,7 @@ documentation only -- no new code, tests, or installable assets this phase.
   later. Costs a small amount of documentation effort beyond Option A for
   that benefit.
 
-### Recommendation (labeled technical recommendation, not the decision)
+### Historical draft recommendation (superseded by §6)
 
 **Recommendation: Option C.** Rationale: this is a single-user laptop with
 no other users who would benefit from pre-login fan policy, so §1.1/§1.2's
@@ -492,29 +477,40 @@ recommendation with stated rationale, not a decision -- see below.
 
 ## 5. Rejected alternatives and rationale
 
-_Placeholder -- to be filled in alongside the decision. Candidate
-alternatives already surfaced by this analysis that Drew may want to
-explicitly accept or reject here:_
+- **Option A, remain a user service:** rejected because the actual device
+  grant is a named login-user ACL and the desired daemon should not depend on
+  that user's session or linger state.
+- **Option C, document and defer:** rejected because Phase 4.5 has now closed
+  the signal/suspend blocker that motivated the draft recommendation to wait.
+- **Root-running system service:** rejected; the typed EC allowlist does not
+  require broad root runtime authority. A static unprivileged identity plus a
+  single-device udev group rule is narrower and auditable.
+- **`DeviceAllow=` without a udev rule:** rejected because the device cgroup
+  controls visibility/operation but does not grant the account Unix permission
+  to open the host's `root:root 0660` node.
 
-- _Promote to a system service in this phase without first fixing the
-  SIGTERM/SIGHUP gap (Option B as originally scoped) -- rationale for
-  acceptance/rejection: PENDING._
-- _Leave the `/dev/cros_ec` access-rule question in §1.3 unresolved
-  indefinitely -- rationale for acceptance/rejection: PENDING._
-- _Any other alternative Drew raises during the decision conversation._
+## 6. Decision: dedicated system service
 
-## 6. Decision: PENDING Drew's decision
-
-_This section is intentionally left for the orchestrator to fill in with
-Drew after review. Nothing in this document constitutes the decision
-itself, and nothing here authorizes installing, enabling, or starting any
-service unit._
-
-- Chosen option (A/B/C/other):
-- Date and how the decision was reached:
-- Rationale Drew gave, if different from or in addition to §4's
-  recommendation:
-- Design/runtime-assumption amendments this decision requires (see design
-  §25 "Open decisions" -- "Initial user-service versus system-service
-  installation format" should be updated to match):
-- Follow-up slice-log updates required (5.2/5.3 scope, checkboxes above):
+- **Chosen option:** B, promote the mutating daemon to a dedicated
+  unprivileged system service; retain the observe user unit as a development
+  and review tool only.
+- **Date and source:** 2026-07-19, Drew's Phase 5 direction: the existing ACL
+  requirement makes a dedicated system identity the preferred long-term
+  model.
+- **Runtime contract:** account/group `framework-fan`; root-owned config at
+  `/etc/framework-fan/config.toml`; systemd-owned `0700`
+  `/run/framework-fan` exported as `XDG_RUNTIME_DIR`; udev group access for
+  exactly `SUBSYSTEM=misc`, `KERNEL=cros_ec`; and a separate systemd
+  `DevicePolicy=closed` / `DeviceAllow=/dev/cros_ec rw` boundary.
+- **Coexistence/recovery:** the mutating user unit is not a supported parallel
+  deployment. Migration must disable it and remove/verify any named-user ACL.
+  Recovery tools must run as the service identity against the service runtime
+  root after the daemon stops.
+- **Telemetry/logging amendment:** normal service logging is event-only;
+  per-tick decision explanations require explicit debug mode. Checked-in
+  services never enable unbounded trace recording and apply a per-unit journal
+  burst ceiling. Host-wide journal retention remains a separate operator
+  setting.
+- **Authority:** this choice authorizes offline implementation and tests only.
+  It does not authorize installing, enabling, or starting the mutating service
+  on the live host.

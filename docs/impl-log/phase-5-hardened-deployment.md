@@ -34,9 +34,9 @@ narrow `/dev/cros_ec` write boundary without broad privileges.
   mutation lock ownership, configuration ownership, and recovery ergonomics.
 - [x] Threat-model local privilege, config tampering, device access, snapshot
   tampering, daemon coexistence, and compromised process impact.
-- [ ] Decide with Drew whether promotion to a system service is warranted.
-- [ ] Record the choice and rejected alternatives in a concise decision document.
-- [ ] Amend design/runtime assumptions that differ between user and system
+- [x] Decide with Drew whether promotion to a system service is warranted.
+- [x] Record the choice and rejected alternatives in a concise decision document.
+- [x] Amend design/runtime assumptions that differ between user and system
   service before implementation.
 
 Checkpoint: `docs: decide framework-fan service model`
@@ -52,19 +52,47 @@ use without a code change; and the repository has never documented what
 currently grants the login user's `/dev/cros_ec` access (design §20's
 "existing access rule" is host state this project has never independently
 verified). The decision, rejected-alternatives, and amendment sections
-remain intentionally unfilled pending Drew.
+were filled after Drew selected the dedicated system service on 2026-07-19.
+Read-only host evidence also resolved the ACL question: `/dev/cros_ec` is
+`root:root 0660` with a named `drew:rw-` ACL and reports `SUBSYSTEM=misc`, so a
+dedicated account would not inherit access. The decision therefore requires
+both the exact udev group rule and the independent systemd device-cgroup
+allowlist; `docs/design.md` §20 and `docs/operations.md` now carry that
+contract. This choice authorizes offline implementation only, not a live
+mutating service start.
+
+### Slice 5.1A: bounded normal telemetry/logging
+
+- [x] Default the daemon CLI to event-only `info` logging.
+- [x] Retain explicit `--log-level debug` per-tick decision output.
+- [x] Keep lossless per-tick trace recording opt-in and out of all service
+  units; document that trace files are not size-bounded or rotated.
+- [x] Add a per-unit journald burst ceiling without claiming it replaces the
+  host-wide journal quota.
+- [x] Test the filter, both CLI modes, invalid levels, unit arguments, absence
+  of `--record`, and exact rate-limit directives.
+
+Evidence (2026-07-19): the pre-change runtime logged one full
+`ProfileTransition` every one-second sample. `LevelFilter` now preserves every
+non-decision event and only emits `ProfileTransition` at `info` when
+`previous_state != next_state`; `debug` passes every tick. Focused unit and CLI
+tests passed. Both units explicitly select `info`, set
+`LogRateLimitIntervalSec=30s`/`LogRateLimitBurst=60`, and contain no
+`ExecStart` suggestion with `--record`. The host's read-only
+`journalctl --disk-usage` reported 3.9 GiB in active+archived journals, so this
+is a material write-volume reduction rather than cosmetic output cleanup.
 
 ## Slice 5.2: service identity and permissions
 
 Red/offline tests:
 
-- [ ] Validate unit syntax and exact executable/config/runtime paths from
+- [x] Validate unit syntax and exact executable/config/runtime paths from
   checked-in fixtures.
-- [ ] Test dedicated identity/group/device-rule generation if a system service
+- [x] Test dedicated identity/group/device-rule generation if a system service
   is chosen.
 - [ ] Assert configuration is readable but not writable by the service identity.
 - [ ] Assert runtime snapshot/lock directories have the intended owner and mode.
-- [ ] Assert device rules grant only the access required for `/dev/cros_ec` and
+- [x] Assert device rules grant only the access required for `/dev/cros_ec` and
   do not expose unrelated devices.
 - [ ] Assert telemetry and DMI paths remain readable under the chosen identity.
 - [ ] Test installation/uninstallation staging under a temporary root; never
@@ -72,7 +100,7 @@ Red/offline tests:
 
 Green/refactor:
 
-- [ ] Add the smallest packaging/install assets needed by the chosen model.
+- [x] Add the smallest identity/device/unit assets needed by the chosen model.
 - [ ] Keep platform-specific paths configurable/testable where deployment varies.
 - [ ] Document any non-Cargo host prerequisites explicitly.
 
@@ -84,9 +112,9 @@ Checkpoint: `feat: package least-privilege service identity`
 - [ ] Evaluate `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem`, `ProtectHome`,
   `ProtectKernelTunables`, `DevicePolicy`, and `DeviceAllow` against actual path
   requirements.
-- [ ] Add offline/unit assertions for each retained directive.
-- [ ] Run `systemd-analyze verify` and capture actionable results.
-- [ ] Run `systemd-analyze security` only as an evaluation aid, not a score to
+- [x] Add offline/unit assertions for each currently staged directive.
+- [x] Run `systemd-analyze verify` and capture actionable results.
+- [x] Run `systemd-analyze security` only as an evaluation aid, not a score to
   optimize blindly.
 - [ ] Functionally verify status/telemetry, runtime snapshot, lock, signal,
   reload, journald, restart, and `/dev/cros_ec` access under the hardened unit.
@@ -96,6 +124,25 @@ Checkpoint: `feat: package least-privilege service identity`
   permission, exact command/write summary, and recovery plan.
 
 Checkpoint: `feat: harden service with functional validation`
+
+Offline evidence (2026-07-19): `tests/service_units.rs` passes all 15 tests;
+`systemd-analyze verify` accepts both units (the sandbox emits non-actionable
+credential-socket warnings only). `systemd-analyze security --offline=yes`
+against the mutating unit reports exposure 8.0 and correctly recognizes the
+static non-root identity, `NoNewPrivileges`, `ProtectSystem=strict`,
+`PrivateTmp`, `ProtectHome`, `ProtectKernelTunables`, owner-only `UMask`, and
+the intentional `/dev/cros_ec` exception. The score is recorded as an
+evaluation aid, not treated as completion: the remaining candidate directives
+still require one-at-a-time functional validation, and no live system unit was
+installed or started.
+
+`udevadm verify --resolve-names=never udev/70-framework-fan.rules` reported one
+success and zero failures. `systemd-sysusers --dry-run
+systemd/framework-fan.sysusers` resolved the dedicated user and same-name group
+without writing host account files. The canonical `make check` passed: format,
+strict all-target/all-feature Clippy, 882 library tests plus integration/binary
+targets (hardware tests remained ignored), Rust 1.85 compatibility check, and
+the pinned-nightly coverage gate at 98.21% lines / 90.03% branches overall.
 
 ## Slice 5.4: release and packaging integrity
 

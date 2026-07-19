@@ -1,5 +1,5 @@
-//! Text/filesystem-only tests for the checked-in systemd user-service unit
-//! files (Phase 4 Slice 4.10, `docs/design.md` §20).
+//! Text/filesystem-only tests for the checked-in systemd observe user unit
+//! and hardened mutating system unit (`docs/design.md` §20/§23 Phase 5).
 //!
 //! Unlike `tests/hardware_readonly.rs`/`tests/hardware_write.rs`, this file
 //! is an ordinary, always-run integration test: it is never `#[ignore]`d,
@@ -127,7 +127,7 @@ fn observe_unit_exec_start_is_the_write_free_invocation() {
     let unit = parse_unit(&observe_unit_text());
     assert_eq!(
         unit.get("Service", "ExecStart"),
-        "%h/.local/bin/framework-fand --config %E/framework-fan/config.toml --observe --foreground"
+        "%h/.local/bin/framework-fand --config %E/framework-fan/config.toml --observe --foreground --log-level info"
     );
 }
 
@@ -137,26 +137,76 @@ fn mutating_unit_exec_start_omits_observe_and_record() {
     let exec_start = unit.get("Service", "ExecStart");
     assert_eq!(
         exec_start,
-        "%h/.local/bin/framework-fand --config %E/framework-fan/config.toml --foreground"
+        "/usr/local/bin/framework-fand --config /etc/framework-fan/config.toml --foreground --log-level info"
     );
     assert!(!exec_start.contains("--observe"));
     assert!(!exec_start.contains("--record"));
 }
 
 #[test]
-fn observe_unit_offers_an_optional_commented_record_line() {
-    let text = observe_unit_text();
-    let commented = text
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("# ExecStart="))
-        .expect("observe unit must document an optional --record ExecStart alternate as a comment");
-    let value = commented
-        .strip_prefix("# ExecStart=")
-        .expect("prefix already matched above");
-    assert!(value.contains("--observe"));
-    assert!(value.contains("--foreground"));
-    assert!(value.contains("--record"));
+fn service_units_never_enable_unbounded_trace_recording() {
+    for text in [observe_unit_text(), mutating_unit_text()] {
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.contains("ExecStart=") && line.contains("--record")),
+            "long-running service units must not enable or suggest unbounded trace recording"
+        );
+    }
+}
+
+#[test]
+fn mutating_unit_uses_a_dedicated_unprivileged_identity_and_runtime_root() {
+    let unit = parse_unit(&mutating_unit_text());
+    assert_eq!(unit.get("Service", "User"), "framework-fan");
+    assert_eq!(unit.get("Service", "Group"), "framework-fan");
+    assert_eq!(unit.get("Service", "RuntimeDirectory"), "framework-fan");
+    assert_eq!(unit.get("Service", "RuntimeDirectoryMode"), "0700");
+    assert_eq!(
+        unit.get("Service", "Environment"),
+        "XDG_RUNTIME_DIR=/run/framework-fan"
+    );
+}
+
+#[test]
+fn mutating_unit_confines_devices_and_retains_only_cros_ec() {
+    let unit = parse_unit(&mutating_unit_text());
+    assert_eq!(unit.get("Service", "DevicePolicy"), "closed");
+    assert_eq!(unit.get("Service", "DeviceAllow"), "/dev/cros_ec rw");
+    assert_eq!(unit.values("Service", "DeviceAllow").len(), 1);
+}
+
+#[test]
+fn mutating_unit_retains_the_reviewed_hardening_set() {
+    let unit = parse_unit(&mutating_unit_text());
+    for (key, expected) in [
+        ("NoNewPrivileges", "yes"),
+        ("PrivateTmp", "yes"),
+        ("ProtectSystem", "strict"),
+        ("ProtectHome", "yes"),
+        ("ProtectKernelTunables", "yes"),
+    ] {
+        assert_eq!(unit.get("Service", key), expected, "{key}");
+    }
+}
+
+#[test]
+fn dedicated_identity_and_udev_assets_are_narrow() {
+    let sysusers = fs::read_to_string(manifest_dir().join("systemd/framework-fan.sysusers"))
+        .expect("dedicated system-user declaration");
+    assert_eq!(
+        sysusers.trim(),
+        "u framework-fan - \"Framework fan controller\" / -"
+    );
+
+    let udev = fs::read_to_string(manifest_dir().join("udev/70-framework-fan.rules"))
+        .expect("cros_ec udev rule");
+    assert_eq!(
+        udev.trim(),
+        "SUBSYSTEM==\"misc\", KERNEL==\"cros_ec\", GROUP=\"framework-fan\", MODE=\"0660\""
+    );
+    assert!(!udev.contains("TAG+=\"uaccess\""));
+    assert_eq!(udev.lines().count(), 1);
 }
 
 // ---------------------------------------------------------------------
@@ -185,6 +235,21 @@ fn both_units_declare_standard_output_and_error_to_journald() {
     ] {
         assert_eq!(unit.get("Service", "StandardOutput"), "journal");
         assert_eq!(unit.get("Service", "StandardError"), "journal");
+    }
+}
+
+#[test]
+fn both_units_use_event_only_logging_and_a_per_unit_rate_limit() {
+    for unit in [
+        parse_unit(&observe_unit_text()),
+        parse_unit(&mutating_unit_text()),
+    ] {
+        assert!(
+            unit.get("Service", "ExecStart")
+                .ends_with("--log-level info")
+        );
+        assert_eq!(unit.get("Service", "LogRateLimitIntervalSec"), "30s");
+        assert_eq!(unit.get("Service", "LogRateLimitBurst"), "60");
     }
 }
 
@@ -224,14 +289,13 @@ fn restart_prevent_exit_status_matches_the_permanent_failure_exit_codes() {
 // ---------------------------------------------------------------------
 
 #[test]
-fn neither_unit_declares_install_side_effects_beyond_wanted_by_default_target() {
-    for unit in [
-        parse_unit(&observe_unit_text()),
-        parse_unit(&mutating_unit_text()),
-    ] {
-        assert_eq!(unit.keys("Install"), vec!["WantedBy"]);
-        assert_eq!(unit.get("Install", "WantedBy"), "default.target");
-    }
+fn units_use_their_respective_user_and_system_enable_targets() {
+    let observe = parse_unit(&observe_unit_text());
+    let mutating = parse_unit(&mutating_unit_text());
+    assert_eq!(observe.keys("Install"), vec!["WantedBy"]);
+    assert_eq!(observe.get("Install", "WantedBy"), "default.target");
+    assert_eq!(mutating.keys("Install"), vec!["WantedBy"]);
+    assert_eq!(mutating.get("Install", "WantedBy"), "multi-user.target");
 }
 
 // ---------------------------------------------------------------------
@@ -431,25 +495,6 @@ fn observe_unit_exec_start_arguments_are_accepted_by_the_real_observe_parser() {
         run_observe_args_through_the_real_parser(&args),
         ExitCode::Transport,
         "arguments must be accepted (reaching config read) rather than rejected as usage"
-    );
-}
-
-#[test]
-fn observe_unit_commented_record_alternate_is_also_accepted_by_the_real_observe_parser() {
-    let text = observe_unit_text();
-    let commented = text
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("# ExecStart="))
-        .expect("observe unit must document a commented --record alternate");
-    let value = commented
-        .strip_prefix("# ExecStart=")
-        .expect("prefix already matched above");
-    let args = exec_start_args(value);
-    assert_eq!(
-        run_observe_args_through_the_real_parser(&args),
-        ExitCode::Transport,
-        "the documented --record alternate must also be a valid argument list"
     );
 }
 

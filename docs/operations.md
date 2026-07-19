@@ -61,6 +61,11 @@ can see exactly what the daemon *would* have applied -- switching frequency,
 time in each profile, and any degraded/invalid-telemetry episodes -- before
 it can write anything for real.
 
+Trace capture is intentionally lossless and therefore not size-bounded or
+rotated. Use it for a planned, time-bounded review, then stop the capture and
+archive or remove it deliberately. Neither checked-in service unit enables or
+even suggests `--record` in `ExecStart`.
+
 Only move to the mutating form after that review gives you confidence in the
 configured thresholds, and only with the same explicit-permission hardware
 gate `docs/impl-log/`'s checklists already require for `apply`/`restore`:
@@ -85,11 +90,10 @@ If a mutating daemon run leaves the system in an unexpected state, design
    or a reboot resets the EC's fan-control mode; a full EC reset restores
    firmware threshold defaults.
 
-If the daemon process simply exits (crash, `SIGTERM`, or any other
-unhandled stop), the EC continues automatic control using the last profile
-it verified -- safe, though potentially noisier than the baseline until you
-run one of the recovery commands above. This is design §5's own documented
-tradeoff, not a defect.
+If the daemon is killed abruptly and cannot execute its graceful `SIGTERM`
+path, the EC continues automatic control using the last profile it verified --
+safe, though potentially noisier than the baseline until you run one of the
+recovery commands above. This is design §5's documented tradeoff.
 
 ## Mutating invocation is gated on explicit operator intent
 
@@ -101,17 +105,28 @@ exact command, expected writes, and recovery plan and getting explicit
 permission first, every time, regardless of prior approvals or the mere
 existence of a passing test suite.
 
-## User service
+## Service model and log volume
 
-Two checked-in systemd **user** unit files live under
-[`systemd/`](../systemd/): `framework-fan-observe.service` (the write-free
-default this phase actually supports running) and `framework-fan.service`
-(the mutating unit, checked in for completeness but gated exactly like every
-other mutating invocation -- see the section above). Neither file is ever
-installed, enabled, or started by this repository's own build or test
-commands (`tests/service_units.rs` asserts this directly); enabling one is
-always a deliberate operator action, described here for reference only --
-nothing below is run as part of any automated workflow.
+The checked-in write-free `framework-fan-observe.service` remains a systemd
+**user** unit for interactive review. The long-term mutating
+`framework-fan.service` is a system unit running as the dedicated,
+unprivileged `framework-fan` account. It uses:
+
+- `/usr/local/bin/framework-fand`;
+- root-owned `/etc/framework-fan/config.toml`;
+- `/run/framework-fan` as the systemd-created `0700` runtime root;
+- the `framework-fan` device group from `udev/70-framework-fan.rules`; and
+- both Unix node permission and `DevicePolicy=closed` /
+  `DeviceAllow=/dev/cros_ec rw` (neither mechanism substitutes for the other).
+
+Neither unit is installed, enabled, or started by repository build/test
+commands. Both use `--log-level info`, which logs actual state changes and
+important lifecycle/safety/action events but suppresses the per-second
+steady-state decision. `--log-level debug` restores every tick and is only for
+short diagnosis. Both units additionally set `LogRateLimitIntervalSec=30s`
+and `LogRateLimitBurst=60`; this bounds bursts from a regression but does not
+replace the host-wide journald storage limit. Operators can inspect that
+separate global budget with `journalctl --disk-usage`.
 
 Both units are `Type=exec` with `Restart=on-failure`, `RestartSec=2`, and a
 bounded restart budget (`StartLimitIntervalSec=60`,
@@ -122,13 +137,7 @@ permanent-failure `src/status.rs::ExitCode` values (`Usage`, `Unsupported`,
 from that retry budget: no restart can fix a bad `ExecStart` argument, an
 invalid configuration file, or running on unsupported hardware, so systemd
 stops immediately on any of those instead of spending the restart budget
-repeating an identical failure. Every unit's `ExecStart` names
-`%h/.local/bin/framework-fand --config %E/framework-fan/config.toml`
-(`%h` = the invoking user's home directory, `%E` = `$XDG_CONFIG_HOME` or
-`~/.config`) -- install the built binary to `~/.local/bin/framework-fand`
-and place your validated configuration at
-`~/.config/framework-fan/config.toml` (or wherever `$XDG_CONFIG_HOME`
-points) before enabling either unit.
+repeating an identical failure.
 
 To install and enable the write-free observe unit yourself (never run by
 this repository's own tooling):
@@ -165,6 +174,15 @@ non-graceful kill remains safe: the EC keeps the last verified profile and
 the "Recovery commands" section above applies exactly as after a crash.
 
 Installing, enabling, or starting `framework-fan.service` (the mutating
-unit) is a hardware-write action and requires the same explicit,
+system unit) is a hardware-write action and requires the same explicit,
 conversation-time approval as any other mutating invocation described
 above -- the unit file's mere existence on disk is not that approval.
+
+During migration, disable the old mutating user unit and verify no named-user
+ACL still grants a second identity `/dev/cros_ec` write access before enabling
+the system unit. The two identities resolve different runtime roots and must
+not run competing mutating daemons. If recovery is needed after the system
+daemon has stopped, run `framework-fanctl` as the service identity with
+`XDG_RUNTIME_DIR=/run/framework-fan` so it sees the same snapshot and lock;
+the Phase 5 recovery runbook will pin the exact privileged command before the
+unit is installed on a live host.

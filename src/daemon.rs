@@ -20,7 +20,9 @@
 //! reload and falls through to the same tick's sampling, never consuming a
 //! tick on its own) -> sample telemetry -> convert to a [`crate::trace::TraceSample`]
 //! (for recording) and a [`crate::policy::PolicyInput`] (for the reducer) ->
-//! reduce with [`crate::policy::step`] -> log the decision (and, when it
+//! reduce with [`crate::policy::step`] -> offer the decision to the log sink
+//! (the CLI's default `info` filter suppresses steady-state decisions; debug
+//! retains every tick) (and, when it
 //! entered or recovered from `Degraded`, a dedicated degradation/recovery
 //! log event) -> a second cancellation checkpoint -> plan/execute the action
 //! through the mode's planner -> log the resulting configuration/readback
@@ -302,6 +304,51 @@ pub trait MutationLock {
 /// comment ("Logging: no unrelated system data").
 pub trait LogSink {
     fn log(&mut self, event: LogEvent);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogLevel {
+    Info,
+    Debug,
+}
+
+impl LogLevel {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "info" => Some(Self::Info),
+            "debug" => Some(Self::Debug),
+            _ => None,
+        }
+    }
+}
+
+/// Filters high-frequency policy observations before they reach stderr and
+/// journald. Normal operation retains lifecycle, safety, configuration,
+/// action, and actual state-transition events; debug operation additionally
+/// emits the reducer's decision for every sample tick.
+struct LevelFilter<'a, L> {
+    inner: &'a mut L,
+    level: LogLevel,
+}
+
+impl<'a, L> LevelFilter<'a, L> {
+    fn new(inner: &'a mut L, level: LogLevel) -> Self {
+        Self { inner, level }
+    }
+}
+
+impl<L: LogSink> LogSink for LevelFilter<'_, L> {
+    fn log(&mut self, event: LogEvent) {
+        let emit = match &event {
+            LogEvent::ProfileTransition(decision) => {
+                self.level == LogLevel::Debug || decision.previous_state != decision.next_state
+            }
+            _ => true,
+        };
+        if emit {
+            self.inner.log(event);
+        }
+    }
 }
 
 /// Injected system sleep-delay inhibitor (Phase 4.5 Slice 4.5.3): the
@@ -1453,10 +1500,10 @@ fn graceful_stop<P: TickPlanner, H: ModeHooks<P>>(
 
 pub mod observe {
     use super::{
-        ConfigReloadReader, Configuration, DaemonError, DaemonOutcome, LogEvent, LogSink,
-        ModeHooks, ProfilePolicy, ResumeSegment, SampleEpoch, SignalSource, SleepInhibitor,
-        StopAction, TelemetrySource, TickPlanner, TraceContext, TraceSinkLifecycle, Write,
-        run_loop,
+        ConfigReloadReader, Configuration, DaemonError, DaemonOutcome, LevelFilter, LogEvent,
+        LogLevel, LogSink, ModeHooks, ProfilePolicy, ResumeSegment, SampleEpoch, SignalSource,
+        SleepInhibitor, StopAction, TelemetrySource, TickPlanner, TraceContext, TraceSinkLifecycle,
+        Write, run_loop,
     };
     use crate::action::observe::ObservePlanner;
     use crate::status::ExitCode;
@@ -1860,7 +1907,7 @@ pub mod observe {
     fn usage_error(output: &mut impl Write) -> ExitCode {
         write_text_or_exit(
             output,
-            "usage: framework-fand --config FILE --observe --foreground [--record OUTPUT.jsonl]\n",
+            "usage: framework-fand --config FILE --observe --foreground [--record OUTPUT.jsonl] [--log-level info|debug]\n",
             ExitCode::Usage,
         )
     }
@@ -1872,16 +1919,19 @@ pub mod observe {
         observe: bool,
         foreground: bool,
         record_path: Option<String>,
+        log_level: LogLevel,
     }
 
-    /// Parses `--config FILE --observe --foreground [--record OUTPUT.jsonl]`
-    /// in any flag order (design §16). Returns `None` for any unrecognized
-    /// token, a flag missing its value, or a missing `--config`.
+    /// Parses `--config FILE --observe --foreground [--record OUTPUT.jsonl]
+    /// [--log-level info|debug]` in any flag order (design §16). Returns
+    /// `None` for any unrecognized token/value, a flag missing its value, or
+    /// a missing `--config`.
     fn parse_observe_arguments<S: AsRef<str>>(arguments: &[S]) -> Option<ObserveArguments> {
         let mut config_path = None;
         let mut observe = false;
         let mut foreground = false;
         let mut record_path = None;
+        let mut log_level = LogLevel::Info;
         let mut iterator = arguments.iter();
         while let Some(token) = iterator.next() {
             match token.as_ref() {
@@ -1889,6 +1939,7 @@ pub mod observe {
                 "--observe" => observe = true,
                 "--foreground" => foreground = true,
                 "--record" => record_path = Some(iterator.next()?.as_ref().to_owned()),
+                "--log-level" => log_level = LogLevel::parse(iterator.next()?.as_ref())?,
                 _ => return None,
             }
         }
@@ -1897,10 +1948,12 @@ pub mod observe {
             observe,
             foreground,
             record_path,
+            log_level,
         })
     }
 
-    /// Validates `--config FILE --observe --foreground [--record OUTPUT.jsonl]`
+    /// Validates `--config FILE --observe --foreground [--record OUTPUT.jsonl]
+    /// [--log-level info|debug]`
     /// and orchestrates the observe-mode runtime through fully injected
     /// seams (mirroring every other subcommand's `run_cli`/`run_production_cli`
     /// split established by `crate::record`/`crate::replay`/`crate::watch`).
@@ -1960,6 +2013,7 @@ pub mod observe {
             Ok(sink) => sink,
             Err((code, message)) => return write_text_or_exit(output, &message, code),
         };
+        let mut filtered_log = LevelFilter::new(log, parsed.log_level);
         match run_daemon(
             context,
             &mut planner,
@@ -1971,7 +2025,7 @@ pub mod observe {
             signals,
             inhibitor,
             reload_reader,
-            log,
+            &mut filtered_log,
             &mut sink,
         ) {
             Ok(DaemonOutcome::Cancelled) => {
@@ -2347,10 +2401,10 @@ pub mod observe {
 
 pub mod mutating {
     use super::{
-        ConfigReloadReader, Configuration, DaemonError, DaemonOutcome, LogEvent, LogSink,
-        ModeHooks, MutationLock, ProfilePolicy, SampleEpoch, SignalSource, SleepInhibitor,
-        StopAction, TelemetrySource, TraceContext, TraceSinkLifecycle, Write, action,
-        executor_outcome_diff, planned_action_profile_name, previous_endpoints_guess,
+        ConfigReloadReader, Configuration, DaemonError, DaemonOutcome, LevelFilter, LogEvent,
+        LogLevel, LogSink, ModeHooks, MutationLock, ProfilePolicy, SampleEpoch, SignalSource,
+        SleepInhibitor, StopAction, TelemetrySource, TraceContext, TraceSinkLifecycle, Write,
+        action, executor_outcome_diff, planned_action_profile_name, previous_endpoints_guess,
         readback_outcome_log, run_loop, write_record,
     };
     use crate::action::mutating::{ActionExecutor, MutatingPlanner, SharedLockGuard};
@@ -2687,7 +2741,7 @@ pub mod mutating {
     fn usage_error(output: &mut impl Write) -> ExitCode {
         super::observe::write_text_or_exit(
             output,
-            "usage: framework-fand --config FILE --foreground\n",
+            "usage: framework-fand --config FILE --foreground [--log-level info|debug]\n",
             ExitCode::Usage,
         )
     }
@@ -2695,9 +2749,11 @@ pub mod mutating {
     struct MutatingArguments {
         config_path: String,
         foreground: bool,
+        log_level: LogLevel,
     }
 
-    /// Parses `--config FILE --foreground` in any flag order (design §16).
+    /// Parses `--config FILE --foreground [--log-level info|debug]` in any
+    /// flag order (design §16).
     /// Returns `None` for any unrecognized token (including `--observe` and
     /// `--record`, neither of which this mode accepts -- design's own two
     /// invocation forms are distinct, and `src/bin/framework-fand.rs`'s
@@ -2706,17 +2762,20 @@ pub mod mutating {
     fn parse_mutating_arguments<S: AsRef<str>>(arguments: &[S]) -> Option<MutatingArguments> {
         let mut config_path = None;
         let mut foreground = false;
+        let mut log_level = LogLevel::Info;
         let mut iterator = arguments.iter();
         while let Some(token) = iterator.next() {
             match token.as_ref() {
                 "--config" => config_path = Some(iterator.next()?.as_ref().to_owned()),
                 "--foreground" => foreground = true,
+                "--log-level" => log_level = LogLevel::parse(iterator.next()?.as_ref())?,
                 _ => return None,
             }
         }
         Some(MutatingArguments {
             config_path: config_path?,
             foreground,
+            log_level,
         })
     }
 
@@ -2765,7 +2824,7 @@ pub mod mutating {
         }
     }
 
-    /// Validates `--config FILE --foreground` and orchestrates the
+    /// Validates `--config FILE --foreground [--log-level info|debug]` and orchestrates the
     /// mutating-mode runtime through fully injected seams (mirroring
     /// `observe::run_cli`'s established `run_cli`/`run_production_cli`
     /// split, and every other subcommand's identical convention).
@@ -2896,6 +2955,7 @@ pub mod mutating {
         // decision (`docs/design.md` §16).
         let mut sink = io::sink();
 
+        let mut filtered_log = LevelFilter::new(log, parsed.log_level);
         match run_daemon(
             context,
             &mut planner,
@@ -2908,7 +2968,7 @@ pub mod mutating {
             signals,
             inhibitor,
             reload_reader,
-            log,
+            &mut filtered_log,
             &mut sink,
         ) {
             Ok(DaemonOutcome::Cancelled) => super::observe::write_text_or_exit(
@@ -4657,6 +4717,19 @@ mod tests {
     }
 
     #[test]
+    fn observe_cli_rejects_an_unknown_log_level_before_touching_runtime_seams() {
+        let code = run_never_touched_cli(&[
+            "--config",
+            "cfg.toml",
+            "--observe",
+            "--foreground",
+            "--log-level",
+            "trace",
+        ]);
+        assert_eq!(code, ExitCode::Usage);
+    }
+
+    #[test]
     fn observe_cli_requires_foreground_and_reports_a_usage_error_when_absent() {
         let code = run_never_touched_cli(&["--config", "cfg.toml", "--observe"]);
         assert_eq!(code, ExitCode::Usage);
@@ -4762,6 +4835,54 @@ mod tests {
             log.events
                 .iter()
                 .any(|event| matches!(event, LogEvent::PlatformVerified { .. }))
+        );
+    }
+
+    #[test]
+    fn observe_cli_defaults_to_event_only_logs_and_debug_restores_per_tick_decisions() {
+        fn run(arguments: &[&str]) -> Vec<LogEvent> {
+            let mut log = RecordingLogSink::default();
+            let code = observe::run_cli(
+                arguments.to_vec(),
+                |_: &str| Ok(config_source(None)),
+                &policy(),
+                || Ok(identity()),
+                &mut FakeTelemetrySource::new([Ok(valid_sample(0, 0)), Ok(valid_sample(1, 1))]),
+                &mut FakeScheduleClock::new([0, 1, 2]),
+                &mut FakeSleeper::default(),
+                &mut FakeCancellation::new([]),
+                &mut FakeSignalSource::new([None, None, Some(Signal::Terminate)]),
+                &mut AlwaysHeldInhibitor,
+                &mut FakeConfigReloadReader::new([]),
+                &mut log,
+                &mut Vec::new(),
+            );
+            assert_eq!(code, ExitCode::Success);
+            log.events
+        }
+
+        let info = run(&["--config", "cfg.toml", "--observe", "--foreground"]);
+        assert_eq!(
+            info.iter()
+                .filter(|event| matches!(event, LogEvent::ProfileTransition(_)))
+                .count(),
+            0
+        );
+
+        let debug = run(&[
+            "--config",
+            "cfg.toml",
+            "--observe",
+            "--foreground",
+            "--log-level",
+            "debug",
+        ]);
+        assert_eq!(
+            debug
+                .iter()
+                .filter(|event| matches!(event, LogEvent::ProfileTransition(_)))
+                .count(),
+            2
         );
     }
 
@@ -7436,6 +7557,54 @@ mod tests {
         for (event, expected) in cases {
             assert_eq!(log_event_tag(&event), expected);
         }
+    }
+
+    #[test]
+    fn info_log_filter_emits_state_changes_and_suppresses_steady_state_ticks() {
+        let config = configuration(None);
+        let steady = LogEvent::ProfileTransition(TraceDecision {
+            context: context_for(&config),
+            monotonic_ns: 1,
+            previous_state: "responsive".to_owned(),
+            next_state: "responsive".to_owned(),
+            desired_profile: "responsive".to_owned(),
+            reason: "remaining responsive".to_owned(),
+        });
+        let changed = LogEvent::ProfileTransition(TraceDecision {
+            context: context_for(&config),
+            monotonic_ns: 2,
+            previous_state: "responsive".to_owned(),
+            next_state: "boost".to_owned(),
+            desired_profile: "boost".to_owned(),
+            reason: "entering boost".to_owned(),
+        });
+        let mut recorded = RecordingLogSink::default();
+        {
+            let mut filtered = LevelFilter::new(&mut recorded, LogLevel::Info);
+            filtered.log(steady);
+            filtered.log(changed.clone());
+            filtered.log(LogEvent::SleepQuiesced);
+        }
+        assert_eq!(recorded.events, [changed, LogEvent::SleepQuiesced]);
+    }
+
+    #[test]
+    fn debug_log_filter_emits_every_tick_decision() {
+        let config = configuration(None);
+        let steady = LogEvent::ProfileTransition(TraceDecision {
+            context: context_for(&config),
+            monotonic_ns: 1,
+            previous_state: "responsive".to_owned(),
+            next_state: "responsive".to_owned(),
+            desired_profile: "responsive".to_owned(),
+            reason: "remaining responsive".to_owned(),
+        });
+        let mut recorded = RecordingLogSink::default();
+        {
+            let mut filtered = LevelFilter::new(&mut recorded, LogLevel::Debug);
+            filtered.log(steady.clone());
+        }
+        assert_eq!(recorded.events, [steady]);
     }
 
     // ---- Slice 4.8 coverage-gate follow-ups (2026-07-19): observe::run_cli's
