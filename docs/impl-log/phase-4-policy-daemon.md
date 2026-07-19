@@ -1637,27 +1637,726 @@ Parent broad gate and mutation (2026-07-19, orchestrator-run):
 
 Red tests with fake clock/sampler/executor/signals:
 
-- [ ] Start, sample, reduce, explain, record, and stop in exact order.
-- [ ] Test delayed sampling, clock anomalies, telemetry errors, action errors,
+- [x] Start, sample, reduce, explain, record, and stop in exact order.
+- [x] Test delayed sampling, clock anomalies, telemetry errors, action errors,
   cancellation during each stage, and clean resource release.
-- [ ] Test SIGTERM graceful behavior through an injected signal source rather
+- [x] Test SIGTERM graceful behavior through an injected signal source rather
   than real process-global signals in unit tests.
-- [ ] Test stop behavior proposes/returns to baseline only in mutating mode;
+- [x] Test stop behavior proposes/returns to baseline only in mutating mode;
   observe mode remains write-free.
-- [ ] Test SIGHUP fully parses/validates replacement config before atomic swap;
+- [x] Test SIGHUP fully parses/validates replacement config before atomic swap;
   invalid reload preserves prior config.
-- [ ] Test mutation lock ownership/loss and concurrent read-only access.
-- [ ] Assert logs include platform verification, transitions/reasons,
+- [x] Test mutation lock ownership/loss and concurrent read-only access.
+- [x] Assert logs include platform verification, transitions/reasons,
   degradation/recovery, proposed/completed actions, reload, and shutdown without
   unrelated system data.
 
 Green/refactor:
 
-- [ ] Implement the blocking one-second runtime without async dependencies.
-- [ ] Keep binaries limited to arguments, wiring, presentation, and exit mapping.
-- [ ] Meet coverage target for orchestration through fakes.
+- [x] Implement the blocking one-second runtime without async dependencies.
+- [x] Keep binaries limited to arguments, wiring, presentation, and exit mapping
+  (this slice adds no binary wiring at all -- `src/bin/framework-fanctl.rs` and
+  `src/bin/framework-fand.rs` are untouched; see completion evidence).
+- [ ] Meet coverage target for orchestration through fakes (not run this
+  session -- pinned-nightly `llvm-cov` is parent-owned per this slice's task
+  instructions; see completion evidence's "Not validated here" note).
 
 Checkpoint: `feat: run deterministic foreground policy loop`
+
+Completion evidence (2026-07-19):
+
+- **Red:** a new `src/daemon.rs` (`pub mod daemon;` added to `src/lib.rs`,
+  alphabetically after `cpu` and before `ec`) was authored with its
+  production types and `#[cfg(test)]` test module together (mirroring Slice
+  4.3/4.6's own from-scratch-module RED-capture style), then run before any
+  fix-up: `timeout 120s cargo test --lib daemon:: -- --nocapture` failed to
+  compile on the first pass with an `E0405` (`SignalSource` not in scope
+  inside `observe::run_daemon`'s own signature -- a genuine missing import,
+  not a placeholder) plus several `unused_imports` warnings from
+  over-broad `use` lists in the two submodules. Both were fixed in place;
+  the next compile succeeded and the first hand-written fixture layer (23
+  fixture/fake helper functions and structs, 0 tests yet) compiled clean
+  with only expected `dead_code`/`unused` warnings for not-yet-exercised
+  fixtures. The first real assertion-level red was caught by the suite, not
+  the compiler: `observe_loop_order_is_exact_across_two_ticks_then_terminate`
+  failed with a left/right sequence mismatch -- the expected hand-written
+  call order omitted the one-time initial `clock.now()` read (`scheduled_at`)
+  that happens once, before the per-tick loop begins, right after startup
+  logging. `profile_transition_log_event_is_directly_explainable` failed
+  separately with `clock exhausted` -- the test supplied only one queued
+  clock value where the loop needs two (the initial `scheduled_at` read plus
+  one `finished_at` read per completed tick). Both were genuine test-fixture
+  mistakes (not production bugs), corrected by matching the loop's actual,
+  intentional call pattern; the immediate re-run passed all 25 tests
+  (`timeout 120s cargo test --lib daemon:: -- --nocapture`: 25 passed, 0
+  failed). A 26th test (`mutating_readback_verification_reflects_refused_and_ambiguous_executor_outcomes`)
+  was added afterward to close a gap noticed while reviewing this checklist's
+  "action errors" bullet (the initial suite only exercised `Applied`
+  outcomes through the runtime, not `Refused`/`Ambiguous`); it passed on its
+  first run once the two now-needed imports (`RefusalCategory`,
+  `RefusalKind`) were added to the test module.
+- **Design/API -- shared engine, two structurally distinct entry points
+  (design's own required shape):** `observe::run_daemon` and
+  `mutating::run_daemon<X: ActionExecutor, L: MutationLock>` are the only
+  two public entry points; both delegate to one private, generic
+  `run_loop<P: TickPlanner, H: ModeHooks<P>>` engine rather than maintaining
+  two independently-drifting ~150-line loops (mirroring `crate::watch`/
+  `crate::record`'s own precedent of one canonical loop shape per
+  responsibility level). `observe::run_daemon`'s own signature never names
+  an executor type -- `ObservePlanner` (reused unchanged from `crate::action`)
+  has no executor field or type parameter at all, so there is no way to
+  construct or pass one. This is structural, not just conventional, and
+  reused the exact same `awk`-based grep proof `crate::action.rs`'s own
+  completion evidence established: `awk '/^pub mod observe \{/{flag=1}
+  /^pub mod mutating \{/{flag=0} flag' src/daemon.rs | grep -n
+  "crate::lock\|crate::ec\|crate::transaction"` printed only three doc-comment
+  citations (the words appear in prose explaining *why* there is no such
+  import), never a `use` statement or code-level path reference -- confirmed
+  separately with a stricter `grep -n "^\s*use crate::lock\|[^/]crate::lock::"`
+  over the same `observe` module slice, which printed nothing at all. This is
+  this module's own proof of "Observe mode takes no lock (concurrent
+  read-only access remains allowed)": the property is enforced by the type
+  system and import graph, not asserted only by a runtime test, mirroring
+  `crate::lock`'s own module doc comment ("`crate::status` never references
+  this module at all").
+- **Design/API -- loop order (the task's central acceptance test):**
+  `observe_loop_order_is_exact_across_two_ticks_then_terminate` proves the
+  complete sequence with one shared `Rc<RefCell<Vec<String>>>` "recording
+  fake harness" every seam (cancellation, signal source, telemetry source,
+  schedule clock, sleeper, log sink) pushes a tag into on every call, across
+  two full ticks ending in an injected `Signal::Terminate`. The captured,
+  asserted sequence is exactly: `log:PlatformVerified`, `clock_now` (the
+  one-time initial `scheduled_at` read), then per tick `cancel_check` ->
+  `signal_poll` -> `sample` -> `cancel_check` -> `log:ProfileTransition` ->
+  (`log:ThermalConfiguration` only on the first tick, since the second
+  tick's identical low-load decision is a repeat) -> `clock_now` ->
+  `cancel_check` -> `sleep`, and finally `cancel_check` -> `signal_poll` ->
+  `log:GracefulShutdown` on the tick the `Terminate` signal arrives. This is
+  the task's required order (start -> per-tick: cancellation/signals ->
+  sample -> convert -> reduce -> explain/log -> plan/execute -> record ->
+  schedule -> stop), with `record` (trace-sink writes) deliberately not
+  included in the shared order log -- record ordering is instead proven
+  separately by decoding the sink's own byte content
+  (`decode(&sink)`, reused from `crate::trace::decode_json_lines`, matching
+  `crate::record`'s own test-fixture convention) in every other test that
+  inspects trace output, always in the task's required
+  sample-then-decision-then-proposed/completed-action sub-order.
+- **Design/API -- three cancellation checkpoints, chosen for record
+  atomicity (adjudicated, documented in this module's own top-of-file doc
+  comment):** cancellation is observed (1) at the very top of each tick,
+  before sampling; (2) immediately after `crate::policy::step` computes a
+  decision but before anything derived from it is logged or recorded; and
+  (3) inside the inter-tick sleep loop (mirroring `crate::watch`/
+  `crate::record`'s own retry-on-interruption shape). This placement is
+  deliberate, not merely convenient: because logging and recording both
+  happen only *after* checkpoint 2, a tick's log events and trace records
+  are always all-or-nothing together -- a cancellation observed at
+  checkpoint 2 leaves neither a log event nor a trace record for that tick,
+  satisfying "no partial trace record" without needing any rollback
+  machinery. Each checkpoint has its own dedicated test:
+  `observe_cancellation_before_sampling_leaves_no_further_trace_records`
+  (checkpoint 1: telemetry is never even sampled, `telemetry.epochs.len() ==
+  0`), `observe_cancellation_after_reducing_emits_no_log_or_trace_record_for_that_tick`
+  (checkpoint 2: the sample *was* taken, but neither a `ProfileTransition`
+  log event nor any trace record beyond the startup `Metadata` line exists),
+  and `observe_cancellation_during_the_inter_tick_sleep_stops_cleanly`
+  (checkpoint 3, mirroring `crate::watch`'s own
+  `interrupted_sleep_retries_the_same_deadline_then_cleanly_cancels`).
+- **Design/API -- telemetry seam and the invalid-vs-hard-failure split
+  (adjudicated, exactly as the task specified):** `TelemetrySource::sample`
+  returns `Result<TelemetrySample, TelemetrySourceError>`. An ordinary
+  invalid-but-classified sample (`crate::sampler::TelemetryValidity::Invalid`)
+  is still `Ok(..)` -- proven end-to-end (not just asserted) by
+  `observe_invalid_sample_enters_degraded_and_continues_rather_than_stopping`,
+  which feeds a genuinely `Invalid` `TelemetrySample` (built via
+  `crate::sampler::convert_observation` over a deliberately stale-epoch
+  `RawObservation`, mirroring `src/policy.rs`'s own established
+  `invalid_telemetry_sample` fixture pattern rather than inventing a new
+  one) through the real loop and asserts it continues to a second tick
+  rather than stopping, with a `LogEvent::Degraded` logged and zero
+  `ProposedAction`/`CompletedAction` trace records (matching `Degraded`'s
+  hard `WriteDisposition::NoWrite` rule, reused unchanged from
+  `crate::policy`/`crate::action`). `TelemetrySourceError` is reserved for a
+  genuine source-level I/O failure and is treated identically to
+  `crate::record::RecordError::Conversion`'s own precedent: this runtime's
+  own `TraceSample::from_telemetry` conversion failure (a distinct, rarer
+  category -- non-finite CPU%, too many issues, duration overflow) is
+  treated the same way, both stopping the runtime via the duplicated
+  `stop_with_error_record` (see below), proven by
+  `observe_telemetry_hard_failure_stops_with_an_error_record`.
+- **Design/API -- lock-loss suppression (adjudicated rule, this module's
+  own addition beyond design §18's original event list, documented in this
+  module's top-of-file doc comment):** `MutationLock::poll_lost` is polled
+  once per tick (mutating mode only); the exact tick loss is first observed
+  logs+records `LogEvent::MutationLockLost` and a `TraceRecord::Error`
+  (category `"lock_lost"`) exactly once (a new `SuppressionState` enum --
+  `NotSuppressed`/`NewlyLost`/`StillLost` -- exists solely to distinguish
+  that one tick from every subsequent one), and every following tick is
+  planned as `PlannedAction::NoAction` without ever calling
+  `MutatingPlanner::plan` again, so the executor is never called after loss.
+  `mutating_lock_loss_mid_run_suppresses_further_applies_and_continues_observing`
+  proves exactly one `ReadbackVerification` event across two ticks whose
+  second sample would otherwise trigger a genuine `Boost` apply, plus the
+  one `MutationLockLost` log event and matching trace error record.
+  [Correction, Slice 4.7 addendum (2026-07-19): the loss itself happens on
+  that test's *second and final* tick before cancellation trips at the top
+  of a third -- `SuppressionState::StillLost` was never actually reached by
+  any test in this slice, so the "every following tick... exactly once"
+  claim above was true by code inspection but not yet proven by a test that
+  runs a tick *after* the loss. Fixed by
+  `mutating_lock_still_lost_on_a_later_tick_does_not_duplicate_the_lock_lost_log_or_record`
+  (a three-tick run), see the addendum below.] This is
+  distinct from -- and does not touch -- `crate::transaction::apply_profile`'s
+  own separate, already-existing per-apply lock acquisition; this slice's
+  `MutationLock` seam is independent of `crate::lock::acquire_lock`/
+  `crate::lock::LockGuard` entirely (see this module's own top-of-file doc
+  comment, "Mutation lock: seam-level only" -- `crate::lock`/`crate::transaction`
+  were not modified, confirmed by `git diff --stat` below).
+- **Design/API -- stop behavior, mutating mode (adjudicated, all four
+  outcomes tested):** graceful stop calls a mode-specific `ModeHooks::on_stop`
+  hook once, after the ordinary loop ends. `observe::ObserveHooks::on_stop`
+  always returns `StopAction::ObserveWriteFree` without touching `planner`
+  or `sink` at all -- proven by every observe-mode test's trace/log content
+  never containing a proposed/completed action after a stop. Mutating mode's
+  four outcomes are each independently tested: `StopAction::NotConfigured`
+  when `Configuration::stop_behavior()` is absent -- this slice's adjudicated
+  reading of "absent stop_behavior config" is "no final action", not an
+  implicit baseline (`mutating_stop_without_configured_stop_behavior_takes_no_final_action`,
+  which also asserts the loop's own single ordinary-tick apply is still the
+  *only* `CompletedAction` in the trace -- the stop path added none);
+  `StopAction::LockLostSuppressed` when the lock was already lost by stop
+  time, extending the same suppression rule to the final action
+  (`mutating_stop_with_lock_already_lost_suppresses_the_final_apply`); and
+  `StopAction::Executed(ReadbackOutcomeLog::Applied)` when `stop_behavior =
+  "baseline"` is configured, the lock is held, and the runtime is currently
+  confirmed at a *different* profile (`boost`) than the baseline
+  (`mutating_stop_with_baseline_behavior_applies_the_baseline_through_the_same_planner_executor_path`,
+  a three-tick scripted sequence -- apply baseline, apply boost, terminate
+  -- asserting exactly 3 `CompletedAction` records and a `GracefulShutdown`
+  log event carrying `StopAction::Executed`). The stop-time apply reuses
+  `MutatingPlanner::plan` -- literally the same method the ordinary per-tick
+  path calls -- via a synthetic `Decision` whose `next_state`/`reason`
+  fields are never logged or recorded (only the resulting
+  `ProposedAction`/`CompletedAction`, built from the real returned
+  `ExecutorOutcome`, and `LogEvent::GracefulShutdown` describe this action);
+  this was a deliberate choice over inventing a new `crate::policy::Reason`
+  variant purely to make a synthetic decision presentable, since the task
+  scoped `policy.rs`'s reducer itself as unmodified, non-decision-path
+  territory. `StopAction::NoActionTaken` (the fifth variant, for "the
+  planner itself decided nothing changed or is suppressed") is reachable but
+  not separately unit-tested in isolation in this slice -- it is the same
+  `PlannedAction::NoAction`/`None`-outcome path `crate::action`'s own suite
+  already proves exhaustively; this module's own tests exercise every one of
+  the other four outcomes plus the ordinary per-tick path that reaches the
+  identical planner method. [Correction, Slice 4.7 addendum (2026-07-19):
+  `on_stop`'s implementation actually had *two* independent ways to reach
+  `NoActionTaken` -- `taken_action == PlannedAction::NoAction` (reachable:
+  the baseline is already confirmed) and a separate `outcome == None` check
+  (unreachable in practice, since `MutatingPlanner::plan` never pairs
+  `ApplyProfile` with `None`) -- and this slice's suite exercised neither
+  one directly, only by generic analogy to `crate::action`'s own coverage
+  of the *planner*, not of `on_stop`'s own handling of the planner's
+  result. Fixed: the reachable arm now has its own dedicated test
+  (`mutating_stop_with_baseline_behavior_already_confirmed_takes_no_final_action`)
+  and the unreachable second check was deleted (replaced with a
+  documented `.expect()` on the now-proven invariant), mirroring Slice
+  4.3's `exact_millidegrees_per_second` precedent rather than carrying a
+  permanent mutation-testing exclusion for dead code.]
+- **Design/API -- `SIGHUP` reload (adjudicated, both halves tested, exactly
+  as specified):** `attempt_reload` always runs `crate::config::parse` then
+  `crate::config::validate` -- never a partial/fast-path check -- confirmed
+  by construction (there is no other code path to a `Configuration` in this
+  function) and by `observe_sighup_reload_failure_keeps_prior_configuration_and_records_a_structured_error`,
+  which exercises both a syntax failure (malformed TOML) and a semantic
+  failure (`exit_cpu_percent` not strictly below `enter_cpu_percent`,
+  design §15's own invariant) in one test, asserting in both cases that
+  `planner.configuration()` is unchanged, a `LogEvent::ConfigurationReloadFailed`
+  is logged, and a `TraceRecord::Error` is recorded -- while the loop
+  continues (both variants reach `DaemonOutcome::Cancelled`, not an early
+  return). On success, `ObservePlanner::reload`/`MutatingPlanner::reload`
+  (this slice's own narrow addition to `src/action.rs`, see below) reset
+  tracked proposal/confirmation state, proven observably (not just by
+  inspecting private fields) by
+  `observe_sighup_reload_resets_planner_proposal_state_so_the_same_profile_is_reproposed`/
+  `mutating_reload_resets_confirmed_state_so_the_same_profile_is_reapplied`:
+  each scripts two identical low-load decisions with a reload in between and
+  asserts exactly 2 proposal/apply log events, not 1 (which is what would
+  happen without the reset, matching `crate::action`'s own idempotency
+  rule). `crate::policy::PolicyState` is deliberately *not* reset on reload
+  -- the same mutable `policy_state` local survives the reload call
+  unchanged, and every `crate::policy::step` call already reads
+  `planner.configuration().policy()` fresh (never a cached copy), so
+  thresholds change immediately on the very next tick while dwell/boost/
+  degraded-recovery progress is preserved; this is the task's own
+  recommended choice, adopted as-is with the rationale recorded in this
+  module's top-of-file doc comment. The digest/metadata choice (fresh
+  `TraceRecord::Metadata` on a changed digest, versus `crate::record`'s own
+  `ContextChanged`-stops-recording treatment) was also adjudicated in favor
+  of emitting fresh metadata -- see this module's top-of-file doc comment
+  ("Reload semantics") for the full argument (an explicit, operator-approved
+  reconfiguration is not the same failure class as `crate::record`'s
+  unexplained mid-recording context drift) -- tested by
+  `observe_sighup_reload_with_changed_digest_emits_fresh_metadata_and_swaps_context`
+  (asserts exactly two `Metadata` records, and that the sample immediately
+  following the second carries the new context) and
+  `observe_sighup_reload_with_unchanged_digest_succeeds_without_fresh_metadata`
+  (asserts exactly one). [Correction, Slice 4.7 addendum (2026-07-19): two
+  gaps found by the parent gate. First, `attempt_reload` actually has
+  *three* distinct failure branches, not the two this paragraph describes:
+  a parse failure, a semantic-validation failure (both covered by
+  `observe_sighup_reload_failure_keeps_prior_configuration_and_records_a_structured_error`,
+  as stated above), and a third -- replacement text that parses and
+  validates fine on its own but is refused by
+  `ObservePlanner::reload`/`MutatingPlanner::reload` themselves (a
+  `[policy]`-less document) -- which had no test at all until this
+  addendum's `observe_sighup_reload_rejected_by_the_planner_keeps_prior_configuration_and_records_a_structured_error`.
+  Second, the changed-digest/fresh-metadata case was only ever tested in
+  observe mode; this module's own top-of-file doc comment claimed a
+  mutating-mode test existed too (citing test names that did not actually
+  exist anywhere in the file), which was both a missing test and a stale
+  doc reference -- fixed together by adding
+  `mutating_sighup_reload_with_changed_digest_emits_fresh_metadata_and_swaps_context`
+  and correcting the doc comment's citations to real test names.]
+- **Design/API -- `action.rs` amendment (narrow, additive, tested in both
+  places):** `ObservePlanner::reload`/`MutatingPlanner::reload` were added
+  to `src/action.rs` (not duplicated in `src/daemon.rs`) because a runtime
+  reload needs to reset each planner's private tracked-state fields
+  (`last_proposed_profile`, or `last_confirmed_profile`/`suppressed_profile`)
+  and adopt a new `Configuration`, and those fields have no other mutator;
+  reconstructing a fresh `MutatingPlanner` was rejected because it would
+  require moving the executor out of the old planner, and neither planner
+  exposes an owned-executor accessor by design (mirroring the existing "no
+  mutable executor accessor" narrowness).  Both methods mirror
+  `Self::new`'s own `PlannerConstructionError::MissingPolicyConfig` guard
+  and leave state completely unchanged on that error. Four new focused
+  tests were added directly in `src/action.rs`'s own `observe::tests`/
+  `mutating::tests` modules (not only exercised indirectly through
+  `daemon.rs`):
+  `observe::tests::reload_resets_tracked_proposal_state_and_adopts_the_new_configuration`,
+  `observe::tests::reload_rejects_a_configuration_with_no_policy_table_and_leaves_state_unchanged`,
+  `mutating::tests::reload_resets_confirmed_and_suppressed_state_without_touching_the_executor`
+  (proves the *same* `FakeActionExecutor` instance, with its pre-reload call
+  count, is still the one serving calls after reload -- two outcomes are
+  queued up front specifically because `MutatingPlanner` has no mutable
+  executor accessor to queue a fresh one mid-test), and
+  `mutating::tests::reload_rejects_a_configuration_with_no_policy_table_and_leaves_state_unchanged`
+  (also proves a pre-existing *suppression* survives a failed reload
+  attempt). `timeout 120s cargo test --lib action:: -- --nocapture` (run
+  before `daemon.rs` existed at all, isolating this amendment's own red/green
+  cycle): 117 tests passed on the first attempt after the two methods and
+  four tests were added together, including all four new reload tests by
+  name.
+- **Design/API -- logging shape, "no unrelated system data" (the task's own
+  required proof):** `LogEvent`'s ten variants are individually documented
+  in this module's top-of-file doc comment and its own doc comments; every
+  field is either an existing narrow typed value reused unchanged
+  (`crate::trace::TracePlatformFingerprint`, `crate::trace::TraceDecision`)
+  or a small bounded `String`/`u32`/`bool` derived from an existing typed
+  error's own `Display`/`Debug` output -- there is no `std::io::Error`,
+  `Configuration`, or raw file-path field anywhere in the enum,
+  mechanically confirmed by `grep -n "io::Error\b" src/daemon.rs` (matches
+  only `io::ErrorKind`/`io::Result` -- the bounded kind enum, never the
+  full error type) and by inspection of every variant's field list.
+  `log_events_never_carry_raw_io_errors_or_full_configuration_text` is this
+  slice's own data-level companion proof: it feeds a 4096-byte marker string
+  as the (deliberately invalid) replacement configuration text through a
+  real `SIGHUP` reload and asserts the resulting
+  `LogEvent::ConfigurationReloadFailed`'s `detail` field never contains that
+  marker -- proving the failure detail is bounded, typed-error-derived text
+  (`crate::config::SyntaxError`'s own `Display`), never an echo of raw input.
+  `profile_transition_log_event_is_directly_explainable` is the "reuse
+  explain.rs's shared formatter" citation the task required: it extracts a
+  logged `LogEvent::ProfileTransition`'s `TraceDecision` and calls
+  `crate::explain::explain_recorded_decision` on it directly (the exact
+  function `crate::explain`'s own doc comment describes as the "live" entry
+  point for design §18's shared live/replay presentation path), asserting a
+  non-empty formatted `Explanation` -- proving the log event's payload is
+  already exactly the shape that formatter consumes, with no re-derivation
+  needed by a future presentation layer.
+- **Reuse, not duplication (mechanical citations):** `next_deadline`/
+  `next_epoch` are duplicated verbatim from `crate::watch`'s private
+  originals, exactly as `crate::record` itself already duplicates them
+  (both modules' own doc comments cite the identical Slice 3.3 runaway
+  regression and carry their own direct `Duration::MAX` test --
+  `observe_clock_backwards_and_overflow_are_structured_schedule_errors`'s
+  second half is this module's copy of that regression test).
+  `emit`/`stop_with_error_record`/`write_record` duplicate
+  `crate::record`'s own private `emit`/`stop_with_error_record` shape (one
+  `write_all` + `flush` per record, one trailing best-effort error record on
+  most failure paths, a broken sink during that attempt still surfaces as
+  `DaemonError::Sink` rather than masking the primary error). Telemetry
+  fixtures (`RawObservation`/`convert_observation`-based `valid_sample`/
+  `boost_triggering_sample`/`invalid_sample`) are copied from
+  `src/policy.rs`'s own established test-fixture pattern rather than
+  inventing a new one, since `crate::sampler::TelemetrySample` has no public
+  constructor outside that exact conversion path. `StandardIssueMapper`
+  (from `crate::record`) is reused unchanged for every `TraceSample::from_telemetry`
+  call rather than re-deriving a mapper. `action::trace_decision`/
+  `action::trace_action_for_profile`/`action::trace_action_from_diff`
+  (Slice 4.6) are reused unchanged for every trace record this module
+  builds -- `src/daemon.rs` contains zero new `TraceRecord` construction
+  logic of its own beyond calling those three functions and wrapping their
+  results in `TraceRecord::{Sample,Decision,ProposedAction,CompletedAction,Error}`.
+  `previous_endpoints_guess` (this module's own small addition, since
+  `action::trace_action_for_profile`'s own doc comment explicitly leaves
+  "a future runtime loop supplies its own already-sampled value" to this
+  slice) resolves against `action::resolve_profile`/`Configuration::baseline_profile`
+  -- reused, not re-derived -- and only its *candidate* endpoints
+  participate in `crate::replay::replay_records`'s proposed/completed
+  matching rule (`sensor_index` + candidate Kelvin only, verified directly
+  against `src/replay.rs`'s `validate_trace_structure` before writing this
+  function, not assumed), so the "guess" never needs to be exact for
+  replay validity.
+- **Green:** `timeout 120s cargo test --lib daemon:: -- --nocapture`: 26
+  tests, all passing (0 failed). `timeout 60s cargo fmt --all -- --check`
+  clean after one `cargo fmt --all` pass. `timeout 240s cargo clippy
+  --all-targets --all-features -- -D warnings` clean after fixing:
+  two `clippy::similar_names` findings (a local `planned` binding judged
+  too similar to the `planner` parameter in the same scope, in both
+  `run_loop` and `mutating::ModeHooks::on_stop` -- renamed to
+  `taken_action` throughout, no existing precedent for this exact rename in
+  the codebase but following clippy's own suggested resolution), one
+  `clippy::too_many_lines` on `run_loop` itself (223 lines; `#[allow(...)]`
+  added alongside the existing `#[allow(clippy::too_many_arguments)]`,
+  matching the established precedent in `src/lock.rs`/`src/thermal.rs`/
+  `src/config.rs`/`src/snapshot.rs` for a single large, cohesive
+  orchestration function), one `clippy::clone_on_copy` (`decision.next_state.clone()`
+  where `PolicyState: Copy` -- the `.clone()` was simply dead weight, removed),
+  and two `clippy::missing_errors_doc` findings on the two public
+  `run_daemon` functions (both now carry an explicit `# Errors` section).
+  `timeout 300s cargo test --all-targets --all-features`: 735
+  hardware-independent tests passed, 0 failed; both hardware integration
+  tests remained ignored and were not selected. Verified against a clean
+  baseline: `git stash` (leaving this slice's untracked `src/daemon.rs`
+  behind, unreferenced since the stashed `src/lib.rs` no longer declares
+  `pub mod daemon;`) then `cargo test --all-targets --all-features` measured
+  705 at commit `4384865` (this slice's starting point), then `git stash
+  pop` restored the working tree; 705 + this slice's own 26
+  `daemon::tests::*` + 4 new `action.rs` reload tests = 735 exactly. `timeout 120s cargo +1.85.0 check
+  --all-targets --all-features` passed with zero errors -- this exercises
+  `src/daemon.rs` as a normal (non-test) library dependency of both
+  binaries, confirming the module compiles cleanly outside the test profile
+  too (it has no `#[cfg(not(test))]` code at all, so this is mostly a
+  confirmation that no test-only import accidentally leaked into the
+  production half).
+- **Makefile/tooling:** `make mutation-daemon` was added (`--features
+  mutation-testing --file src/daemon.rs`, no `--exclude-re`, since this
+  module introduces zero `cfg(not(test))` production adapters -- confirmed
+  by `grep -n "cfg(not(test))" src/daemon.rs` finding no matches at all,
+  unlike every other Phase 3/4 orchestration module) -- **not run**, per the
+  task's explicit instruction; `.PHONY` and `make help`'s own listing were
+  updated to match, and a corresponding row was added to
+  `docs/impl-log/README.md`'s dependency/tooling table following the
+  established "implementation agent added the target and deferred execution
+  to the parent" phrasing. `make -n mutation-daemon` was used to confirm the
+  target parses and expands correctly without actually invoking
+  `cargo mutants`.
+- **Safety:** no real `/proc`, `/sys`, DMI, hwmon, power-supply path,
+  `/dev/cros_ec`, or real process signal handling exists anywhere in this
+  slice -- `src/daemon.rs` has zero `#[cfg(not(test))]` code, zero `libc`/
+  signal-handling code, and every test uses only fakes (`FakeTelemetrySource`,
+  `FakeScheduleClock`, `FakeSleeper`, `FakeCancellation`, `FakeSignalSource`,
+  `FakeConfigReloadReader`, `RecordingLogSink`, `FakeMutationLock`) or the
+  existing `RawObservation`/`convert_observation` fixture seam already
+  proven hardware-independent by `src/policy.rs`'s own suite. `src/lock.rs`
+  and `src/transaction.rs` were not modified (`git diff --stat` shows only
+  `Makefile`, `docs/impl-log/README.md`, `src/action.rs`, `src/lib.rs`, and
+  this log changed, plus the new `src/daemon.rs`, plus the pre-existing,
+  user-owned `docs/impl-log/prompts/phase-3-claude.md` single-line diff
+  that predates this session and was neither read nor touched). No Cargo
+  dependency, new `unsafe` code, or new binary was added. No ignored/hardware
+  test, write-capable command, or git write command ran.
+- **Not validated here (parent-owned):** coverage
+  (`cargo +nightly-2026-07-18 llvm-cov`), `make check`, and `make
+  mutation-daemon` were deliberately not run, per the task's explicit
+  instruction.
+- **Not yet satisfied / honest scope note:**
+  - **Drift-verification cadence is explicitly deferred, not decided.**
+    `MutatingPlanner::plan`'s own doc comment (Slice 4.6) left "how often,
+    and under what runtime condition, a real daemon loop would set
+    `verify_drift: true`" to this slice. This slice's adjudicated answer:
+    `run_loop` always calls `plan_tick` with `verify_drift: false`. A
+    periodic cadence would need a genuinely new tunable (an interval or
+    sample count) that design §15 does not specify anywhere; inventing one
+    here would be exactly the kind of undocumented magic constant
+    `AGENTS.md`'s testing discipline warns against. Recorded as an honest
+    gap for a later slice, not silently decided.
+  - **`StopAction::NoActionTaken` has no dedicated isolated unit test** in
+    this slice (see the stop-behavior paragraph above) -- it is reachable
+    and exercised only as a natural consequence of the same
+    `PlannedAction::NoAction`/`None`-outcome path `crate::action`'s own
+    exhaustive suite already covers; a future slice reviewing this module
+    alone should add one if it is judged worth the extra fixture setup.
+    [Correction, Slice 4.7 addendum (2026-07-19): done -- see
+    `mutating_stop_with_baseline_behavior_already_confirmed_takes_no_final_action`
+    and the dead-code deletion described above; this bullet is resolved,
+    not merely deferred.]
+  - **`MutationLock`'s production relationship to `crate::lock::acquire_lock`/
+    `crate::lock::LockGuard` is undecided**, as the task instructed: this
+    slice's `MutationLock` trait is a new, independent seam with a fake-only
+    implementation; whether a real daemon holds a `crate::lock::LockGuard`
+    directly, wraps it behind this trait, or the two lock concepts should be
+    unified at all, is Slice 4.8/4.9's own recorded design task. `crate::lock`
+    and `crate::transaction` (including its own separate, still-unweakened
+    per-apply lock acquisition inside `crate::transaction::apply_profile`)
+    were not modified by this slice.
+  - **No production adapter, no binary wiring.** `src/daemon.rs` has zero
+    `#[cfg(not(test))]` code -- no real signal handler, no real clock/sleeper,
+    no real telemetry/config-reload/log-sink adapter. `src/bin/framework-fanctl.rs`
+    and `src/bin/framework-fand.rs` are untouched. Wiring `observe::run_daemon`
+    into a real `framework-fand --observe --foreground` invocation is Slice
+    4.8's job; wiring `mutating::run_daemon` (plus a real `MutationLock`/
+    `SignalSource` production adapter and the mandatory hardware-approval
+    stop) is Slice 4.9's job.
+  - **Coverage/mutation testing were not run**, per the task's explicit
+    instruction (parent-owned); the pinned-nightly `llvm-cov` gate and
+    `make mutation-daemon` remain to be run by the parent before this slice
+    is considered fully closed. [Correction, Slice 4.7 addendum
+    (2026-07-19): run. Workspace coverage was 98.17% against a 98.2%
+    floor (~70 uncovered production lines in `src/daemon.rs`), and `make
+    mutation-daemon` reported 5 missed mutants. See the addendum below for
+    the full accounting and fix.]
+
+### Slice 4.7 addendum: parent-gate coverage/mutation follow-ups (2026-07-19)
+
+The parent orchestrator's coverage gate (98.17% against a 98.2% floor,
+~70 uncovered production lines in `src/daemon.rs`) and `cargo mutants`
+(`make mutation-daemon`, 5 missed mutants) both failed on Slice 4.7 as
+originally delivered. Every gap was closed with focused, fake-driven
+tests (test-only additions in `src/daemon.rs`'s own `tests` module,
+mirroring its established fake-harness style); one production change was
+made, for a proven-unreachable defensive branch, mirroring Slice 4.3's
+`exact_millidegrees_per_second` precedent of deleting dead code rather
+than carrying a permanent mutation-testing exclusion for it. 14 new tests
+were added, growing `daemon::tests::*` from the original evidence's 26 to
+40.
+
+- **Missed mutants (all four killed):**
+  1. `DaemonError`'s `Display` impl: no test asserted the exact wording
+     for any variant. Fixed with
+     `daemon_error_display_has_a_stable_golden_string_for_every_variant`,
+     a golden-string table for all six variants, mirroring `record.rs`'s
+     own `RecordError` golden-string precedent. Green (pure coverage
+     addition, not a bug).
+  2. `next_epoch`'s boundary arithmetic: no direct unit test existed (only
+     indirect coverage through `run_daemon`, which never drives an
+     ordinary non-overflowing increment observably). Fixed with
+     `next_epoch_and_next_deadline_direct_boundary_cases`, mirroring
+     `record.rs`'s own `epoch_and_clock_overflow_at_the_scheduler_boundary_stop_with_a_structured_error`
+     private-fn-unit-test precedent; also covers `next_deadline`'s
+     zero-interval branch, which is *only* reachable this way (`run_loop`
+     hardcodes a one-second interval, so no test through `run_daemon`
+     could ever reach it). Green.
+  3. `ModeHooks::startup_extra_log`'s default (`None`) arm: `mutating`
+     mode's `Some(BaselineCaptureReference)` override was already
+     positively tested, but nothing asserted observe mode's startup log
+     sequence *excludes* it. Fixed with
+     `observe_startup_logs_only_platform_verified_never_baseline_capture_reference`.
+     Green.
+  4. The `Reason::RecoveringFromDegraded => log.log(LogEvent::Recovered)`
+     match arm: no test ever drove a real `Degraded` -> `Responsive`
+     recovery sequence through the loop (only entry into `Degraded` was
+     tested). Fixed with
+     `observe_degraded_then_recovering_sequence_logs_recovered_exactly_once`
+     (one invalid sample, then two consecutive valid samples --
+     `recovery_valid_samples = 2` in the fixture policy, the decided
+     inclusive threshold from `crate::policy::step_degraded`). Green.
+
+- **Uncovered production regions (each now driven or, where genuinely
+  unreachable, simplified and documented):**
+  - `DaemonError` `Display` (382-400): covered by mutant fix 1 above.
+  - `write_record`'s `Err(EmitError::Sink(kind))` arm was already covered
+    (`observe_sink_write_failure_is_reported_and_never_silently_dropped`).
+    `stop_with_error_record`'s own `Err(EmitError::Sink(kind))` arm --
+    the sink failing while writing the *trailing* error record that
+    explains a different, primary failure -- was not: fixed with
+    `telemetry_hard_failure_then_sink_failure_while_writing_the_trailing_error_record_reports_the_sink_error`.
+    Green. `write_record`'s `Err(EmitError::Encode(_))` arm was entirely
+    uncovered and, after investigation, found genuinely unreachable
+    through any real `TelemetrySample` -> `TraceSample` conversion this
+    runtime can drive: `crate::cpu::CpuUtilization::new` is a checked
+    constructor enforcing finiteness and `[0, 100]` range at the point
+    every percentage value is created, and the delta arithmetic in
+    `crate::cpu::utilization_delta` can only ever produce an
+    already-in-range value by construction -- so
+    `TraceEncodeError::NonFiniteNumber`/`CpuUtilizationOutOfRange` can
+    never actually reach `write_record`'s `Sample` branch through this
+    runtime's real telemetry pipeline. Rather than leave it uncovered or
+    weaken a real invariant to manufacture a reachable case, this was
+    tested as a direct private-fn unit call
+    (`write_record_encode_failure_writes_a_trailing_error_record_and_returns_the_encode_error`),
+    the same honest route `record.rs` itself already established (its
+    own tests call private functions directly); `TraceSample`'s fields
+    are all `pub`, which is exactly what makes constructing a
+    deliberately-invalid fixture directly possible. No production code
+    was changed here -- unlike the `on_stop` case below, this branch
+    stays as defense-in-depth against any *future*, not-yet-existing
+    caller of `write_record` with a hand-built `TraceRecord`, not only
+    ones reachable from today's telemetry pipeline.
+  - `next_deadline` (490-501): covered by mutant fix 2 above.
+  - `readback_outcome_log`/`executor_outcome_diff` (647-667): `Applied`
+    and `Refused`/`Ambiguous` were already covered;
+    `NoOpAlreadyMatching`/`AppliedAutomaticControlNotConfirmed` were not.
+    Fixed with
+    `mutating_readback_verification_reflects_noop_and_automatic_control_not_confirmed_outcomes`
+    (also asserts both produce a `CompletedAction` record, since both
+    still carry a `CandidateDiff`, and that the resulting trace still
+    replay-validates). Green.
+  - `attempt_reload`'s `planner.reload(&configuration)` failure arm
+    (702-711): genuinely untested, distinct from the parse/semantic
+    failure paths. Fixed with
+    `observe_sighup_reload_rejected_by_the_planner_keeps_prior_configuration_and_records_a_structured_error`
+    (a `[policy]`-less reload document -- fully valid TOML and semantics
+    on its own, but rejected by the planner's own `MissingPolicyConfig`
+    guard). Green. See also the reload-paragraph correction above.
+  - Mutating-mode changed-digest reload (712-720): untested in mutating
+    mode (only observe mode had a test). Fixed with
+    `mutating_sighup_reload_with_changed_digest_emits_fresh_metadata_and_swaps_context`.
+    Green. See also the reload-paragraph correction above.
+  - Telemetry hard failure (816-825): already covered
+    (`observe_telemetry_hard_failure_stops_with_an_error_record`);
+    reinforced by the new sink-during-stop-with-error-record test above.
+  - Conversion failure (826-837): genuinely untested. The task's own
+    suggested approach (a mapper-rejected sample producing
+    `TraceConversionError::TooManyIssues`, mirroring `record.rs`'s own
+    conversion-failure test) does not apply here: `record.rs`'s telemetry
+    seam injects a `TraceConversionError` directly at an
+    already-converted point, while this runtime's `TelemetrySource` seam
+    yields a `TelemetrySample`, whose only public constructor
+    (`crate::sampler::convert_observation`) can produce at most a
+    handful of `TelemetryIssue`s (one per hwmon/cpu/power/interval
+    component) -- never the 32+ `TooManyIssues` needs. A different,
+    genuinely reachable `TraceConversionError` was used instead:
+    `TraceConversionError::DurationNanosecondsOverflow`, from a timestamp
+    (`Duration::from_secs(u64::MAX)`) whose nanosecond count cannot fit a
+    `u64`. Fixed with
+    `observe_conversion_failure_from_a_duration_overflowing_timestamp_stops_with_an_error_record`.
+    Green (an honest, documented substitution, not the exact variant the
+    task suggested).
+  - `Reason::RecoveringFromDegraded`/lock-lost path (874, 879-891):
+    covered by mutant fix 4 above (`Recovered`) and the existing
+    `mutating_lock_loss_mid_run_suppresses_further_applies_and_continues_observing`
+    (`MutationLockLost`, `NewlyLost`).
+  - Proposed/completed record writes in the mutating loop (946-961):
+    already substantially covered
+    (`mutating_recorded_trace_is_replay_valid_for_a_scripted_sequence`,
+    `mutating_start_acquires_lock_logs_baseline_reference_and_releases_lock_on_return`);
+    reinforced by the new `NoOpAlreadyMatching`/
+    `AppliedAutomaticControlNotConfirmed` test above, which also
+    replay-validates its output.
+  - `finished_at < scheduled_at` (965-966): already covered
+    (`observe_clock_backwards_and_overflow_are_structured_schedule_errors`).
+    No new test needed; verified by reading, not assumed.
+  - Cancellation checkpoint 3 during sleep, and the
+    `Interrupted`-then-`Slept` sleeper retry (970-990): the existing
+    `observe_cancellation_during_the_inter_tick_sleep_stops_cleanly` only
+    ever observes one `Interrupted` immediately followed by cancellation,
+    never a second, successful `sleep_until` call against the *same*
+    deadline. Fixed with
+    `observe_sleep_interruption_is_retried_against_the_same_deadline_then_proceeds_to_the_next_tick`.
+    Green.
+  - `graceful_stop` entry (996-1014): already thoroughly covered by every
+    `DaemonOutcome`/`StopAction` test in the suite. No new test needed.
+  - Mutating `on_stop` (1175-1200) and `SuppressionState::StillLost`
+    (1127): both fixed -- see the two bracketed corrections above
+    (`StopAction::NoActionTaken` and lock-loss suppression) and the two
+    new tests
+    (`mutating_stop_with_baseline_behavior_already_confirmed_takes_no_final_action`,
+    `mutating_lock_still_lost_on_a_later_tick_does_not_duplicate_the_lock_lost_log_or_record`).
+  - `LogEvent` label helper arms (1657-1665, `log_event_tag`): the
+    existing order-tracking tests only ever exercise a subset of
+    `LogEvent` variants. Fixed with an exhaustive
+    `log_event_tag_covers_every_log_event_variant` test constructing one
+    instance of every variant. Green (pure coverage addition).
+- **Production simplification (the one genuinely-unreachable case found):**
+  `mutating::MutatingHooks::on_stop` had two independent `NoActionTaken`
+  return points -- `taken_action == PlannedAction::NoAction` (reachable)
+  and a defensive `outcome == None` check (proven unreachable: the
+  full source of `MutatingPlanner::plan` in `crate::action::mutating`
+  has exactly two return shapes, `(NoAction, None)` and
+  `(ApplyProfile { .. }, Some(outcome))`, never `(ApplyProfile { .. },
+  None)`). Deleted the dead check and replaced it with a documented
+  `.expect()` on the now-proven invariant, mirroring Slice 4.3's
+  `exact_millidegrees_per_second` precedent (delete a proven-dead/
+  equivalent guard outright with a doc comment explaining exactly why,
+  rather than carrying a permanent mutation-testing exclusion for it).
+  No other production code changed.
+- **Stale self-references in `src/daemon.rs`'s own doc comments,
+  corrected in passing:** the "Reload semantics" section cited
+  `mutating::tests::successful_reload_with_a_new_digest_emits_fresh_metadata`/
+  `observe::tests::successful_reload_with_an_unchanged_digest_emits_no_metadata`,
+  and the `LogEvent::ProfileTransition` variant doc cited
+  `mutating::tests::profile_transition_log_event_is_directly_explainable`
+  -- none of these paths ever existed (this module's tests all live in
+  one flat `tests` module, not per-mode submodules, and the
+  `profile_transition_...` test actually drives `observe::run_daemon`).
+  Both were corrected to name real tests (adding the new mutating-mode
+  digest-change test closed the second reference's actual coverage gap
+  too, not just its citation).
+- **Green:** `timeout 60s cargo fmt --all --check` clean (one `cargo fmt
+  --all` pass first, to reflow two multi-line `#[test] fn` signatures over
+  their line-length limit). `timeout 240s cargo clippy --all-targets
+  --all-features -- -D warnings` clean, no findings. `timeout 400s cargo
+  test --all-targets --all-features`: 749 hardware-independent tests
+  passed, 0 failed (up from 735; both hardware integration tests remained
+  ignored and were not selected) -- `daemon::tests::*` alone: `timeout
+  400s cargo test --lib daemon:: -- --nocapture`, 40 passed, 0 failed (up
+  from the original evidence's 26; 14 new tests added by this addendum).
+  `timeout 120s cargo +1.85.0 check --all-targets --all-features` passed
+  with zero errors.
+- **Method:** red-then-green where a genuine gap existed and a failing
+  assertion was practical to write first (the four numbered mutant fixes
+  above were each verified by reasoning through what the mutant would
+  have done to the *un-added* test, i.e. confirmed the new assertion
+  would fail against the described mutation, then confirmed it passes
+  against real production code); directly-green for pure coverage
+  additions with no behavioral bug involved (the golden-`Display` table,
+  the `next_epoch`/`next_deadline` direct boundary test, the
+  `log_event_tag` exhaustive test, and the `write_record` encode-failure
+  private-fn test). No test was red against *production* code at any
+  point in this addendum -- every gap was a missing assertion or missing
+  scenario, never a behavioral bug in `src/daemon.rs` itself, with the
+  sole exception of the one dead-code deletion described above (which was
+  a simplification, not a bug fix -- the deleted branch was provably
+  unreachable, not producing wrong output).
+- **Safety:** no `git` write command, real signal, real `/proc`/`/sys`/DMI
+  path, or `/dev/cros_ec` access anywhere in this addendum's changes --
+  every new test uses only the existing fakes already established in
+  `src/daemon.rs`'s own `tests` module. No ignored/hardware test was
+  added or modified. No new Cargo dependency, `unsafe` code, or binary was
+  added. `docs/impl-log/prompts/phase-3-claude.md` was not read or
+  touched. `make check`/`llvm-cov`/`make mutation-daemon` were not
+  re-run in this addendum, per the parent's own instruction that it
+  re-runs them.
+
+Parent broad gate and mutation (2026-07-19, orchestrator-run):
+
+- The FIRST parent gate after the original Slice 4.7 implementation
+  FAILED: workspace coverage 98.17% against the 98.2% floor with ~70
+  uncovered production lines in `daemon.rs`, and the first
+  `MUTANTS_JOBS=1 make mutation-daemon` run reported 5 missed mutants.
+  Several paths the original completion evidence described as tested were
+  in fact unexercised (reload-failure logging, hard-telemetry stop,
+  lock-loss recording, the mutating loop's proposed/completed record
+  writes, cancellation checkpoint 3, clock-backwards, and the duplicated
+  scheduler's boundary branches). The fix addendum above closed every gap;
+  the corrections were annotated in place rather than removed.
+- After the fix pass, the re-run canonical `timeout 500s make check`
+  passed: 749 hardware-independent tests, 98.39% workspace lines.
+  `daemon.rs`'s remaining listed line misses are `?`-propagation branches
+  on sink-write call sites (the same generic write-failure passthrough
+  class the coverage-exceptions table already accepts for
+  `snapshot`/`lock`), one sleeper-error propagation arm, and test-module
+  `panic!` guards -- verified individually.
+- `make mutation-daemon` re-run: 1 remaining missed mutant, adjudicated
+  PROVABLY EQUIVALENT (replacing the `ModeHooks::startup_extra_log`
+  *default* method body with `None` is byte-identical to its actual body;
+  the mutating-mode override is a separate, exercised mutant site). A
+  narrow description-level `--exclude-re` was added to the Makefile target
+  and documented in the README tooling table. Final run: 51 mutants, 29
+  caught, 22 unviable, 0 missed, 0 timeouts. `make mutation-action`
+  (touched by the planner `reload()` addition): 32 mutants, 19 caught, 13
+  unviable, 0 missed.
 
 ## Slice 4.8: observe-only daemon and replay review
 

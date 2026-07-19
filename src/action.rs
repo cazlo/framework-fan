@@ -377,6 +377,33 @@ pub mod observe {
             &self.configuration
         }
 
+        /// Adopts a newly validated configuration and resets tracked
+        /// proposal state (Phase 4 Slice 4.7: a runtime `SIGHUP`
+        /// configuration reload). The next [`Self::plan`] call
+        /// re-establishes desired state from scratch by proposing whatever
+        /// the next decision's desired profile is, rather than silently
+        /// comparing it against a profile proposed under the configuration
+        /// that no longer applies -- see `src/daemon.rs`'s own reload
+        /// documentation for the full rationale shared with
+        /// [`super::mutating::MutatingPlanner::reload`].
+        ///
+        /// # Errors
+        ///
+        /// Returns [`PlannerConstructionError::MissingPolicyConfig`] when
+        /// `configuration` has no `[policy]` table; this planner's own
+        /// tracked state is left unchanged in that case.
+        pub fn reload(
+            &mut self,
+            configuration: &Configuration,
+        ) -> Result<(), PlannerConstructionError> {
+            if configuration.policy().is_none() {
+                return Err(PlannerConstructionError::MissingPolicyConfig);
+            }
+            self.configuration = configuration.clone();
+            self.last_proposed_profile = None;
+            Ok(())
+        }
+
         /// Converts one decision into a [`PlannedAction`]. Never returns
         /// [`PlannedAction::ApplyProfile`] -- there is no executor this type
         /// could call.
@@ -518,6 +545,42 @@ pub mod observe {
                     profile_name: "boost".to_owned()
                 }
             );
+        }
+
+        #[test]
+        fn reload_resets_tracked_proposal_state_and_adopts_the_new_configuration() {
+            let mut planner = ObservePlanner::new(&configuration()).unwrap();
+            let decision = decision(WriteDisposition::DesiredProfile("boost".to_owned()));
+            assert_ne!(planner.plan(&decision), PlannedAction::NoAction);
+            // Without a reload, repeating the same decision is a no-op.
+            assert_eq!(planner.plan(&decision), PlannedAction::NoAction);
+
+            // A real reload always adopts a freshly re-validated
+            // `Configuration`; reusing the same source here still exercises
+            // the reset because the assertion above proves state existed.
+            planner.reload(&configuration()).unwrap();
+            assert_eq!(*planner.configuration(), configuration());
+            // The next identical decision proposes again, from scratch,
+            // rather than staying suppressed by pre-reload state.
+            assert_eq!(
+                planner.plan(&decision),
+                PlannedAction::ProposeProfile {
+                    profile_name: "boost".to_owned()
+                }
+            );
+        }
+
+        #[test]
+        fn reload_rejects_a_configuration_with_no_policy_table_and_leaves_state_unchanged() {
+            let mut planner = ObservePlanner::new(&configuration()).unwrap();
+            let decision = decision(WriteDisposition::DesiredProfile("boost".to_owned()));
+            assert_ne!(planner.plan(&decision), PlannedAction::NoAction);
+
+            let error = planner.reload(&configuration_without_policy()).unwrap_err();
+            assert_eq!(error, PlannerConstructionError::MissingPolicyConfig);
+            // Unchanged: the same decision is still suppressed as a repeat.
+            assert_eq!(planner.plan(&decision), PlannedAction::NoAction);
+            assert_eq!(*planner.configuration(), configuration());
         }
 
         #[test]
@@ -681,6 +744,34 @@ pub mod mutating {
         /// [`FakeActionExecutor`]'s call-count assertions in tests.
         pub const fn executor(&self) -> &X {
             &self.executor
+        }
+
+        /// Adopts a newly validated configuration and resets tracked
+        /// confirmation/suppression state (Phase 4 Slice 4.7: a runtime
+        /// `SIGHUP` configuration reload), mirroring
+        /// [`super::observe::ObservePlanner::reload`]. The executor itself
+        /// is left untouched -- it is not reconstructed, only the planner's
+        /// own bookkeeping is reset -- so the next [`Self::plan`] call
+        /// re-establishes desired state from scratch under the new
+        /// configuration rather than comparing against a profile confirmed
+        /// or suppressed under the configuration that no longer applies.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`PlannerConstructionError::MissingPolicyConfig`] when
+        /// `configuration` has no `[policy]` table; this planner's own
+        /// tracked state (and executor) is left unchanged in that case.
+        pub fn reload(
+            &mut self,
+            configuration: &Configuration,
+        ) -> Result<(), PlannerConstructionError> {
+            if configuration.policy().is_none() {
+                return Err(PlannerConstructionError::MissingPolicyConfig);
+            }
+            self.configuration = configuration.clone();
+            self.last_confirmed_profile = None;
+            self.suppressed_profile = None;
+            Ok(())
         }
 
         /// Converts one decision into a [`PlannedAction`], calling the
@@ -997,6 +1088,84 @@ pub mod mutating {
                     .unwrap_err(),
                 PlannerConstructionError::MissingPolicyConfig
             );
+        }
+
+        #[test]
+        fn reload_resets_confirmed_and_suppressed_state_without_touching_the_executor() {
+            let mut executor = FakeActionExecutor::new();
+            // Both outcomes are queued up front: `MutatingPlanner` exposes no
+            // mutable executor accessor (by design -- see this module's own
+            // "no executor field or type parameter" precedent for
+            // `ObservePlanner`; `MutatingPlanner` deliberately keeps the same
+            // narrowness for its executor once constructed), so this test
+            // proves reload keeps the *same* executor instance (and its
+            // already-queued outcomes/call history) rather than replacing it.
+            executor.queue(ExecutorOutcome::Applied(diff(3, (55, 85), (50, 80))));
+            executor.queue(ExecutorOutcome::Applied(diff(3, (55, 85), (50, 80))));
+            let mut planner = MutatingPlanner::new(&configuration(), executor).unwrap();
+
+            let (taken, _) = planner.plan(&desired("boost"), epoch(), false);
+            assert_eq!(
+                taken,
+                PlannedAction::ApplyProfile {
+                    profile_name: "boost".to_owned()
+                }
+            );
+            // Confirmed: repeating the same decision does not call the
+            // executor again.
+            let (taken_again, _) = planner.plan(&desired("boost"), epoch(), false);
+            assert_eq!(taken_again, PlannedAction::NoAction);
+            assert_eq!(planner.executor().call_count(), 1);
+
+            planner.reload(&configuration()).unwrap();
+            assert_eq!(*planner.configuration(), configuration());
+
+            // Reset: the identical decision calls the executor again, from
+            // scratch, since reload cleared the last-confirmed profile --
+            // consuming the second outcome queued before construction,
+            // proving the executor instance (and its call history) was
+            // never replaced by reload.
+            let (taken_after_reload, outcome_after_reload) =
+                planner.plan(&desired("boost"), epoch(), false);
+            assert_eq!(
+                taken_after_reload,
+                PlannedAction::ApplyProfile {
+                    profile_name: "boost".to_owned()
+                }
+            );
+            assert!(matches!(
+                outcome_after_reload,
+                Some(ExecutorOutcome::Applied(_))
+            ));
+            assert_eq!(planner.executor().call_count(), 2);
+        }
+
+        #[test]
+        fn reload_rejects_a_configuration_with_no_policy_table_and_leaves_state_unchanged() {
+            let mut executor = FakeActionExecutor::new();
+            executor.queue(ExecutorOutcome::Refused(RefusalKind {
+                category: RefusalCategory::Suppressing,
+                detail: "lock contended".to_owned(),
+            }));
+            let mut planner = MutatingPlanner::new(&configuration(), executor).unwrap();
+            let (_, outcome) = planner.plan(&desired("boost"), epoch(), false);
+            assert!(matches!(
+                outcome,
+                Some(ExecutorOutcome::Refused(RefusalKind {
+                    category: RefusalCategory::Suppressing,
+                    ..
+                }))
+            ));
+
+            let error = planner.reload(&configuration_without_policy()).unwrap_err();
+            assert_eq!(error, PlannerConstructionError::MissingPolicyConfig);
+            assert_eq!(*planner.configuration(), configuration());
+            // Unchanged: the suppression from before the failed reload
+            // attempt still blocks a retry of the same desired profile.
+            let (still_suppressed, still_none) = planner.plan(&desired("boost"), epoch(), false);
+            assert_eq!(still_suppressed, PlannedAction::NoAction);
+            assert_eq!(still_none, None);
+            assert_eq!(planner.executor().call_count(), 1);
         }
 
         #[test]

@@ -6,6 +6,7 @@
 pub mod action;
 pub mod config;
 pub mod cpu;
+pub mod daemon;
 pub mod ec;
 pub mod explain;
 pub mod host;

@@ -1,0 +1,3814 @@
+//! Phase 4 Slice 4.7: deterministic foreground runtime orchestration.
+//!
+//! This module wires together every seam Phases 1-4 already built --
+//! [`crate::sampler`]'s telemetry conversion, [`crate::policy::step`]'s pure
+//! reducer, [`crate::action`]'s observe/mutating planners, and
+//! [`crate::trace`]'s on-disk schema -- into one deterministic, blocking,
+//! fully fake-testable tick loop. It deliberately owns no process-global
+//! state: every capability (telemetry, scheduling, cancellation, signals,
+//! logging, the trace sink, configuration reload, and -- mutating mode only
+//! -- the mutation lock and write executor) is injected. Real process
+//! signals, a real clock, and real filesystem/EC access are Slice 4.8
+//! (observe daemon binary) and Slice 4.9 (mutating daemon binary)'s own job;
+//! this module contains no `#[cfg(not(test))]` production adapter of any
+//! kind.
+//!
+//! # Loop order
+//!
+//! Per tick: check cancellation, then poll the injected signal source
+//! (`Signal::Terminate` stops gracefully; `Signal::ReloadConfig` attempts a
+//! reload and falls through to the same tick's sampling, never consuming a
+//! tick on its own) -> sample telemetry -> convert to a [`crate::trace::TraceSample`]
+//! (for recording) and a [`crate::policy::PolicyInput`] (for the reducer) ->
+//! reduce with [`crate::policy::step`] -> log the decision (and, when it
+//! entered or recovered from `Degraded`, a dedicated degradation/recovery
+//! log event) -> a second cancellation checkpoint -> plan/execute the action
+//! through the mode's planner -> log the resulting configuration/readback
+//! events -> record every trace fact for this tick (sample, decision, then
+//! proposed/completed action, exactly [`crate::action`]'s established
+//! ordering) -> schedule the next fixed deadline with [`crate::watch`]'s O(1)
+//! arithmetic (duplicated here, verbatim, exactly as [`crate::record`]
+//! already duplicates it from [`crate::watch`] -- see that module's own doc
+//! comment for why: the arithmetic is the fix for a real historical bug and
+//! each module carries its own direct regression test rather than trusting
+//! the duplication silently).
+//!
+//! # Cancellation checkpoints (no partial trace record)
+//!
+//! Cancellation is observed at exactly three checkpoints per tick, chosen so
+//! a tick's log events and trace records are always all-or-nothing together
+//! -- never split by a cancellation observed partway through recording them:
+//!
+//! 1. At the very top of the loop, before sampling.
+//! 2. Immediately after [`crate::policy::step`] computes a decision, but
+//!    before that decision (or anything derived from it) is logged or
+//!    recorded at all.
+//! 3. Inside the inter-tick sleep loop, mirroring [`crate::watch`]/
+//!    [`crate::record`]'s own established retry-on-interruption shape.
+//!
+//! # Modes: observe vs mutating
+//!
+//! [`observe::run_daemon`] uses [`crate::action::observe::ObservePlanner`],
+//! which has no executor field or type parameter -- this function's own
+//! signature never names a write-capable executor type, matching
+//! [`crate::action`]'s own structural "no executor type reachable"
+//! guarantee for observe mode. [`mutating::run_daemon`] is generic over
+//! [`crate::action::mutating::ActionExecutor`] and additionally over
+//! [`MutationLock`]; it is the only entry point in this module that can
+//! reach a write. Both share the same private [`run_loop`] engine, generic
+//! over a small internal [`TickPlanner`]/[`ModeHooks`] pair, rather than two
+//! independently maintained ~150-line loops.
+//!
+//! # Drift-verification cadence: explicitly deferred
+//!
+//! [`crate::action::mutating::MutatingPlanner::plan`]'s own doc comment
+//! leaves periodic drift-verification cadence ("how often, and under what
+//! runtime condition, a real daemon loop would set `verify_drift: true`") to
+//! this slice. This slice's adjudicated answer: `verify_drift` is always
+//! `false`. The acceptance criteria for this slice require proving the
+//! "call the executor only when the desired profile changes" path (already
+//! fully proven by `crate::action`'s own suite) through this runtime's loop
+//! shape; a periodic cadence is a genuinely new tunable (an interval or
+//! sample count) that design §15 does not specify anywhere, so inventing one
+//! here would be exactly the kind of undocumented magic constant this
+//! project's own testing discipline (`AGENTS.md`) warns against. Left as an
+//! honest, explicitly recorded gap for a later slice.
+//!
+//! # Mutation lock: seam-level only
+//!
+//! [`MutationLock`] is a new seam this slice introduces, independent of
+//! [`crate::lock::acquire_lock`]/[`crate::lock::LockGuard`] (which have no
+//! public constructor reachable outside a real filesystem acquisition, and
+//! no "still held" liveness check at all -- this codebase's mutation lock is
+//! a pure acquire-time, `/proc`-staleness-probed primitive, not a live
+//! liveness channel; see `crate::lock`'s own module doc comment). This
+//! slice's tests use a fake implementation that can simulate loss on demand.
+//! How [`MutationLock`]'s production implementation should relate to
+//! [`crate::lock::acquire_lock`], and whether "loss" can be observed for
+//! real at all, is Slice 4.8/4.9's own recorded design task -- this slice
+//! does not modify `crate::lock` or `crate::transaction`, and does not weaken
+//! `crate::transaction::apply_profile`'s own per-apply lock acquisition
+//! (still the only real EC-write-time lock check that exists today).
+//!
+//! # Reload semantics
+//!
+//! On `Signal::ReloadConfig`, [`ConfigReloadReader::read`] supplies
+//! replacement configuration text, which is run through the exact same
+//! `crate::config::parse` + `crate::config::validate` pipeline any other
+//! entry point uses -- never a partial/fast-path check. On success:
+//!
+//! - The planner adopts the new configuration and resets its tracked
+//!   proposal/confirmation state via [`crate::action::observe::ObservePlanner::reload`]/
+//!   [`crate::action::mutating::MutatingPlanner::reload`] (this slice's own
+//!   addition to `action.rs`): the next decision re-establishes desired
+//!   state from scratch rather than silently comparing a freshly reloaded
+//!   threshold set against a profile proposed/confirmed under thresholds
+//!   that no longer apply.
+//! - [`crate::policy::PolicyState`] (dwell counters, boost start time,
+//!   degraded recovery progress) is preserved unchanged: telemetry
+//!   continuity is unaffected by a configuration swap, and discarding
+//!   accumulated dwell/recovery progress on every reload would make those
+//!   counters effectively untunable in practice. The very next
+//!   [`crate::policy::step`] call already re-derives every threshold from
+//!   the swapped [`crate::config::PolicyConfig`] (this runtime always reads
+//!   `planner.configuration().policy()` fresh, never a cached copy), so
+//!   thresholds change immediately even though dwell/recovery progress does
+//!   not.
+//! - If the new configuration's [`crate::trace::ConfigurationDigest`]
+//!   differs from the trace context's current one, a fresh
+//!   [`crate::trace::TraceRecord::Metadata`] line is written before any
+//!   further sample/decision/action/error record, and every subsequent
+//!   record carries the new context. This slice's adjudicated choice
+//!   (rather than [`crate::record`]'s `ContextChanged` stop-the-recording
+//!   treatment): `crate::record`'s `ContextChanged` guards against an
+//!   *unexplained* drift a recorder never asked for and cannot make sense
+//!   of, so it treats it as a fatal, structured error. A `SIGHUP` reload is
+//!   the opposite -- an explicit, fully validated, operator-approved
+//!   reconfiguration -- so silently aborting the whole trace would destroy
+//!   working observability for no safety benefit; emitting a fresh,
+//!   self-describing metadata line keeps every subsequent record correctly
+//!   self-contained (design §17: "Metadata: platform fingerprint,
+//!   configuration digest...") without conflating an intended change with
+//!   the accidental-drift failure `crate::record` guards against. Tested by
+//!   [`tests::observe_sighup_reload_with_changed_digest_emits_fresh_metadata_and_swaps_context`]/
+//!   [`tests::observe_sighup_reload_with_unchanged_digest_succeeds_without_fresh_metadata`]/
+//!   [`tests::mutating_sighup_reload_with_changed_digest_emits_fresh_metadata_and_swaps_context`]
+//!   (Phase 4 Slice 4.7 addendum, 2026-07-19: this doc comment previously
+//!   named `mutating::tests::successful_reload_with_a_new_digest_emits_fresh_metadata`/
+//!   `observe::tests::successful_reload_with_an_unchanged_digest_emits_no_metadata`,
+//!   neither of which existed -- this module's tests all live in one flat
+//!   `tests` module, not per-mode submodules, and the mutating-mode digest-
+//!   change case had no test at all until this addendum).
+//!
+//! On any parse or semantic failure, the prior configuration (and planner
+//! state) is left completely unchanged; a structured [`LogEvent::ConfigurationReloadFailed`]
+//! is logged and a [`crate::trace::TraceRecord::Error`] is recorded, and the
+//! loop continues.
+//!
+//! # Logging: no unrelated system data
+//!
+//! [`LogEvent`]'s variants are the only proof this module needs: every field
+//! is either an already-typed, narrow domain value (a profile name, a
+//! [`crate::trace::TracePlatformFingerprint`], a
+//! [`crate::trace::TraceDecision`]) or a small bounded string built from an
+//! existing typed error's own `Display`/`Debug` output -- never a raw
+//! [`std::io::Error`], environment variable, or arbitrary internal struct
+//! dump. [`LogSink::log`] takes [`LogEvent`] by value, so a caller cannot
+//! smuggle additional data through the sink call itself either.
+
+use std::fmt;
+use std::io::{self, Write};
+use std::time::Duration;
+
+use crate::action::{self, PlannedAction, PlannerConstructionError};
+use crate::config::Configuration;
+use crate::hwmon::SampleEpoch;
+use crate::platform::ProfilePolicy;
+use crate::policy::{self, Decision, PolicyInput, PolicyState, Reason};
+use crate::record::StandardIssueMapper;
+use crate::sampler::TelemetrySample;
+use crate::telemetry::MonotonicTime;
+use crate::thermal::{CandidateDiff, Kelvin};
+use crate::trace::{
+    TraceContext, TraceConversionError, TraceDecision, TraceEncodeError, TraceError, TraceRecord,
+    TraceSample,
+};
+use crate::watch::{Cancellation, ScheduleClock, ScheduleError, SleepOutcome, Sleeper};
+
+// ---------------------------------------------------------------------
+// Seams
+// ---------------------------------------------------------------------
+
+/// The only telemetry capability this runtime needs. Yields an already
+/// sampled and classified [`TelemetrySample`] (this runtime derives both a
+/// [`PolicyInput`] and a [`TraceSample`] from it) or a typed hard failure.
+///
+/// A [`TelemetrySample`] whose own [`crate::sampler::TelemetryValidity`] is
+/// `Invalid` is still `Ok(..)` here -- that is the ordinary, expected,
+/// non-stopping "degraded telemetry" path the sampler already produces
+/// (design §14's `Degraded` state exists exactly for it). [`TelemetrySourceError`]
+/// is reserved for a genuine source-level failure (for example, an I/O error
+/// opening or reading the underlying transport itself) that leaves no safe
+/// sample to classify at all.
+pub trait TelemetrySource {
+    /// # Errors
+    ///
+    /// Returns [`TelemetrySourceError`] when the source itself failed --
+    /// never for an ordinary invalid-but-classified sample.
+    fn sample(&mut self, epoch: SampleEpoch) -> Result<TelemetrySample, TelemetrySourceError>;
+}
+
+/// A hard, source-level telemetry failure (see [`TelemetrySource`]'s doc
+/// comment for the distinction from an ordinary invalid sample).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TelemetrySourceError {
+    pub kind: io::ErrorKind,
+}
+
+/// A signal this runtime reacts to, injected rather than a real
+/// process-global signal handler (that production wiring is Slice 4.8/4.9's
+/// own job and needs its own design).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signal {
+    Terminate,
+    ReloadConfig,
+}
+
+/// Injected signal boundary, polled once per tick.
+pub trait SignalSource {
+    fn poll(&mut self) -> Option<Signal>;
+}
+
+/// Injected configuration-reload text source (`SIGHUP`).
+pub trait ConfigReloadReader {
+    /// # Errors
+    ///
+    /// Returns the underlying I/O failure reading replacement configuration
+    /// text.
+    fn read(&mut self) -> io::Result<String>;
+}
+
+/// Injected mutation-lock seam (mutating mode only). See this module's own
+/// top-of-file doc comment ("Mutation lock: seam-level only") for why this
+/// is independent of [`crate::lock`] in this slice.
+pub trait MutationLock {
+    /// Attempts to acquire the lock once, at startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns a structured failure when the lock cannot be acquired.
+    fn acquire(&mut self) -> Result<(), crate::lock::LockError>;
+
+    /// Polled once per tick (mutating mode only): `true` once the lock is
+    /// considered lost. A fake may simulate this at will; production loss
+    /// detection is an explicitly deferred design task (see this module's
+    /// top-of-file doc comment).
+    fn poll_lost(&mut self) -> bool;
+}
+
+/// Injected structured log sink. See this module's own top-of-file doc
+/// comment ("Logging: no unrelated system data").
+pub trait LogSink {
+    fn log(&mut self, event: LogEvent);
+}
+
+/// Every typed log event this runtime can produce (design §18).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogEvent {
+    /// Emitted exactly once, at startup, from the already-resolved
+    /// [`TraceContext`] this runtime was given -- this module performs no
+    /// platform re-verification of its own (that already happened in the
+    /// caller that resolved the context, mirroring [`crate::record::resolve_context`]'s
+    /// established split of "resolve context" from "run the loop").
+    PlatformVerified {
+        platform: crate::trace::TracePlatformFingerprint,
+    },
+    /// Mutating mode only, emitted once at startup after the lock is held:
+    /// a reference to the profile stop-time recovery will use, not a fresh
+    /// snapshot read (the real boot-scoped snapshot capture happens inside
+    /// [`crate::transaction::apply_profile`]/[`crate::snapshot::capture_original_snapshot`]
+    /// on the first real apply, reused rather than duplicated here).
+    BaselineCaptureReference { baseline_profile_name: String },
+    /// Emitted whenever a planned action is not [`PlannedAction::NoAction`]:
+    /// the profile this runtime last proposed/applied (`None` before the
+    /// first ever action) and the newly proposed one.
+    ThermalConfiguration {
+        current_profile_name: Option<String>,
+        proposed_profile_name: String,
+    },
+    /// One reducer decision, exactly the [`TraceDecision`] this tick also
+    /// records -- reused, not duplicated, so a presentation layer can format
+    /// it with [`crate::explain::explain_recorded_decision`] directly
+    /// without re-deriving anything (see
+    /// [`tests::profile_transition_log_event_is_directly_explainable`] --
+    /// Phase 4 Slice 4.7 addendum, 2026-07-19: corrected from a
+    /// `mutating::tests::` path that never existed; this module's tests
+    /// all live in one flat `tests` module, and this particular test
+    /// happens to drive `observe::run_daemon`, not `mutating::run_daemon`).
+    ProfileTransition(TraceDecision),
+    /// Mutating mode only: emitted whenever the executor was actually
+    /// called this tick (observe mode's planner never returns an
+    /// executor outcome at all, so it never logs this).
+    ReadbackVerification {
+        profile_name: String,
+        outcome: ReadbackOutcomeLog,
+    },
+    /// The reducer entered `Degraded` this tick.
+    Degraded { issue_count: u32 },
+    /// The reducer recovered from `Degraded` to `Responsive` this tick.
+    Recovered,
+    /// A `SIGHUP` reload fully validated and was applied.
+    ConfigurationReloadSucceeded { digest: String },
+    /// A `SIGHUP` reload failed syntax or semantic validation, or its text
+    /// could not be read; the prior configuration is unchanged.
+    ConfigurationReloadFailed { detail: String },
+    /// Mutating mode only: the lock seam reported loss; all further applies
+    /// are suppressed for the remainder of this run.
+    MutationLockLost,
+    /// Graceful shutdown, with what (if anything) the stop-time path did.
+    GracefulShutdown {
+        reason: ShutdownReasonLog,
+        action: StopAction,
+    },
+}
+
+/// Mirrors [`crate::action::mutating::ExecutorOutcome`] for logging: a
+/// narrow, bounded projection (candidate diffs collapse to their variant
+/// name; refusal/ambiguity detail is the executor's own bounded `String`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadbackOutcomeLog {
+    Applied,
+    NoOpAlreadyMatching,
+    AppliedAutomaticControlNotConfirmed,
+    Refused { detail: String },
+    Ambiguous { detail: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownReasonLog {
+    Cancelled,
+    Terminated,
+}
+
+/// What the graceful-stop path did (or did not do), mutating-mode aware.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopAction {
+    /// Observe mode: write-free by construction, always this variant.
+    ObserveWriteFree,
+    /// Mutating mode, but `stop_behavior` was absent from configuration
+    /// (Slice 4.1's whole-item-optional design) -- this slice's adjudicated
+    /// rule: treat absence as "no final action", not as an implicit
+    /// baseline.
+    NotConfigured,
+    /// Mutating mode, but the mutation lock was already lost -- the same
+    /// suppression rule applied to every ordinary tick's applies extends to
+    /// the stop-time action too.
+    LockLostSuppressed,
+    /// Mutating mode, `stop_behavior = "baseline"`, lock held: the planner
+    /// was asked to apply the baseline but returned
+    /// [`PlannedAction::NoAction`] (already confirmed as the baseline, or
+    /// suppressed by an earlier refusal for the same profile -- the planner
+    /// does not distinguish these two cases and this module does not
+    /// second-guess it).
+    NoActionTaken,
+    /// Mutating mode, `stop_behavior = "baseline"`, lock held: the executor
+    /// was actually called for the baseline profile.
+    Executed(ReadbackOutcomeLog),
+}
+
+// ---------------------------------------------------------------------
+// Outcomes and errors
+// ---------------------------------------------------------------------
+
+/// [`observe::run_daemon`]/[`mutating::run_daemon`] finished without error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonOutcome {
+    Cancelled,
+    Terminated,
+}
+
+/// Why the runtime stopped before an ordinary graceful stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonError {
+    /// The scheduling clock or sleeper failed; see [`ScheduleError`].
+    Schedule(ScheduleError),
+    /// [`TelemetrySource::sample`] returned a hard, source-level failure.
+    TelemetrySource(io::ErrorKind),
+    /// This tick's telemetry could not be converted into the bounded
+    /// on-disk trace schema (mirrors [`crate::record::RecordError::Conversion`]:
+    /// treated identically to a hard source failure, since it also cannot
+    /// be safely recorded).
+    Conversion(TraceConversionError),
+    /// Writing or flushing a trace record to the sink failed.
+    Sink(io::ErrorKind),
+    /// A record could not be encoded (for example, a non-finite number).
+    Encode(TraceEncodeError),
+    /// Mutating mode only: the mutation lock could not be acquired at
+    /// startup. No loop iteration and no write of any kind (trace or log)
+    /// happens before this is returned.
+    LockAcquire(crate::lock::LockError),
+}
+
+impl fmt::Display for DaemonError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Schedule(error) => write!(formatter, "{error}"),
+            Self::TelemetrySource(kind) => write!(formatter, "telemetry source failed: {kind:?}"),
+            Self::Conversion(error) => {
+                write!(
+                    formatter,
+                    "sample could not be converted for recording: {error:?}"
+                )
+            }
+            Self::Sink(kind) => write!(formatter, "trace sink write failed: {kind:?}"),
+            Self::Encode(error) => {
+                write!(formatter, "record could not be encoded: {error:?}")
+            }
+            Self::LockAcquire(error) => {
+                write!(formatter, "cannot acquire the mutation lock: {error}")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Trace sink helpers (duplicated from crate::record's own emit/write
+// conventions, exactly the way crate::record itself duplicates
+// crate::watch's scheduling arithmetic -- see this module's own top-of-file
+// doc comment).
+// ---------------------------------------------------------------------
+
+enum EmitError {
+    Encode(TraceEncodeError),
+    Sink(io::ErrorKind),
+}
+
+fn emit(sink: &mut impl Write, record: &TraceRecord) -> Result<(), EmitError> {
+    let mut text = crate::trace::encode_record(record).map_err(EmitError::Encode)?;
+    text.push('\n');
+    sink.write_all(text.as_bytes())
+        .and_then(|()| sink.flush())
+        .map_err(|error| EmitError::Sink(error.kind()))
+}
+
+fn error_record(
+    context: &TraceContext,
+    monotonic_ns: u64,
+    category: &str,
+    message: &str,
+) -> TraceRecord {
+    TraceRecord::Error(TraceError {
+        context: context.clone(),
+        monotonic_ns,
+        category: category.to_owned(),
+        message: message.to_owned(),
+    })
+}
+
+/// Attempts one trailing [`TraceRecord::Error`] describing why the runtime
+/// is about to stop, then returns the error the caller should report -- see
+/// [`crate::record::stop_with_error_record`]'s identical precedent (`record.rs`'s
+/// own private helper; duplicated here for the same reason its own scheduler
+/// arithmetic is).
+fn stop_with_error_record(
+    sink: &mut impl Write,
+    context: &TraceContext,
+    monotonic_ns: u64,
+    category: &str,
+    message: &str,
+    primary: DaemonError,
+) -> DaemonError {
+    match emit(
+        sink,
+        &error_record(context, monotonic_ns, category, message),
+    ) {
+        Err(EmitError::Sink(kind)) => DaemonError::Sink(kind),
+        Ok(()) | Err(EmitError::Encode(_)) => primary,
+    }
+}
+
+/// Writes one record, mapping a sink failure directly and an encode failure
+/// through [`stop_with_error_record`] (non-fatal categories still stop the
+/// runtime, since a record that cannot be encoded cannot be safely recorded
+/// at all -- mirrors [`crate::record::run_record`]'s identical treatment).
+fn write_record(
+    sink: &mut impl Write,
+    context: &TraceContext,
+    monotonic_ns: u64,
+    record: &TraceRecord,
+) -> Result<(), DaemonError> {
+    match emit(sink, record) {
+        Ok(()) => Ok(()),
+        Err(EmitError::Sink(kind)) => Err(DaemonError::Sink(kind)),
+        Err(EmitError::Encode(error)) => {
+            let message = format!("{error:?}");
+            Err(stop_with_error_record(
+                sink,
+                context,
+                monotonic_ns,
+                "encode",
+                &message,
+                DaemonError::Encode(error),
+            ))
+        }
+    }
+}
+
+/// Selects the first fixed deadline after `finished_at`, `O(1)` even across a
+/// large or maximal clock jump. Duplicated verbatim from
+/// [`crate::watch`]/[`crate::record`]'s own identical private function --
+/// see this module's top-of-file doc comment.
+fn next_deadline(
+    scheduled_at: MonotonicTime,
+    finished_at: MonotonicTime,
+    interval: Duration,
+) -> Result<MonotonicTime, ScheduleError> {
+    let elapsed = finished_at
+        .get()
+        .checked_sub(scheduled_at.get())
+        .ok_or(ScheduleError::ClockBackwards)?;
+    let interval_nanos = interval.as_nanos();
+    if interval_nanos == 0 {
+        return Err(ScheduleError::ClockOverflow);
+    }
+    let slots = elapsed
+        .as_nanos()
+        .checked_div(interval_nanos)
+        .and_then(|value| value.checked_add(1))
+        .ok_or(ScheduleError::ClockOverflow)?;
+    let step_nanos = slots
+        .checked_mul(interval_nanos)
+        .ok_or(ScheduleError::ClockOverflow)?;
+    let target_nanos = scheduled_at
+        .get()
+        .as_nanos()
+        .checked_add(step_nanos)
+        .ok_or(ScheduleError::ClockOverflow)?;
+    let seconds =
+        u64::try_from(target_nanos / 1_000_000_000).map_err(|_| ScheduleError::ClockOverflow)?;
+    let nanoseconds = u32::try_from(target_nanos % 1_000_000_000)
+        .expect("a remainder below one billion fits u32");
+    Ok(MonotonicTime::new(Duration::new(seconds, nanoseconds)))
+}
+
+fn next_epoch(epoch: u64) -> Result<u64, ScheduleError> {
+    epoch.checked_add(1).ok_or(ScheduleError::ClockOverflow)
+}
+
+/// Best-effort "previous" endpoints for a [`TraceRecord::ProposedAction`]:
+/// this runtime performs no live EC read of its own (observe mode cannot,
+/// and mutating mode's proposal is logged/recorded *before* the executor's
+/// own live read resolves the real previous value -- see
+/// [`crate::action`]'s own `trace_action_for_profile` doc comment,
+/// "observe mode has no live read of its own; a future runtime loop
+/// supplies its own already-sampled value"). This is that runtime-supplied
+/// value: the last profile this runtime itself proposed/applied, or the
+/// configured baseline before the first ever action (the assumed starting
+/// point). Only the *candidate* endpoints participate in
+/// [`crate::replay::replay_records`]'s proposed/completed matching rule
+/// (`sensor_index` + candidate Kelvin only -- verified against
+/// `src/replay.rs`'s `validate_trace_structure`), so this guess never needs
+/// to be exact for replay validity, only documentary.
+fn previous_endpoints_guess(
+    configuration: &Configuration,
+    current_profile_name: Option<&str>,
+) -> (Kelvin, Kelvin) {
+    let profile = current_profile_name
+        .and_then(|name| action::resolve_profile(configuration, name))
+        .unwrap_or_else(|| configuration.baseline_profile());
+    (profile.fan_off_kelvin(), profile.fan_max_kelvin())
+}
+
+// ---------------------------------------------------------------------
+// Shared per-tick engine
+// ---------------------------------------------------------------------
+
+/// Bridges [`action::observe::ObservePlanner`]/[`action::mutating::MutatingPlanner`]
+/// for [`run_loop`]. `plan_tick` always uses `verify_drift: false` (see this
+/// module's top-of-file doc comment, "Drift-verification cadence").
+trait TickPlanner {
+    fn plan_tick(
+        &mut self,
+        decision: &Decision,
+        epoch: SampleEpoch,
+    ) -> (PlannedAction, Option<action::mutating::ExecutorOutcome>);
+    fn configuration(&self) -> &Configuration;
+    fn reload(&mut self, configuration: &Configuration) -> Result<(), PlannerConstructionError>;
+}
+
+impl TickPlanner for action::observe::ObservePlanner {
+    fn plan_tick(
+        &mut self,
+        decision: &Decision,
+        _epoch: SampleEpoch,
+    ) -> (PlannedAction, Option<action::mutating::ExecutorOutcome>) {
+        (self.plan(decision), None)
+    }
+    fn configuration(&self) -> &Configuration {
+        self.configuration()
+    }
+    fn reload(&mut self, configuration: &Configuration) -> Result<(), PlannerConstructionError> {
+        self.reload(configuration)
+    }
+}
+
+impl<X: action::mutating::ActionExecutor> TickPlanner for action::mutating::MutatingPlanner<X> {
+    fn plan_tick(
+        &mut self,
+        decision: &Decision,
+        epoch: SampleEpoch,
+    ) -> (PlannedAction, Option<action::mutating::ExecutorOutcome>) {
+        self.plan(decision, epoch, false)
+    }
+    fn configuration(&self) -> &Configuration {
+        self.configuration()
+    }
+    fn reload(&mut self, configuration: &Configuration) -> Result<(), PlannerConstructionError> {
+        self.reload(configuration)
+    }
+}
+
+/// Whether writes are currently suppressed this tick, distinguishing the
+/// exact tick suppression began (so [`run_loop`] logs/records
+/// [`LogEvent::MutationLockLost`] exactly once) from every subsequent tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SuppressionState {
+    NotSuppressed,
+    NewlyLost,
+    StillLost,
+}
+
+impl SuppressionState {
+    const fn suppressed(self) -> bool {
+        !matches!(self, Self::NotSuppressed)
+    }
+}
+
+/// Mode-specific behavior [`run_loop`] cannot express generically: whether
+/// writes are currently suppressed, an optional startup-only log event, and
+/// the graceful-stop path.
+trait ModeHooks<P: TickPlanner> {
+    fn writes_suppressed(&mut self) -> SuppressionState {
+        SuppressionState::NotSuppressed
+    }
+
+    fn startup_extra_log(&self, configuration: &Configuration) -> Option<LogEvent> {
+        let _ = configuration;
+        None
+    }
+
+    /// Called once at graceful stop, after the ordinary loop ends. May
+    /// plan+execute a final action through `planner` and write its trace
+    /// records to `sink` (mirroring the ordinary per-tick recording path).
+    fn on_stop<W: Write>(
+        &mut self,
+        planner: &mut P,
+        epoch: SampleEpoch,
+        context: &TraceContext,
+        last_timestamp: u64,
+        current_profile_name: Option<&str>,
+        sink: &mut W,
+    ) -> Result<StopAction, DaemonError>;
+}
+
+fn readback_outcome_log(outcome: &action::mutating::ExecutorOutcome) -> ReadbackOutcomeLog {
+    use action::mutating::ExecutorOutcome as E;
+    match outcome {
+        E::Applied(_) => ReadbackOutcomeLog::Applied,
+        E::NoOpAlreadyMatching(_) => ReadbackOutcomeLog::NoOpAlreadyMatching,
+        E::AppliedAutomaticControlNotConfirmed(_) => {
+            ReadbackOutcomeLog::AppliedAutomaticControlNotConfirmed
+        }
+        E::Refused(kind) => ReadbackOutcomeLog::Refused {
+            detail: kind.detail.clone(),
+        },
+        E::Ambiguous(detail) => ReadbackOutcomeLog::Ambiguous {
+            detail: detail.clone(),
+        },
+    }
+}
+
+fn executor_outcome_diff(outcome: &action::mutating::ExecutorOutcome) -> Option<&CandidateDiff> {
+    use action::mutating::ExecutorOutcome as E;
+    match outcome {
+        E::Applied(diff)
+        | E::NoOpAlreadyMatching(diff)
+        | E::AppliedAutomaticControlNotConfirmed(diff) => Some(diff),
+        E::Refused(_) | E::Ambiguous(_) => None,
+    }
+}
+
+fn planned_action_profile_name(planned: &PlannedAction) -> Option<&str> {
+    match planned {
+        PlannedAction::NoAction => None,
+        PlannedAction::ProposeProfile { profile_name }
+        | PlannedAction::ApplyProfile { profile_name } => Some(profile_name.as_str()),
+    }
+}
+
+/// Reads, parses, and validates a replacement configuration
+/// (`config::parse` then `config::validate` -- never a partial check),
+/// atomically swapping the planner and, when the digest changed, emitting a
+/// fresh metadata record (see this module's top-of-file doc comment,
+/// "Reload semantics"). On any failure, `context`/`planner` are left
+/// unchanged.
+fn attempt_reload<P: TickPlanner>(
+    context: &mut TraceContext,
+    planner: &mut P,
+    policy_profile: &ProfilePolicy,
+    reload_reader: &mut impl ConfigReloadReader,
+    log: &mut impl LogSink,
+    sink: &mut impl Write,
+    last_timestamp: u64,
+) -> Result<(), DaemonError> {
+    let outcome = (|| -> Result<Configuration, String> {
+        let text = reload_reader.read().map_err(|error| format!("{error}"))?;
+        let document = crate::config::parse(&text).map_err(|error| format!("{error}"))?;
+        crate::config::validate(&document, policy_profile).map_err(|error| format!("{error}"))
+    })();
+
+    match outcome {
+        Ok(configuration) => {
+            if let Err(error) = planner.reload(&configuration) {
+                log.log(LogEvent::ConfigurationReloadFailed {
+                    detail: error.to_string(),
+                });
+                return write_record(
+                    sink,
+                    context,
+                    last_timestamp,
+                    &error_record(context, last_timestamp, "config_reload", &error.to_string()),
+                );
+            }
+            let digest = crate::trace::ConfigurationDigest::from_configuration(&configuration);
+            if digest != context.configuration_digest {
+                context.configuration_digest = digest.clone();
+                write_record(
+                    sink,
+                    context,
+                    last_timestamp,
+                    &TraceRecord::Metadata(context.clone()),
+                )?;
+            }
+            log.log(LogEvent::ConfigurationReloadSucceeded {
+                digest: digest.as_str().to_owned(),
+            });
+            Ok(())
+        }
+        Err(detail) => {
+            log.log(LogEvent::ConfigurationReloadFailed {
+                detail: detail.clone(),
+            });
+            write_record(
+                sink,
+                context,
+                last_timestamp,
+                &error_record(context, last_timestamp, "config_reload", &detail),
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn run_loop<P: TickPlanner, H: ModeHooks<P>>(
+    mut context: TraceContext,
+    planner: &mut P,
+    policy_profile: &ProfilePolicy,
+    hooks: &mut H,
+    telemetry: &mut impl TelemetrySource,
+    clock: &mut impl ScheduleClock,
+    sleeper: &mut impl Sleeper,
+    cancellation: &mut impl Cancellation,
+    signals: &mut impl SignalSource,
+    reload_reader: &mut impl ConfigReloadReader,
+    log: &mut impl LogSink,
+    sink: &mut impl Write,
+) -> Result<DaemonOutcome, DaemonError> {
+    write_record(sink, &context, 0, &TraceRecord::Metadata(context.clone()))?;
+    log.log(LogEvent::PlatformVerified {
+        platform: context.platform.clone(),
+    });
+    if let Some(event) = hooks.startup_extra_log(planner.configuration()) {
+        log.log(event);
+    }
+
+    let mapper = StandardIssueMapper;
+    let interval = Duration::from_secs(1);
+    let mut policy_state = PolicyState::initial();
+    let mut current_profile_name: Option<String> = None;
+    let mut epoch = 0_u64;
+    let mut scheduled_at = clock.now().map_err(DaemonError::Schedule)?;
+    let mut last_timestamp = 0_u64;
+
+    loop {
+        // Checkpoint 1: before sampling.
+        if cancellation.is_cancelled() {
+            return graceful_stop(
+                DaemonOutcome::Cancelled,
+                planner,
+                hooks,
+                log,
+                sink,
+                &context,
+                SampleEpoch::new(epoch),
+                last_timestamp,
+                current_profile_name.as_deref(),
+            );
+        }
+        match signals.poll() {
+            Some(Signal::Terminate) => {
+                return graceful_stop(
+                    DaemonOutcome::Terminated,
+                    planner,
+                    hooks,
+                    log,
+                    sink,
+                    &context,
+                    SampleEpoch::new(epoch),
+                    last_timestamp,
+                    current_profile_name.as_deref(),
+                );
+            }
+            Some(Signal::ReloadConfig) => {
+                attempt_reload(
+                    &mut context,
+                    planner,
+                    policy_profile,
+                    reload_reader,
+                    log,
+                    sink,
+                    last_timestamp,
+                )?;
+            }
+            None => {}
+        }
+
+        let sample_epoch = SampleEpoch::new(epoch);
+        let telemetry_sample = telemetry.sample(sample_epoch).map_err(|error| {
+            stop_with_error_record(
+                sink,
+                &context,
+                last_timestamp,
+                "telemetry_source",
+                &format!("{:?}", error.kind),
+                DaemonError::TelemetrySource(error.kind),
+            )
+        })?;
+        let trace_sample = TraceSample::from_telemetry(context.clone(), &telemetry_sample, &mapper)
+            .map_err(|error| {
+                let message = format!("{error:?}");
+                stop_with_error_record(
+                    sink,
+                    &context,
+                    last_timestamp,
+                    "conversion",
+                    &message,
+                    DaemonError::Conversion(error),
+                )
+            })?;
+        last_timestamp = trace_sample.monotonic_ns;
+
+        let policy_input = PolicyInput::from_telemetry_sample(&telemetry_sample);
+        let policy_config = planner
+            .configuration()
+            .policy()
+            .expect("TickPlanner invariant: policy always present");
+        let previous_state = policy_state;
+        let decision = policy::step(policy_config, &policy_state, &policy_input);
+        policy_state = decision.next_state;
+
+        // Checkpoint 2: after reducing, before anything derived from this
+        // decision is logged or recorded.
+        if cancellation.is_cancelled() {
+            return graceful_stop(
+                DaemonOutcome::Cancelled,
+                planner,
+                hooks,
+                log,
+                sink,
+                &context,
+                sample_epoch,
+                last_timestamp,
+                current_profile_name.as_deref(),
+            );
+        }
+
+        let trace_decision =
+            action::trace_decision(context.clone(), last_timestamp, previous_state, &decision);
+        log.log(LogEvent::ProfileTransition(trace_decision.clone()));
+        match &decision.reason {
+            Reason::EnteringDegraded { issue_count, .. } => {
+                log.log(LogEvent::Degraded {
+                    issue_count: *issue_count,
+                });
+            }
+            Reason::RecoveringFromDegraded { .. } => log.log(LogEvent::Recovered),
+            _ => {}
+        }
+
+        let suppression = hooks.writes_suppressed();
+        if suppression == SuppressionState::NewlyLost {
+            log.log(LogEvent::MutationLockLost);
+            write_record(
+                sink,
+                &context,
+                last_timestamp,
+                &error_record(
+                    &context,
+                    last_timestamp,
+                    "lock_lost",
+                    "mutation lock lost; suppressing further applies",
+                ),
+            )?;
+        }
+        let (taken_action, executor_outcome) = if suppression.suppressed() {
+            (PlannedAction::NoAction, None)
+        } else {
+            planner.plan_tick(&decision, sample_epoch)
+        };
+
+        let mut proposed_record = None;
+        let mut completed_record = None;
+        if let Some(profile_name) = planned_action_profile_name(&taken_action) {
+            log.log(LogEvent::ThermalConfiguration {
+                current_profile_name: current_profile_name.clone(),
+                proposed_profile_name: profile_name.to_owned(),
+            });
+            let previous =
+                previous_endpoints_guess(planner.configuration(), current_profile_name.as_deref());
+            proposed_record = action::trace_action_for_profile(
+                context.clone(),
+                last_timestamp,
+                planner.configuration(),
+                profile_name,
+                previous,
+            );
+            current_profile_name = Some(profile_name.to_owned());
+        }
+        if let Some(outcome) = &executor_outcome {
+            let profile_name = planned_action_profile_name(&taken_action)
+                .unwrap_or_default()
+                .to_owned();
+            log.log(LogEvent::ReadbackVerification {
+                profile_name,
+                outcome: readback_outcome_log(outcome),
+            });
+            if let Some(diff) = executor_outcome_diff(outcome) {
+                completed_record = Some(action::trace_action_from_diff(
+                    context.clone(),
+                    last_timestamp,
+                    diff,
+                ));
+            }
+        }
+
+        write_record(
+            sink,
+            &context,
+            last_timestamp,
+            &TraceRecord::Sample(trace_sample),
+        )?;
+        write_record(
+            sink,
+            &context,
+            last_timestamp,
+            &TraceRecord::Decision(trace_decision),
+        )?;
+        if let Some(record) = proposed_record {
+            write_record(
+                sink,
+                &context,
+                last_timestamp,
+                &TraceRecord::ProposedAction(record),
+            )?;
+        }
+        if let Some(record) = completed_record {
+            write_record(
+                sink,
+                &context,
+                last_timestamp,
+                &TraceRecord::CompletedAction(record),
+            )?;
+        }
+
+        epoch = next_epoch(epoch).map_err(DaemonError::Schedule)?;
+        let finished_at = clock.now().map_err(DaemonError::Schedule)?;
+        if finished_at < scheduled_at {
+            return Err(DaemonError::Schedule(ScheduleError::ClockBackwards));
+        }
+        let deadline =
+            next_deadline(scheduled_at, finished_at, interval).map_err(DaemonError::Schedule)?;
+        loop {
+            // Checkpoint 3: during the inter-tick sleep.
+            if cancellation.is_cancelled() {
+                return graceful_stop(
+                    DaemonOutcome::Cancelled,
+                    planner,
+                    hooks,
+                    log,
+                    sink,
+                    &context,
+                    SampleEpoch::new(epoch),
+                    last_timestamp,
+                    current_profile_name.as_deref(),
+                );
+            }
+            match sleeper.sleep_until(deadline) {
+                Ok(SleepOutcome::Slept) => break,
+                Ok(SleepOutcome::Interrupted) => {}
+                Err(error) => return Err(DaemonError::Schedule(error)),
+            }
+        }
+        scheduled_at = deadline;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn graceful_stop<P: TickPlanner, H: ModeHooks<P>>(
+    outcome: DaemonOutcome,
+    planner: &mut P,
+    hooks: &mut H,
+    log: &mut impl LogSink,
+    sink: &mut impl Write,
+    context: &TraceContext,
+    epoch: SampleEpoch,
+    last_timestamp: u64,
+    current_profile_name: Option<&str>,
+) -> Result<DaemonOutcome, DaemonError> {
+    let stop_action = hooks.on_stop(
+        planner,
+        epoch,
+        context,
+        last_timestamp,
+        current_profile_name,
+        sink,
+    )?;
+    log.log(LogEvent::GracefulShutdown {
+        reason: match outcome {
+            DaemonOutcome::Cancelled => ShutdownReasonLog::Cancelled,
+            DaemonOutcome::Terminated => ShutdownReasonLog::Terminated,
+        },
+        action: stop_action,
+    });
+    Ok(outcome)
+}
+
+// ---------------------------------------------------------------------
+// Observe mode: structurally write-free (mirrors crate::action::observe's
+// own "no executor field or type parameter" precedent -- this module's
+// observe entry point never names a write-capable executor type either).
+// ---------------------------------------------------------------------
+
+pub mod observe {
+    use super::{
+        ConfigReloadReader, DaemonError, DaemonOutcome, LogSink, ModeHooks, ProfilePolicy,
+        SampleEpoch, SignalSource, StopAction, TelemetrySource, TickPlanner, TraceContext, Write,
+        run_loop,
+    };
+    use crate::action::observe::ObservePlanner;
+    use crate::watch::{Cancellation, ScheduleClock, Sleeper};
+
+    struct ObserveHooks;
+
+    impl<P: TickPlanner> ModeHooks<P> for ObserveHooks {
+        fn on_stop<W: Write>(
+            &mut self,
+            _planner: &mut P,
+            _epoch: SampleEpoch,
+            _context: &TraceContext,
+            _last_timestamp: u64,
+            _current_profile_name: Option<&str>,
+            _sink: &mut W,
+        ) -> Result<StopAction, DaemonError> {
+            Ok(StopAction::ObserveWriteFree)
+        }
+    }
+
+    /// Runs the observe-mode foreground runtime. Never touches
+    /// `crate::ec`/`crate::transaction`, never acquires the mutation lock
+    /// (concurrent read-only access remains allowed, mirroring
+    /// `crate::lock`'s own established "`crate::status` never references
+    /// this module at all" precedent -- this function has no `crate::lock`
+    /// import either), and its `PlannedAction` is structurally never
+    /// [`PlannedAction::ApplyProfile`] (see [`ObservePlanner`]'s own doc
+    /// comment).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DaemonError`] for a scheduling failure, a hard telemetry
+    /// source failure, a trace conversion/encode/sink failure, or a clock
+    /// anomaly -- see [`DaemonError`]'s own variant docs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_daemon(
+        context: TraceContext,
+        planner: &mut ObservePlanner,
+        policy_profile: &ProfilePolicy,
+        telemetry: &mut impl TelemetrySource,
+        clock: &mut impl ScheduleClock,
+        sleeper: &mut impl Sleeper,
+        cancellation: &mut impl Cancellation,
+        signals: &mut impl SignalSource,
+        reload_reader: &mut impl ConfigReloadReader,
+        log: &mut impl LogSink,
+        sink: &mut impl Write,
+    ) -> Result<DaemonOutcome, DaemonError> {
+        let mut hooks = ObserveHooks;
+        run_loop(
+            context,
+            planner,
+            policy_profile,
+            &mut hooks,
+            telemetry,
+            clock,
+            sleeper,
+            cancellation,
+            signals,
+            reload_reader,
+            log,
+            sink,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------
+// Mutating mode: the only place in this module that can reach a write.
+// ---------------------------------------------------------------------
+
+pub mod mutating {
+    use super::{
+        ConfigReloadReader, Configuration, DaemonError, DaemonOutcome, LogEvent, LogSink,
+        ModeHooks, MutationLock, ProfilePolicy, SampleEpoch, SignalSource, StopAction,
+        TelemetrySource, TraceContext, Write, action, executor_outcome_diff,
+        planned_action_profile_name, previous_endpoints_guess, readback_outcome_log, run_loop,
+        write_record,
+    };
+    use crate::action::mutating::{ActionExecutor, MutatingPlanner};
+    use crate::policy::{Decision, PolicyState, Reason, WriteDisposition};
+    use crate::trace::TraceRecord;
+    use crate::watch::{Cancellation, ScheduleClock, Sleeper};
+
+    struct MutatingHooks<L: MutationLock> {
+        lock: L,
+        lock_lost: bool,
+    }
+
+    impl<X: ActionExecutor, L: MutationLock> ModeHooks<MutatingPlanner<X>> for MutatingHooks<L> {
+        fn writes_suppressed(&mut self) -> super::SuppressionState {
+            if self.lock_lost {
+                return super::SuppressionState::StillLost;
+            }
+            if self.lock.poll_lost() {
+                self.lock_lost = true;
+                super::SuppressionState::NewlyLost
+            } else {
+                super::SuppressionState::NotSuppressed
+            }
+        }
+
+        fn startup_extra_log(&self, configuration: &Configuration) -> Option<LogEvent> {
+            Some(LogEvent::BaselineCaptureReference {
+                baseline_profile_name: configuration.baseline_profile_name().to_owned(),
+            })
+        }
+
+        fn on_stop<W: Write>(
+            &mut self,
+            planner: &mut MutatingPlanner<X>,
+            epoch: SampleEpoch,
+            context: &TraceContext,
+            last_timestamp: u64,
+            current_profile_name: Option<&str>,
+            sink: &mut W,
+        ) -> Result<StopAction, DaemonError> {
+            if self.lock_lost {
+                return Ok(StopAction::LockLostSuppressed);
+            }
+            let configuration = planner.configuration().clone();
+            if configuration.stop_behavior() != Some(crate::config::StopBehavior::Baseline) {
+                return Ok(StopAction::NotConfigured);
+            }
+            let baseline_name = configuration.baseline_profile_name().to_owned();
+            // Synthetic: this decision only drives `MutatingPlanner::plan`'s
+            // executor call. `next_state`/`reason` are never logged or
+            // recorded for it -- only the resulting `ProposedAction`/
+            // `CompletedAction` (built from the real `ExecutorOutcome`) and
+            // `LogEvent::GracefulShutdown` describe this stop-time action.
+            let synthetic_decision = Decision {
+                next_state: PolicyState::initial(),
+                disposition: WriteDisposition::DesiredProfile(baseline_name.clone()),
+                reason: Reason::RemainingResponsive,
+            };
+            let (taken_action, outcome) = planner.plan(&synthetic_decision, epoch, false);
+            let Some(profile_name) = planned_action_profile_name(&taken_action) else {
+                return Ok(StopAction::NoActionTaken);
+            };
+            // `MutatingPlanner::plan` (see its own doc comment and match
+            // arms in `crate::action::mutating`) has exactly two return
+            // shapes: `(PlannedAction::NoAction, None)` or
+            // `(PlannedAction::ApplyProfile { .. }, Some(outcome))` -- there
+            // is no third shape pairing `ApplyProfile` with `None`. Having
+            // already matched `taken_action` to a named profile above,
+            // `outcome` is therefore always `Some` here; treating it as
+            // independently optional was a proven-unreachable defensive
+            // branch (Phase 4 Slice 4.7 addendum, 2026-07-19), deleted
+            // outright rather than carrying a mutation-testing exclusion for
+            // it -- mirroring Slice 4.3's `exact_millidegrees_per_second`
+            // precedent of removing a guard once proven equivalent/dead
+            // rather than documenting around it.
+            let outcome = outcome.expect(
+                "MutatingPlanner::plan only pairs PlannedAction::ApplyProfile with Some(outcome)",
+            );
+            let previous = previous_endpoints_guess(&configuration, current_profile_name);
+            if let Some(record) = action::trace_action_for_profile(
+                context.clone(),
+                last_timestamp,
+                &configuration,
+                profile_name,
+                previous,
+            ) {
+                write_record(
+                    sink,
+                    context,
+                    last_timestamp,
+                    &TraceRecord::ProposedAction(record),
+                )?;
+            }
+            if let Some(diff) = executor_outcome_diff(&outcome) {
+                let record = action::trace_action_from_diff(context.clone(), last_timestamp, diff);
+                write_record(
+                    sink,
+                    context,
+                    last_timestamp,
+                    &TraceRecord::CompletedAction(record),
+                )?;
+            }
+            Ok(StopAction::Executed(readback_outcome_log(&outcome)))
+        }
+    }
+
+    /// Runs the mutating-mode foreground runtime. Acquires `lock` once,
+    /// before any loop iteration or write of any kind; on failure, returns
+    /// [`DaemonError::LockAcquire`] immediately (no trace or log write at
+    /// all). `lock` is owned (not borrowed) so it is held for exactly this
+    /// function's lifetime and dropped -- releasing it -- on every return
+    /// path, including an early error return.
+    ///
+    /// This function does not modify `crate::transaction` and does not
+    /// weaken its own per-apply lock acquisition; the real
+    /// daemon-lock/transaction-lock interaction is Slice 4.9's own recorded
+    /// design task (see this module's parent doc comment).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DaemonError::LockAcquire`] when the lock cannot be
+    /// acquired at startup, or [`DaemonError`] for a scheduling failure, a
+    /// hard telemetry source failure, or a trace conversion/encode/sink
+    /// failure during the loop -- see [`DaemonError`]'s own variant docs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_daemon<X: ActionExecutor, L: MutationLock>(
+        context: TraceContext,
+        planner: &mut MutatingPlanner<X>,
+        policy_profile: &ProfilePolicy,
+        mut lock: L,
+        telemetry: &mut impl TelemetrySource,
+        clock: &mut impl ScheduleClock,
+        sleeper: &mut impl Sleeper,
+        cancellation: &mut impl Cancellation,
+        signals: &mut impl SignalSource,
+        reload_reader: &mut impl ConfigReloadReader,
+        log: &mut impl LogSink,
+        sink: &mut impl Write,
+    ) -> Result<DaemonOutcome, DaemonError> {
+        lock.acquire().map_err(DaemonError::LockAcquire)?;
+        let mut hooks = MutatingHooks {
+            lock,
+            lock_lost: false,
+        };
+        run_loop(
+            context,
+            planner,
+            policy_profile,
+            &mut hooks,
+            telemetry,
+            clock,
+            sleeper,
+            cancellation,
+            signals,
+            reload_reader,
+            log,
+            sink,
+        )
+        // `hooks` (and the `lock` it owns) drops here on every return path.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::mutating::{
+        ExecutorOutcome, FakeActionExecutor, MutatingPlanner, RefusalCategory, RefusalKind,
+    };
+    use crate::action::observe::ObservePlanner;
+    use crate::cpu::parse_proc_stat;
+    use crate::host::{ReadFailure, ReadFailureKind, RootedFileReader};
+    use crate::hwmon::{HwmonSample, discover_cros_ec, read_sample};
+    use crate::platform::direct_apu_profile_policy;
+    use crate::replay::NullDecisionConsumer;
+    use crate::sampler::{EpochValue, PowerState, RawObservation, convert_observation};
+    use crate::thermal::{Celsius, SensorIndex};
+    use crate::trace::{
+        ConfigurationDigest, TraceCpuUtilization, TracePlatformFingerprint, TraceValidity,
+    };
+    use std::cell::RefCell;
+    use std::collections::{BTreeMap, VecDeque};
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+
+    // ---- Configuration / context fixtures --------------------------------
+
+    fn config_source(stop_behavior: Option<&str>) -> String {
+        let stop = stop_behavior
+            .map(|value| format!("stop_behavior = \"{value}\"\n"))
+            .unwrap_or_default();
+        format!(
+            "version = 1\n\
+             baseline_profile = \"responsive\"\n\
+             {stop}\
+             \n\
+             [profiles.responsive.apu]\n\
+             fan_off_c = 55\n\
+             fan_max_c = 85\n\
+             \n\
+             [profiles.boost.apu]\n\
+             fan_off_c = 50\n\
+             fan_max_c = 80\n\
+             \n\
+             [policy]\n\
+             sample_interval_ms = 1000\n\
+             enter_cpu_percent = 20.0\n\
+             enter_apu_rise_c_per_second = 4.0\n\
+             minimum_boost_seconds = 5\n\
+             exit_cpu_percent = 10.0\n\
+             exit_apu_below_c = 65\n\
+             exit_valid_samples = 3\n\
+             recovery_valid_samples = 2\n\
+             boost_profile = \"boost\"\n"
+        )
+    }
+
+    fn policy() -> crate::platform::ProfilePolicy {
+        direct_apu_profile_policy()
+    }
+
+    fn configuration(stop_behavior: Option<&str>) -> Configuration {
+        let document = crate::config::parse(&config_source(stop_behavior)).expect("valid syntax");
+        crate::config::validate(&document, &policy()).expect("valid semantics")
+    }
+
+    /// A second, still-valid configuration whose digest differs from
+    /// [`configuration`]'s (a different `enter_cpu_percent` threshold).
+    fn reloaded_config_source(stop_behavior: Option<&str>) -> String {
+        config_source(stop_behavior).replace("enter_cpu_percent = 20.0", "enter_cpu_percent = 25.0")
+    }
+
+    fn invalid_syntax_source() -> &'static str {
+        "version = 1\nbaseline_profile = \"responsive\"\n[profiles.responsive.apu\n"
+    }
+
+    /// Valid syntax, but fails semantic validation: `exit_cpu_percent` is not
+    /// strictly below `enter_cpu_percent` (design §15's invariant).
+    fn invalid_semantic_source() -> String {
+        config_source(None).replace("exit_cpu_percent = 10.0", "exit_cpu_percent = 20.0")
+    }
+
+    /// Fully valid syntax and semantics on its own (`[policy]` is optional
+    /// at whole-item granularity, per `crate::config`'s Slice 4.1 design --
+    /// see its own `policy_absent_configuration_has_no_policy_or_stop_behavior`
+    /// test), but rejected by `TickPlanner::reload` (both planners require a
+    /// `[policy]` table): this is the third, distinct reload-failure branch
+    /// -- `crate::config::parse`/`validate` succeed, but
+    /// `ObservePlanner::reload`/`MutatingPlanner::reload` themselves refuse
+    /// it -- separate from a parse or semantic-validation failure.
+    fn config_source_without_policy() -> String {
+        "version = 1\n\
+         baseline_profile = \"responsive\"\n\
+         \n\
+         [profiles.responsive.apu]\n\
+         fan_off_c = 55\n\
+         fan_max_c = 85\n"
+            .to_owned()
+    }
+
+    fn platform_fingerprint() -> TracePlatformFingerprint {
+        TracePlatformFingerprint {
+            sys_vendor: "Framework".into(),
+            product_name: "Laptop 13 (AMD Ryzen 7040Series)".into(),
+            product_version: "A7".into(),
+            board_vendor: "Framework".into(),
+            board_name: "FRANMDCP07".into(),
+            board_version: "A7".into(),
+            bios_vendor: "INSYDE Corp.".into(),
+            bios_version: "03.20".into(),
+            ec_build: "e0a4f2".into(),
+            ec_board_version: 10,
+        }
+    }
+
+    fn context_for(configuration: &Configuration) -> TraceContext {
+        TraceContext {
+            platform: platform_fingerprint(),
+            configuration_digest: ConfigurationDigest::from_configuration(configuration),
+        }
+    }
+
+    // ---- TelemetrySample fixtures (RawObservation -> convert_observation,
+    // mirroring src/policy.rs's own established test fixture pattern) ------
+
+    #[derive(Clone)]
+    struct FakeReader {
+        files: BTreeMap<PathBuf, String>,
+    }
+    impl FakeReader {
+        fn with_files<const N: usize>(files: [(&str, &str); N]) -> Self {
+            Self {
+                files: files
+                    .into_iter()
+                    .map(|(path, value)| (PathBuf::from(path), value.into()))
+                    .collect(),
+            }
+        }
+    }
+    impl RootedFileReader for FakeReader {
+        fn read_text(&self, path: &Path) -> Result<String, ReadFailure> {
+            self.files.get(path).cloned().ok_or(ReadFailure {
+                path: path.to_owned(),
+                kind: ReadFailureKind::Missing,
+            })
+        }
+        fn list_names(&self, path: &Path) -> Result<Vec<String>, ReadFailure> {
+            let mut names = self
+                .files
+                .keys()
+                .filter_map(|file| file.strip_prefix(path).ok())
+                .filter_map(|remainder| remainder.components().next())
+                .filter_map(|component| component.as_os_str().to_str())
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            names.sort();
+            names.dedup();
+            Ok(names)
+        }
+    }
+    fn hwmon_sample(epoch: SampleEpoch, apu: &str) -> HwmonSample {
+        let reader = FakeReader::with_files([
+            ("hwmon9/name", "cros_ec\n"),
+            ("hwmon9/temp1_label", "local_f75303@4d\n"),
+            ("hwmon9/temp2_label", "cpu_f75303@4d\n"),
+            ("hwmon9/temp3_label", "ddr_f75303@4d\n"),
+            ("hwmon9/temp4_label", "cpu@4c\n"),
+            ("hwmon9/temp1_input", "40000\n"),
+            ("hwmon9/temp2_input", "50000\n"),
+            ("hwmon9/temp3_input", "51000\n"),
+            ("hwmon9/temp4_input", apu),
+            ("hwmon9/fan1_input", "2100\n"),
+            ("hwmon9/fan1_target", "3000\n"),
+        ]);
+        let device = discover_cros_ec(&reader).expect("device");
+        read_sample(&reader, &device, epoch).expect("sample")
+    }
+    fn cpu_snapshot(user: u64, idle: u64) -> crate::cpu::CpuSnapshot {
+        parse_proc_stat(format!("cpu {user} 0 0 {idle}\ncpu0 {user} 0 0 {idle}\n").as_bytes())
+            .expect("valid /proc/stat text")
+    }
+    fn raw_observation(
+        epoch: u64,
+        seconds: u64,
+        apu_millicelsius: &str,
+        cpu: crate::cpu::CpuSnapshot,
+    ) -> RawObservation {
+        let epoch = SampleEpoch::new(epoch);
+        RawObservation {
+            epoch,
+            sampled_at: MonotonicTime::new(Duration::from_secs(seconds)),
+            hwmon: EpochValue {
+                epoch,
+                value: Ok(hwmon_sample(epoch, apu_millicelsius)),
+            },
+            cpu: EpochValue {
+                epoch,
+                value: Ok(cpu),
+            },
+            power: EpochValue {
+                epoch,
+                value: Ok(PowerState::on_ac_with_battery()),
+            },
+        }
+    }
+
+    /// A fresh, fully valid `TelemetrySample` at the given epoch/second,
+    /// independent of any prior sample (no APU-rise pairing).
+    fn valid_sample(epoch: u64, seconds: u64) -> TelemetrySample {
+        convert_observation(
+            raw_observation(epoch, seconds, "60000\n", cpu_snapshot(1_000, 500)),
+            None,
+        )
+        .sample
+    }
+
+    /// A high-load valid sample paired against `previous`, engineered to
+    /// trigger `Responsive` -> `Boost` entry (40% aggregate CPU utilization,
+    /// well above the fixture policy's 20% threshold).
+    fn boost_triggering_sample(
+        epoch: u64,
+        seconds: u64,
+        previous: &TelemetrySample,
+    ) -> TelemetrySample {
+        convert_observation(
+            raw_observation(epoch, seconds, "60000\n", cpu_snapshot(1_400, 1_100)),
+            Some(previous),
+        )
+        .sample
+    }
+
+    fn invalid_sample(epoch: u64) -> TelemetrySample {
+        let mut raw = raw_observation(epoch, epoch, "60000\n", cpu_snapshot(1_000, 500));
+        raw.hwmon.epoch = SampleEpoch::new(9_999);
+        raw.cpu.epoch = SampleEpoch::new(9_999);
+        raw.power.epoch = SampleEpoch::new(9_999);
+        convert_observation(raw, None).sample
+    }
+
+    // ---- Seam fakes --------------------------------------------------
+
+    fn time(seconds: u64) -> MonotonicTime {
+        MonotonicTime::new(Duration::from_secs(seconds))
+    }
+
+    type OrderLog = Rc<RefCell<Vec<String>>>;
+
+    struct FakeTelemetrySource {
+        results: VecDeque<Result<TelemetrySample, TelemetrySourceError>>,
+        epochs: Vec<SampleEpoch>,
+        order: Option<OrderLog>,
+    }
+    impl FakeTelemetrySource {
+        fn new(
+            results: impl IntoIterator<Item = Result<TelemetrySample, TelemetrySourceError>>,
+        ) -> Self {
+            Self {
+                results: results.into_iter().collect(),
+                epochs: Vec::new(),
+                order: None,
+            }
+        }
+        fn with_order(mut self, order: OrderLog) -> Self {
+            self.order = Some(order);
+            self
+        }
+    }
+    impl TelemetrySource for FakeTelemetrySource {
+        fn sample(&mut self, epoch: SampleEpoch) -> Result<TelemetrySample, TelemetrySourceError> {
+            self.epochs.push(epoch);
+            if let Some(order) = &self.order {
+                order.borrow_mut().push("sample".to_owned());
+            }
+            self.results
+                .pop_front()
+                .expect("telemetry source exhausted")
+        }
+    }
+
+    struct FakeScheduleClock {
+        values: VecDeque<Result<MonotonicTime, ScheduleError>>,
+        order: Option<OrderLog>,
+    }
+    impl FakeScheduleClock {
+        fn new(values: impl IntoIterator<Item = u64>) -> Self {
+            Self {
+                values: values.into_iter().map(|value| Ok(time(value))).collect(),
+                order: None,
+            }
+        }
+        fn with_order(mut self, order: OrderLog) -> Self {
+            self.order = Some(order);
+            self
+        }
+    }
+    impl ScheduleClock for FakeScheduleClock {
+        fn now(&mut self) -> Result<MonotonicTime, ScheduleError> {
+            if let Some(order) = &self.order {
+                order.borrow_mut().push("clock_now".to_owned());
+            }
+            self.values.pop_front().expect("clock exhausted")
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeSleeper {
+        outcomes: VecDeque<Result<SleepOutcome, ScheduleError>>,
+        deadlines: Vec<MonotonicTime>,
+        order: Option<OrderLog>,
+    }
+    impl FakeSleeper {
+        fn with_order(mut self, order: OrderLog) -> Self {
+            self.order = Some(order);
+            self
+        }
+    }
+    impl Sleeper for FakeSleeper {
+        fn sleep_until(&mut self, deadline: MonotonicTime) -> Result<SleepOutcome, ScheduleError> {
+            self.deadlines.push(deadline);
+            if let Some(order) = &self.order {
+                order.borrow_mut().push("sleep".to_owned());
+            }
+            self.outcomes.pop_front().unwrap_or(Ok(SleepOutcome::Slept))
+        }
+    }
+
+    struct FakeCancellation {
+        values: VecDeque<bool>,
+        order: Option<OrderLog>,
+    }
+    impl FakeCancellation {
+        fn new(values: impl IntoIterator<Item = bool>) -> Self {
+            Self {
+                values: values.into_iter().collect(),
+                order: None,
+            }
+        }
+        fn with_order(mut self, order: OrderLog) -> Self {
+            self.order = Some(order);
+            self
+        }
+    }
+    impl Cancellation for FakeCancellation {
+        fn is_cancelled(&mut self) -> bool {
+            if let Some(order) = &self.order {
+                order.borrow_mut().push("cancel_check".to_owned());
+            }
+            self.values.pop_front().unwrap_or(false)
+        }
+    }
+
+    struct FakeSignalSource {
+        values: VecDeque<Option<Signal>>,
+        order: Option<OrderLog>,
+    }
+    impl FakeSignalSource {
+        fn new(values: impl IntoIterator<Item = Option<Signal>>) -> Self {
+            Self {
+                values: values.into_iter().collect(),
+                order: None,
+            }
+        }
+        fn with_order(mut self, order: OrderLog) -> Self {
+            self.order = Some(order);
+            self
+        }
+    }
+    impl SignalSource for FakeSignalSource {
+        fn poll(&mut self) -> Option<Signal> {
+            if let Some(order) = &self.order {
+                order.borrow_mut().push("signal_poll".to_owned());
+            }
+            self.values.pop_front().unwrap_or(None)
+        }
+    }
+
+    struct FakeConfigReloadReader {
+        values: VecDeque<io::Result<String>>,
+    }
+    impl FakeConfigReloadReader {
+        fn new(values: impl IntoIterator<Item = io::Result<String>>) -> Self {
+            Self {
+                values: values.into_iter().collect(),
+            }
+        }
+    }
+    impl ConfigReloadReader for FakeConfigReloadReader {
+        fn read(&mut self) -> io::Result<String> {
+            self.values.pop_front().expect("reload reader exhausted")
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingLogSink {
+        events: Vec<LogEvent>,
+        order: Option<OrderLog>,
+    }
+    impl RecordingLogSink {
+        fn with_order(order: OrderLog) -> Self {
+            Self {
+                events: Vec::new(),
+                order: Some(order),
+            }
+        }
+    }
+    impl LogSink for RecordingLogSink {
+        fn log(&mut self, event: LogEvent) {
+            if let Some(order) = &self.order {
+                order
+                    .borrow_mut()
+                    .push(format!("log:{}", log_event_tag(&event)));
+            }
+            self.events.push(event);
+        }
+    }
+
+    fn log_event_tag(event: &LogEvent) -> &'static str {
+        match event {
+            LogEvent::PlatformVerified { .. } => "PlatformVerified",
+            LogEvent::BaselineCaptureReference { .. } => "BaselineCaptureReference",
+            LogEvent::ThermalConfiguration { .. } => "ThermalConfiguration",
+            LogEvent::ProfileTransition(_) => "ProfileTransition",
+            LogEvent::ReadbackVerification { .. } => "ReadbackVerification",
+            LogEvent::Degraded { .. } => "Degraded",
+            LogEvent::Recovered => "Recovered",
+            LogEvent::ConfigurationReloadSucceeded { .. } => "ConfigurationReloadSucceeded",
+            LogEvent::ConfigurationReloadFailed { .. } => "ConfigurationReloadFailed",
+            LogEvent::MutationLockLost => "MutationLockLost",
+            LogEvent::GracefulShutdown { .. } => "GracefulShutdown",
+        }
+    }
+
+    /// Tracks whether it was dropped through a shared flag, proving RAII
+    /// release of the mutation lock at the end of [`mutating::run_daemon`].
+    struct FakeMutationLock {
+        acquire_result: Option<Result<(), crate::lock::LockError>>,
+        lost: VecDeque<bool>,
+        dropped: Rc<RefCell<bool>>,
+    }
+    impl FakeMutationLock {
+        fn acquires_ok(dropped: Rc<RefCell<bool>>) -> Self {
+            Self {
+                acquire_result: Some(Ok(())),
+                lost: VecDeque::new(),
+                dropped,
+            }
+        }
+        fn fails_to_acquire(error: crate::lock::LockError, dropped: Rc<RefCell<bool>>) -> Self {
+            Self {
+                acquire_result: Some(Err(error)),
+                lost: VecDeque::new(),
+                dropped,
+            }
+        }
+        fn with_loss(mut self, values: impl IntoIterator<Item = bool>) -> Self {
+            self.lost = values.into_iter().collect();
+            self
+        }
+    }
+    impl MutationLock for FakeMutationLock {
+        fn acquire(&mut self) -> Result<(), crate::lock::LockError> {
+            self.acquire_result.take().expect("acquire called once")
+        }
+        fn poll_lost(&mut self) -> bool {
+            self.lost.pop_front().unwrap_or(false)
+        }
+    }
+    impl Drop for FakeMutationLock {
+        fn drop(&mut self) {
+            *self.dropped.borrow_mut() = true;
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Vec<TraceRecord> {
+        crate::trace::decode_json_lines(std::str::from_utf8(bytes).expect("utf8 trace"))
+            .expect("well-formed trace")
+    }
+
+    // ---- observe mode --------------------------------------------------
+
+    #[test]
+    fn observe_start_emits_metadata_and_platform_verified_exactly_once() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([0, 1]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false, false, false, true]);
+        let mut signals = FakeSignalSource::new([None]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+
+        let outcome = observe::run_daemon(
+            context.clone(),
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+
+        let records = decode(&sink);
+        assert_eq!(records[0], TraceRecord::Metadata(context.clone()));
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| matches!(r, TraceRecord::Metadata(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            log.events
+                .iter()
+                .filter(|e| matches!(e, LogEvent::PlatformVerified { .. }))
+                .count(),
+            1
+        );
+        assert!(matches!(
+            log.events.first(),
+            Some(LogEvent::PlatformVerified { .. })
+        ));
+    }
+
+    #[test]
+    fn observe_loop_order_is_exact_across_two_ticks_then_terminate() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let order: OrderLog = Rc::new(RefCell::new(Vec::new()));
+        let first = valid_sample(0, 0);
+        let second = valid_sample(1, 1);
+        let mut telemetry =
+            FakeTelemetrySource::new([Ok(first), Ok(second)]).with_order(order.clone());
+        let mut clock = FakeScheduleClock::new([0, 1, 2]).with_order(order.clone());
+        let mut sleeper = FakeSleeper::default().with_order(order.clone());
+        let mut cancellation =
+            FakeCancellation::new([false, false, false, false, false, false, false])
+                .with_order(order.clone());
+        let mut signals =
+            FakeSignalSource::new([None, None, Some(Signal::Terminate)]).with_order(order.clone());
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::with_order(order.clone());
+        let mut sink = Vec::new();
+
+        let outcome = observe::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Terminated));
+
+        let sequence = order.borrow().clone();
+        assert_eq!(
+            sequence,
+            vec![
+                "log:PlatformVerified".to_owned(),
+                "clock_now".to_owned(),
+                "cancel_check".to_owned(),
+                "signal_poll".to_owned(),
+                "sample".to_owned(),
+                "cancel_check".to_owned(),
+                "log:ProfileTransition".to_owned(),
+                "log:ThermalConfiguration".to_owned(),
+                "clock_now".to_owned(),
+                "cancel_check".to_owned(),
+                "sleep".to_owned(),
+                "cancel_check".to_owned(),
+                "signal_poll".to_owned(),
+                "sample".to_owned(),
+                "cancel_check".to_owned(),
+                "log:ProfileTransition".to_owned(),
+                "clock_now".to_owned(),
+                "cancel_check".to_owned(),
+                "sleep".to_owned(),
+                "cancel_check".to_owned(),
+                "signal_poll".to_owned(),
+                "log:GracefulShutdown".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn observe_delayed_sampling_uses_fixed_deadlines_and_skips_missed_intervals() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([0, 2]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false, false, false, true]);
+        let mut signals = FakeSignalSource::new([None]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = observe::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        assert_eq!(sleeper.deadlines, vec![time(3)]);
+    }
+
+    #[test]
+    fn observe_clock_backwards_and_overflow_are_structured_schedule_errors() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([2, 1]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false, false]);
+        let mut signals = FakeSignalSource::new([None]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = observe::run_daemon(
+            context.clone(),
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(
+            outcome,
+            Err(DaemonError::Schedule(ScheduleError::ClockBackwards))
+        );
+
+        let mut planner2 = ObservePlanner::new(&config).unwrap();
+        let mut telemetry2 = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock2 = FakeScheduleClock {
+            values: [
+                Ok(MonotonicTime::new(Duration::MAX)),
+                Ok(MonotonicTime::new(Duration::MAX)),
+            ]
+            .into(),
+            order: None,
+        };
+        let mut sleeper2 = FakeSleeper::default();
+        let mut cancellation2 = FakeCancellation::new([false, false]);
+        let mut signals2 = FakeSignalSource::new([None]);
+        let mut reload2 = FakeConfigReloadReader::new([]);
+        let mut log2 = RecordingLogSink::default();
+        let mut sink2 = Vec::new();
+        let outcome2 = observe::run_daemon(
+            context,
+            &mut planner2,
+            &policy(),
+            &mut telemetry2,
+            &mut clock2,
+            &mut sleeper2,
+            &mut cancellation2,
+            &mut signals2,
+            &mut reload2,
+            &mut log2,
+            &mut sink2,
+        );
+        assert_eq!(
+            outcome2,
+            Err(DaemonError::Schedule(ScheduleError::ClockOverflow))
+        );
+    }
+
+    #[test]
+    fn observe_telemetry_hard_failure_stops_with_an_error_record() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([Err(TelemetrySourceError {
+            kind: io::ErrorKind::Other,
+        })]);
+        let mut clock = FakeScheduleClock::new([0]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false]);
+        let mut signals = FakeSignalSource::new([None]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = observe::run_daemon(
+            context.clone(),
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(
+            outcome,
+            Err(DaemonError::TelemetrySource(io::ErrorKind::Other))
+        );
+        let records = decode(&sink);
+        let [TraceRecord::Metadata(_), TraceRecord::Error(error)] = records.as_slice() else {
+            panic!("expected metadata then a trailing error record: {records:?}");
+        };
+        assert_eq!(error.context, context);
+        assert_eq!(error.category, "telemetry_source");
+    }
+
+    #[test]
+    fn observe_invalid_sample_enters_degraded_and_continues_rather_than_stopping() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry =
+            FakeTelemetrySource::new([Ok(invalid_sample(0)), Ok(valid_sample(1, 1))]);
+        let mut clock = FakeScheduleClock::new([0, 1, 2]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation =
+            FakeCancellation::new([false, false, false, false, false, false, true]);
+        let mut signals = FakeSignalSource::new([None, None, None]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = observe::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        assert!(
+            log.events
+                .iter()
+                .any(|e| matches!(e, LogEvent::Degraded { .. }))
+        );
+        let records = decode(&sink);
+        assert!(matches!(records[0], TraceRecord::Metadata(_)));
+        assert!(!records.iter().any(|r| matches!(
+            r,
+            TraceRecord::ProposedAction(_) | TraceRecord::CompletedAction(_)
+        )));
+    }
+
+    #[test]
+    fn observe_cancellation_before_sampling_leaves_no_further_trace_records() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([]);
+        let mut clock = FakeScheduleClock::new([0]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([true]);
+        let mut signals = FakeSignalSource::new([]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = observe::run_daemon(
+            context.clone(),
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        assert_eq!(decode(&sink), vec![TraceRecord::Metadata(context)]);
+        assert_eq!(telemetry.epochs.len(), 0);
+    }
+
+    #[test]
+    fn observe_cancellation_after_reducing_emits_no_log_or_trace_record_for_that_tick() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([0]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false, true]);
+        let mut signals = FakeSignalSource::new([None]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = observe::run_daemon(
+            context.clone(),
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        assert_eq!(decode(&sink), vec![TraceRecord::Metadata(context)]);
+        assert!(
+            !log.events
+                .iter()
+                .any(|e| matches!(e, LogEvent::ProfileTransition(_)))
+        );
+        assert_eq!(telemetry.epochs.len(), 1);
+    }
+
+    #[test]
+    fn observe_cancellation_during_the_inter_tick_sleep_stops_cleanly() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([0, 0]);
+        let mut sleeper = FakeSleeper {
+            outcomes: [Ok(SleepOutcome::Interrupted)].into(),
+            deadlines: Vec::new(),
+            order: None,
+        };
+        let mut cancellation = FakeCancellation::new([false, false, false, true]);
+        let mut signals = FakeSignalSource::new([None]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = observe::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        assert_eq!(telemetry.epochs.len(), 1);
+    }
+
+    #[test]
+    fn observe_sighup_reload_with_unchanged_digest_succeeds_without_fresh_metadata() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([0, 1]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false, false, false, true]);
+        let mut signals = FakeSignalSource::new([Some(Signal::ReloadConfig)]);
+        let mut reload = FakeConfigReloadReader::new([Ok(config_source(None))]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = observe::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        assert!(
+            log.events
+                .iter()
+                .any(|e| matches!(e, LogEvent::ConfigurationReloadSucceeded { .. }))
+        );
+        let records = decode(&sink);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| matches!(r, TraceRecord::Metadata(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn observe_sighup_reload_with_changed_digest_emits_fresh_metadata_and_swaps_context() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let reloaded = {
+            let document =
+                crate::config::parse(&reloaded_config_source(None)).expect("valid syntax");
+            crate::config::validate(&document, &policy()).expect("valid semantics")
+        };
+        let new_context = context_for(&reloaded);
+        assert_ne!(
+            context.configuration_digest,
+            new_context.configuration_digest
+        );
+
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([0, 1]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false, false, false, true]);
+        let mut signals = FakeSignalSource::new([Some(Signal::ReloadConfig)]);
+        let mut reload = FakeConfigReloadReader::new([Ok(reloaded_config_source(None))]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = observe::run_daemon(
+            context.clone(),
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        let records = decode(&sink);
+        let metadata: Vec<_> = records
+            .iter()
+            .filter_map(|record| match record {
+                TraceRecord::Metadata(context) => Some(context.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(metadata, vec![context, new_context.clone()]);
+        match &records[2] {
+            TraceRecord::Sample(sample) => assert_eq!(sample.context, new_context),
+            other => panic!("expected a sample record after the fresh metadata: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn observe_sighup_reload_failure_keeps_prior_configuration_and_records_a_structured_error() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([0, 1]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false, false, false, true]);
+        let mut signals = FakeSignalSource::new([Some(Signal::ReloadConfig)]);
+        let mut reload = FakeConfigReloadReader::new([Ok(invalid_syntax_source().to_owned())]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = observe::run_daemon(
+            context.clone(),
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        assert!(
+            log.events
+                .iter()
+                .any(|e| matches!(e, LogEvent::ConfigurationReloadFailed { .. }))
+        );
+        assert_eq!(*planner.configuration(), config);
+        let records = decode(&sink);
+        assert!(matches!(records[1], TraceRecord::Error(_)));
+
+        let mut planner2 = ObservePlanner::new(&config).unwrap();
+        let mut telemetry2 = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock2 = FakeScheduleClock::new([0, 1]);
+        let mut sleeper2 = FakeSleeper::default();
+        let mut cancellation2 = FakeCancellation::new([false, false, false, true]);
+        let mut signals2 = FakeSignalSource::new([Some(Signal::ReloadConfig)]);
+        let mut reload2 = FakeConfigReloadReader::new([Ok(invalid_semantic_source())]);
+        let mut log2 = RecordingLogSink::default();
+        let mut sink2 = Vec::new();
+        let outcome2 = observe::run_daemon(
+            context,
+            &mut planner2,
+            &policy(),
+            &mut telemetry2,
+            &mut clock2,
+            &mut sleeper2,
+            &mut cancellation2,
+            &mut signals2,
+            &mut reload2,
+            &mut log2,
+            &mut sink2,
+        );
+        assert_eq!(outcome2, Ok(DaemonOutcome::Cancelled));
+        assert!(
+            log2.events
+                .iter()
+                .any(|e| matches!(e, LogEvent::ConfigurationReloadFailed { .. }))
+        );
+        assert_eq!(*planner2.configuration(), config);
+    }
+
+    #[test]
+    fn observe_sighup_reload_resets_planner_proposal_state_so_the_same_profile_is_reproposed() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry =
+            FakeTelemetrySource::new([Ok(valid_sample(0, 0)), Ok(valid_sample(1, 1))]);
+        let mut clock = FakeScheduleClock::new([0, 1, 2]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation =
+            FakeCancellation::new([false, false, false, false, false, false, true]);
+        let mut signals = FakeSignalSource::new([None, Some(Signal::ReloadConfig)]);
+        let mut reload = FakeConfigReloadReader::new([Ok(config_source(None))]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = observe::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        let proposals = log
+            .events
+            .iter()
+            .filter(|event| matches!(event, LogEvent::ThermalConfiguration { .. }))
+            .count();
+        assert_eq!(
+            proposals, 2,
+            "reload must reset tracked proposal state so the unchanged profile is proposed again"
+        );
+    }
+
+    #[test]
+    fn observe_recorded_trace_is_replay_valid_for_a_scripted_sequence() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let first = valid_sample(0, 0);
+        let boosting = boost_triggering_sample(1, 1, &first);
+        let mut telemetry = FakeTelemetrySource::new([Ok(first), Ok(boosting)]);
+        let mut clock = FakeScheduleClock::new([0, 1, 2]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation =
+            FakeCancellation::new([false, false, false, false, false, false, true]);
+        let mut signals = FakeSignalSource::new([None, None, None]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = observe::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        let records = decode(&sink);
+        let mut consumer = NullDecisionConsumer;
+        let replayed = crate::replay::replay_records(&records, &mut consumer, false)
+            .expect("replay-valid trace");
+        assert_eq!(replayed.records.len(), records.len());
+    }
+
+    #[test]
+    fn observe_sink_write_failure_is_reported_and_never_silently_dropped() {
+        struct FailingWriter(usize);
+        impl Write for FailingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(io::Error::from(io::ErrorKind::Other));
+                }
+                self.0 -= 1;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([0]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false, false]);
+        let mut signals = FakeSignalSource::new([None]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        // The metadata line is allowed to succeed; nothing after it is.
+        let mut sink = FailingWriter(1);
+        let outcome = observe::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Err(DaemonError::Sink(io::ErrorKind::Other)));
+    }
+
+    // ---- mutating mode --------------------------------------------------
+
+    fn kelvin_c(value: i32) -> Kelvin {
+        Kelvin::from(Celsius::new(value).expect("fixture value is valid"))
+    }
+
+    fn diff(sensor: u32, previous: (i32, i32), candidate: (i32, i32)) -> CandidateDiff {
+        let sensor = SensorIndex::new(sensor).expect("fixture sensor");
+        let safety = crate::ec::protocol::ThermalSafetyThresholds::new(
+            [kelvin_c(96), kelvin_c(101), kelvin_c(105)],
+            [kelvin_c(90), kelvin_c(95), kelvin_c(100)],
+        )
+        .expect("fixture safety thresholds are valid");
+        let original = crate::ec::protocol::ThermalConfig::new(
+            safety,
+            kelvin_c(previous.0),
+            kelvin_c(previous.1),
+        )
+        .expect("fixture original config is valid");
+        let candidate = crate::ec::protocol::ThermalConfig::new(
+            safety,
+            kelvin_c(candidate.0),
+            kelvin_c(candidate.1),
+        )
+        .expect("fixture candidate config is valid");
+        CandidateDiff::for_restore(sensor, original, candidate)
+    }
+
+    #[test]
+    fn mutating_lock_acquire_failure_is_a_structured_startup_refusal_with_no_writes() {
+        let config = configuration(Some("baseline"));
+        let context = context_for(&config);
+        let mut planner = MutatingPlanner::new(&config, FakeActionExecutor::new()).unwrap();
+        let dropped = Rc::new(RefCell::new(false));
+        let lock = FakeMutationLock::fails_to_acquire(
+            crate::lock::LockError::Contended {
+                holder_pid: Some(42),
+            },
+            dropped.clone(),
+        );
+        let mut telemetry = FakeTelemetrySource::new([]);
+        let mut clock = FakeScheduleClock::new([]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([]);
+        let mut signals = FakeSignalSource::new([]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = mutating::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            lock,
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert!(matches!(outcome, Err(DaemonError::LockAcquire(_))));
+        assert!(sink.is_empty());
+        assert!(log.events.is_empty());
+        assert_eq!(telemetry.epochs.len(), 0);
+        assert!(
+            *dropped.borrow(),
+            "lock must be released (RAII) even when acquisition itself failed"
+        );
+    }
+
+    #[test]
+    fn mutating_start_acquires_lock_logs_baseline_reference_and_releases_lock_on_return() {
+        let config = configuration(Some("baseline"));
+        let context = context_for(&config);
+        let mut executor = FakeActionExecutor::new();
+        executor.queue(ExecutorOutcome::Applied(diff(3, (55, 85), (55, 85))));
+        let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+        let dropped = Rc::new(RefCell::new(false));
+        let lock = FakeMutationLock::acquires_ok(dropped.clone());
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([0, 1]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false, false, false, true]);
+        let mut signals = FakeSignalSource::new([None]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = mutating::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            lock,
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        assert!(matches!(
+            log.events.first(),
+            Some(LogEvent::PlatformVerified { .. })
+        ));
+        match log.events.get(1) {
+            Some(LogEvent::BaselineCaptureReference {
+                baseline_profile_name,
+            }) => {
+                assert_eq!(baseline_profile_name.as_str(), "responsive");
+            }
+            other => panic!("expected BaselineCaptureReference second: {other:?}"),
+        }
+        assert!(log.events.iter().any(|event| matches!(
+            event,
+            LogEvent::ReadbackVerification {
+                outcome: ReadbackOutcomeLog::Applied,
+                ..
+            }
+        )));
+        assert!(
+            *dropped.borrow(),
+            "lock must be released after the loop ends"
+        );
+        let records = decode(&sink);
+        assert!(
+            records
+                .iter()
+                .any(|record| matches!(record, TraceRecord::CompletedAction(_)))
+        );
+    }
+
+    /// Action/executor errors (design §14/`crate::action`'s own refusal
+    /// taxonomy): the planner already returns the typed outcome; this
+    /// runtime only logs+records it and keeps looping (4.6's suppression
+    /// rules govern whether/when a retry happens, unchanged here).
+    #[test]
+    fn mutating_readback_verification_reflects_refused_and_ambiguous_executor_outcomes() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut executor = FakeActionExecutor::new();
+        executor.queue(ExecutorOutcome::Refused(RefusalKind {
+            category: RefusalCategory::Transient,
+            detail: "candidate rejected".to_owned(),
+        }));
+        executor.queue(ExecutorOutcome::Ambiguous("readback failed".to_owned()));
+        let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+        let dropped = Rc::new(RefCell::new(false));
+        let lock = FakeMutationLock::acquires_ok(dropped);
+        let first = valid_sample(0, 0);
+        let boosting = boost_triggering_sample(1, 1, &first);
+        let mut telemetry = FakeTelemetrySource::new([Ok(first), Ok(boosting)]);
+        let mut clock = FakeScheduleClock::new([0, 1, 2]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation =
+            FakeCancellation::new([false, false, false, false, false, false, true]);
+        let mut signals = FakeSignalSource::new([None, None, None]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = mutating::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            lock,
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        let outcomes: Vec<&ReadbackOutcomeLog> = log
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                LogEvent::ReadbackVerification { outcome, .. } => Some(outcome),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outcomes.len(), 2);
+        assert!(matches!(outcomes[0], ReadbackOutcomeLog::Refused { .. }));
+        assert!(matches!(outcomes[1], ReadbackOutcomeLog::Ambiguous { .. }));
+        // Neither a refusal nor an ambiguous outcome carries a `CandidateDiff`,
+        // so neither produces a `TraceRecord::CompletedAction` -- only the
+        // `ProposedAction` each tick's proposal still recorded.
+        let records = decode(&sink);
+        assert!(
+            !records
+                .iter()
+                .any(|record| matches!(record, TraceRecord::CompletedAction(_)))
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(record, TraceRecord::ProposedAction(_)))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn mutating_lock_loss_mid_run_suppresses_further_applies_and_continues_observing() {
+        let config = configuration(Some("baseline"));
+        let context = context_for(&config);
+        let mut executor = FakeActionExecutor::new();
+        executor.queue(ExecutorOutcome::Applied(diff(3, (55, 85), (55, 85))));
+        let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+        let dropped = Rc::new(RefCell::new(false));
+        let lock = FakeMutationLock::acquires_ok(dropped.clone()).with_loss([false, true]);
+        let first = valid_sample(0, 0);
+        let boosting = boost_triggering_sample(1, 1, &first);
+        let mut telemetry = FakeTelemetrySource::new([Ok(first), Ok(boosting)]);
+        let mut clock = FakeScheduleClock::new([0, 1, 2]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation =
+            FakeCancellation::new([false, false, false, false, false, false, true]);
+        let mut signals = FakeSignalSource::new([None, None, None]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = mutating::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            lock,
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        let readbacks = log
+            .events
+            .iter()
+            .filter(|event| matches!(event, LogEvent::ReadbackVerification { .. }))
+            .count();
+        assert_eq!(
+            readbacks, 1,
+            "only the first tick's apply should reach the executor; the second must be suppressed by lock loss"
+        );
+        assert!(
+            log.events
+                .iter()
+                .any(|event| matches!(event, LogEvent::MutationLockLost))
+        );
+        let records = decode(&sink);
+        assert!(records.iter().any(
+            |record| matches!(record, TraceRecord::Error(error) if error.category == "lock_lost")
+        ));
+    }
+
+    #[test]
+    fn mutating_stop_with_baseline_behavior_applies_the_baseline_through_the_same_planner_executor_path()
+     {
+        let config = configuration(Some("baseline"));
+        let context = context_for(&config);
+        let mut executor = FakeActionExecutor::new();
+        executor.queue(ExecutorOutcome::Applied(diff(3, (55, 85), (55, 85))));
+        executor.queue(ExecutorOutcome::Applied(diff(3, (55, 85), (50, 80))));
+        executor.queue(ExecutorOutcome::Applied(diff(3, (50, 80), (55, 85))));
+        let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+        let dropped = Rc::new(RefCell::new(false));
+        let lock = FakeMutationLock::acquires_ok(dropped.clone());
+        let first = valid_sample(0, 0);
+        let boosting = boost_triggering_sample(1, 1, &first);
+        let mut telemetry = FakeTelemetrySource::new([Ok(first), Ok(boosting)]);
+        let mut clock = FakeScheduleClock::new([0, 1, 2]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation =
+            FakeCancellation::new([false, false, false, false, false, false, false]);
+        let mut signals = FakeSignalSource::new([None, None, Some(Signal::Terminate)]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = mutating::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            lock,
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Terminated));
+        assert!(matches!(
+            log.events.last(),
+            Some(LogEvent::GracefulShutdown {
+                action: StopAction::Executed(ReadbackOutcomeLog::Applied),
+                reason: ShutdownReasonLog::Terminated,
+            })
+        ));
+        let records = decode(&sink);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(record, TraceRecord::CompletedAction(_)))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn mutating_stop_without_configured_stop_behavior_takes_no_final_action() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut executor = FakeActionExecutor::new();
+        executor.queue(ExecutorOutcome::Applied(diff(3, (55, 85), (55, 85))));
+        let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+        let dropped = Rc::new(RefCell::new(false));
+        let lock = FakeMutationLock::acquires_ok(dropped.clone());
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([0, 1]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false, false, false, false]);
+        let mut signals = FakeSignalSource::new([None, Some(Signal::Terminate)]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = mutating::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            lock,
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Terminated));
+        assert!(matches!(
+            log.events.last(),
+            Some(LogEvent::GracefulShutdown {
+                action: StopAction::NotConfigured,
+                ..
+            })
+        ));
+        let records = decode(&sink);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(record, TraceRecord::CompletedAction(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn mutating_stop_with_lock_already_lost_suppresses_the_final_apply() {
+        let config = configuration(Some("baseline"));
+        let context = context_for(&config);
+        let executor = FakeActionExecutor::new();
+        let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+        let dropped = Rc::new(RefCell::new(false));
+        let lock = FakeMutationLock::acquires_ok(dropped.clone()).with_loss([true]);
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([0, 1]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false, false, false, false]);
+        let mut signals = FakeSignalSource::new([None, Some(Signal::Terminate)]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = mutating::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            lock,
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Terminated));
+        assert!(
+            log.events
+                .iter()
+                .any(|event| matches!(event, LogEvent::MutationLockLost))
+        );
+        assert!(matches!(
+            log.events.last(),
+            Some(LogEvent::GracefulShutdown {
+                action: StopAction::LockLostSuppressed,
+                ..
+            })
+        ));
+        assert!(!decode(&sink).iter().any(|record| matches!(
+            record,
+            TraceRecord::ProposedAction(_) | TraceRecord::CompletedAction(_)
+        )));
+    }
+
+    #[test]
+    fn mutating_recorded_trace_is_replay_valid_for_a_scripted_sequence() {
+        let config = configuration(Some("baseline"));
+        let context = context_for(&config);
+        let mut executor = FakeActionExecutor::new();
+        executor.queue(ExecutorOutcome::Applied(diff(3, (55, 85), (55, 85))));
+        let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+        let dropped = Rc::new(RefCell::new(false));
+        let lock = FakeMutationLock::acquires_ok(dropped);
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([0, 1]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false, false, false, true]);
+        let mut signals = FakeSignalSource::new([None]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = mutating::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            lock,
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        let records = decode(&sink);
+        let mut consumer = NullDecisionConsumer;
+        let replayed = crate::replay::replay_records(&records, &mut consumer, false)
+            .expect("replay-valid trace");
+        assert_eq!(replayed.records.len(), records.len());
+    }
+
+    #[test]
+    fn mutating_reload_resets_confirmed_state_so_the_same_profile_is_reapplied() {
+        let config = configuration(Some("baseline"));
+        let context = context_for(&config);
+        let mut executor = FakeActionExecutor::new();
+        executor.queue(ExecutorOutcome::Applied(diff(3, (55, 85), (55, 85))));
+        executor.queue(ExecutorOutcome::Applied(diff(3, (55, 85), (55, 85))));
+        let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+        let dropped = Rc::new(RefCell::new(false));
+        let lock = FakeMutationLock::acquires_ok(dropped);
+        let mut telemetry =
+            FakeTelemetrySource::new([Ok(valid_sample(0, 0)), Ok(valid_sample(1, 1))]);
+        let mut clock = FakeScheduleClock::new([0, 1, 2]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation =
+            FakeCancellation::new([false, false, false, false, false, false, true]);
+        let mut signals = FakeSignalSource::new([None, Some(Signal::ReloadConfig)]);
+        let mut reload = FakeConfigReloadReader::new([Ok(config_source(Some("baseline")))]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = mutating::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            lock,
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        let applies = log
+            .events
+            .iter()
+            .filter(|event| matches!(event, LogEvent::ReadbackVerification { .. }))
+            .count();
+        assert_eq!(
+            applies, 2,
+            "reload must reset the confirmed profile so the executor is called again for the same profile"
+        );
+    }
+
+    /// Every [`LogEvent::ProfileTransition`] carries exactly the
+    /// [`TraceDecision`] a presentation layer can format directly with
+    /// [`crate::explain::explain_recorded_decision`], reused rather than
+    /// duplicated.
+    #[test]
+    fn profile_transition_log_event_is_directly_explainable() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([0, 1]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false, false, false, true]);
+        let mut signals = FakeSignalSource::new([None]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        observe::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        )
+        .expect("fixture run completes");
+        let transition = log
+            .events
+            .into_iter()
+            .find_map(|event| match event {
+                LogEvent::ProfileTransition(decision) => Some(decision),
+                _ => None,
+            })
+            .expect("a profile transition was logged");
+        let explanation = crate::explain::explain_recorded_decision(&transition);
+        assert_eq!(explanation.monotonic_ns, transition.monotonic_ns);
+        assert!(!explanation.to_string().is_empty());
+    }
+
+    /// [`LogEvent`]'s own shape is the proof this module's top-of-file doc
+    /// comment claims: [`TelemetrySourceError`] carries only a bounded
+    /// [`io::ErrorKind`] (never a path or raw [`io::Error`]), and a reload
+    /// failure's detail text never repeats the replacement configuration
+    /// text verbatim (bounded, typed-error-derived text only).
+    #[test]
+    fn log_events_never_carry_raw_io_errors_or_full_configuration_text() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([0, 1]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false, false, false, true]);
+        let mut signals = FakeSignalSource::new([Some(Signal::ReloadConfig)]);
+        let long_marker = "x".repeat(4096);
+        let mut reload =
+            FakeConfigReloadReader::new([Ok(format!("{long_marker}\nnot valid toml"))]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        observe::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        )
+        .expect("fixture run completes");
+        for event in &log.events {
+            if let LogEvent::ConfigurationReloadFailed { detail } = event {
+                assert!(
+                    !detail.contains(&long_marker),
+                    "reload failure detail must not echo raw replacement configuration text: {detail}"
+                );
+            }
+        }
+    }
+
+    // ---- Slice 4.7 addendum: parent-gate coverage/mutation follow-ups
+    // (2026-07-19) -----------------------------------------------------
+
+    /// Kills the missed mutant replacing [`DaemonError`]'s [`fmt::Display`]
+    /// body wholesale: every variant's exact wording, mirroring
+    /// `record.rs`'s own `RecordError`/golden-`Display`-string precedent.
+    #[test]
+    fn daemon_error_display_has_a_stable_golden_string_for_every_variant() {
+        assert_eq!(
+            DaemonError::Schedule(ScheduleError::ClockBackwards).to_string(),
+            "watch scheduler clock moved backwards"
+        );
+        assert_eq!(
+            DaemonError::TelemetrySource(io::ErrorKind::Other).to_string(),
+            "telemetry source failed: Other"
+        );
+        assert_eq!(
+            DaemonError::Conversion(TraceConversionError::TooManyIssues).to_string(),
+            "sample could not be converted for recording: TooManyIssues"
+        );
+        assert_eq!(
+            DaemonError::Sink(io::ErrorKind::Other).to_string(),
+            "trace sink write failed: Other"
+        );
+        assert_eq!(
+            DaemonError::Encode(TraceEncodeError::NonFiniteNumber).to_string(),
+            "record could not be encoded: NonFiniteNumber"
+        );
+        assert_eq!(
+            DaemonError::LockAcquire(crate::lock::LockError::Contended {
+                holder_pid: Some(42)
+            })
+            .to_string(),
+            "cannot acquire the mutation lock: the mutation lock is held by process 42"
+        );
+    }
+
+    /// Direct unit test of the private `next_epoch`/`next_deadline`
+    /// scheduling arithmetic, mirroring `record.rs`'s own
+    /// `epoch_and_clock_overflow_at_the_scheduler_boundary_stop_with_a_structured_error`
+    /// precedent for this exact duplicated arithmetic (see this module's
+    /// top-of-file doc comment on why the duplication exists). A
+    /// zero-interval `next_deadline` call can never happen through
+    /// `run_daemon` itself (the interval is hardcoded to one second), so
+    /// only a direct call can exercise it at all.
+    #[test]
+    fn next_epoch_and_next_deadline_direct_boundary_cases() {
+        assert_eq!(next_epoch(u64::MAX), Err(ScheduleError::ClockOverflow));
+        assert_eq!(next_epoch(41), Ok(42));
+
+        assert_eq!(
+            next_deadline(
+                MonotonicTime::new(Duration::MAX),
+                MonotonicTime::new(Duration::MAX),
+                Duration::from_nanos(1),
+            ),
+            Err(ScheduleError::ClockOverflow)
+        );
+        assert_eq!(
+            next_deadline(time(2), time(1), Duration::from_secs(1)),
+            Err(ScheduleError::ClockBackwards)
+        );
+        assert_eq!(
+            next_deadline(time(0), time(0), Duration::ZERO),
+            Err(ScheduleError::ClockOverflow)
+        );
+        assert_eq!(
+            next_deadline(time(0), time(0), Duration::from_secs(1)),
+            Ok(time(1))
+        );
+    }
+
+    /// The default [`ModeHooks::startup_extra_log`] (observe mode never
+    /// overrides it) must never emit [`LogEvent::BaselineCaptureReference`]
+    /// -- that log event is mutating-mode-only (see
+    /// [`mutating_start_acquires_lock_logs_baseline_reference_and_releases_lock_on_return`]
+    /// for the positive case).
+    #[test]
+    fn observe_startup_logs_only_platform_verified_never_baseline_capture_reference() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([]);
+        let mut clock = FakeScheduleClock::new([0]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([true]);
+        let mut signals = FakeSignalSource::new([]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = observe::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        assert!(
+            !log.events
+                .iter()
+                .any(|event| matches!(event, LogEvent::BaselineCaptureReference { .. }))
+        );
+        assert_eq!(
+            log.events
+                .iter()
+                .filter(|event| matches!(event, LogEvent::PlatformVerified { .. }))
+                .count(),
+            1
+        );
+    }
+
+    /// Drives a real `Responsive` -> `Degraded` -> `Responsive` recovery
+    /// sequence (one invalid sample, then `recovery_valid_samples` (2 in the
+    /// fixture policy) consecutive valid samples) through the loop and
+    /// asserts [`LogEvent::Recovered`] is logged exactly once, on the tick
+    /// the reducer actually returns [`Reason::RecoveringFromDegraded`] --
+    /// kills the missed mutant deleting that match arm.
+    #[test]
+    fn observe_degraded_then_recovering_sequence_logs_recovered_exactly_once() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([
+            Ok(invalid_sample(0)),
+            Ok(valid_sample(1, 1)),
+            Ok(valid_sample(2, 2)),
+        ]);
+        let mut clock = FakeScheduleClock::new([0, 1, 2, 3]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([
+            false, false, false, false, false, false, false, false, false, true,
+        ]);
+        let mut signals = FakeSignalSource::new([None, None, None]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = observe::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        assert_eq!(
+            log.events
+                .iter()
+                .filter(|event| matches!(event, LogEvent::Degraded { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            log.events
+                .iter()
+                .filter(|event| matches!(event, LogEvent::Recovered))
+                .count(),
+            1,
+            "exactly one Degraded->Responsive recovery must be logged: {:?}",
+            log.events
+        );
+    }
+
+    /// [`write_record`]'s `Err(EmitError::Encode(_))` arm, tested as a
+    /// direct unit call (this module's `record.rs`-style private-fn
+    /// convention) rather than driven through `run_daemon`: every field of
+    /// a genuinely `TelemetrySample`-derived `TraceSample` is already
+    /// guaranteed finite and range-checked before this runtime ever sees it
+    /// -- `crate::cpu::CpuUtilization::new` is a checked constructor
+    /// enforcing `NonFinite`/`OutOfRange` at the point every percentage is
+    /// created, and the delta arithmetic in `crate::cpu::utilization_delta`
+    /// can only ever produce a value already inside `[0, 100]` -- so
+    /// `TraceEncodeError::NonFiniteNumber`/`CpuUtilizationOutOfRange` are
+    /// genuinely unreachable through this runtime's real telemetry -> trace
+    /// pipeline (see `TraceCpuUtilization`'s `pub` fields, which is exactly
+    /// what makes this direct fixture construction possible at all).
+    #[test]
+    fn write_record_encode_failure_writes_a_trailing_error_record_and_returns_the_encode_error() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let bad_sample = TraceSample {
+            context: context.clone(),
+            monotonic_ns: 0,
+            elapsed_ns: None,
+            age_ns: 0,
+            temperatures_millicelsius: None,
+            fan_actual_rpm: None,
+            fan_target_rpm: None,
+            cpu_utilization: Some(TraceCpuUtilization {
+                aggregate_percent: Some(f64::NAN),
+                cores: Vec::new(),
+            }),
+            power: None,
+            apu_rise: None,
+            validity: TraceValidity {
+                valid: true,
+                issues: Vec::new(),
+            },
+        };
+        let mut sink = Vec::new();
+        let outcome = write_record(&mut sink, &context, 7, &TraceRecord::Sample(bad_sample));
+        assert_eq!(
+            outcome,
+            Err(DaemonError::Encode(TraceEncodeError::NonFiniteNumber))
+        );
+        let records = decode(&sink);
+        let [TraceRecord::Error(error)] = records.as_slice() else {
+            panic!("expected exactly one trailing error record: {records:?}");
+        };
+        assert_eq!(error.category, "encode");
+        assert_eq!(error.monotonic_ns, 7);
+    }
+
+    /// [`mutating::MutatingHooks::writes_suppressed`]'s `NewlyLost` arm is
+    /// already covered elsewhere; this adds the `NoOpAlreadyMatching`/
+    /// `AppliedAutomaticControlNotConfirmed` arms of
+    /// [`readback_outcome_log`]/[`executor_outcome_diff`] (`Applied` is
+    /// covered by `mutating_start_acquires_lock_logs_baseline_reference_and_releases_lock_on_return`,
+    /// `Refused`/`Ambiguous` by
+    /// `mutating_readback_verification_reflects_refused_and_ambiguous_executor_outcomes`)
+    /// -- both remaining variants still confirm the profile and still carry
+    /// a `CandidateDiff`, so both must still produce a `CompletedAction`
+    /// trace record, and the whole trace must still replay-validate.
+    #[test]
+    fn mutating_readback_verification_reflects_noop_and_automatic_control_not_confirmed_outcomes() {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut executor = FakeActionExecutor::new();
+        executor.queue(ExecutorOutcome::NoOpAlreadyMatching(diff(
+            3,
+            (55, 85),
+            (55, 85),
+        )));
+        executor.queue(ExecutorOutcome::AppliedAutomaticControlNotConfirmed(diff(
+            3,
+            (55, 85),
+            (50, 80),
+        )));
+        let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+        let dropped = Rc::new(RefCell::new(false));
+        let lock = FakeMutationLock::acquires_ok(dropped);
+        let first = valid_sample(0, 0);
+        let boosting = boost_triggering_sample(1, 1, &first);
+        let mut telemetry = FakeTelemetrySource::new([Ok(first), Ok(boosting)]);
+        let mut clock = FakeScheduleClock::new([0, 1, 2]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation =
+            FakeCancellation::new([false, false, false, false, false, false, true]);
+        let mut signals = FakeSignalSource::new([None, None, None]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = mutating::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            lock,
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        let outcomes: Vec<&ReadbackOutcomeLog> = log
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                LogEvent::ReadbackVerification { outcome, .. } => Some(outcome),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outcomes.len(), 2);
+        assert!(matches!(
+            outcomes[0],
+            ReadbackOutcomeLog::NoOpAlreadyMatching
+        ));
+        assert!(matches!(
+            outcomes[1],
+            ReadbackOutcomeLog::AppliedAutomaticControlNotConfirmed
+        ));
+        let records = decode(&sink);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(record, TraceRecord::CompletedAction(_)))
+                .count(),
+            2,
+            "both confirming outcomes carry a CandidateDiff and must each produce a CompletedAction record"
+        );
+        let mut consumer = NullDecisionConsumer;
+        let replayed = crate::replay::replay_records(&records, &mut consumer, false)
+            .expect("replay-valid trace");
+        assert_eq!(replayed.records.len(), records.len());
+    }
+
+    /// The third, distinct reload-failure branch: replacement text that
+    /// parses and validates fine on its own (no `[policy]` table is a fully
+    /// valid document, Slice 4.1's whole-item-optional design) but is
+    /// refused by `ObservePlanner::reload` itself -- separate from the
+    /// parse-failure/semantic-failure cases already covered by
+    /// `observe_sighup_reload_failure_keeps_prior_configuration_and_records_a_structured_error`.
+    #[test]
+    fn observe_sighup_reload_rejected_by_the_planner_keeps_prior_configuration_and_records_a_structured_error()
+     {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([0, 1]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false, false, false, true]);
+        let mut signals = FakeSignalSource::new([Some(Signal::ReloadConfig)]);
+        let mut reload = FakeConfigReloadReader::new([Ok(config_source_without_policy())]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = observe::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        assert!(
+            log.events
+                .iter()
+                .any(|e| matches!(e, LogEvent::ConfigurationReloadFailed { .. }))
+        );
+        assert_eq!(*planner.configuration(), config);
+        let records = decode(&sink);
+        assert!(records.iter().any(
+            |record| matches!(record, TraceRecord::Error(error) if error.category == "config_reload")
+        ));
+    }
+
+    /// Mutating-mode counterpart of
+    /// `observe_sighup_reload_with_changed_digest_emits_fresh_metadata_and_swaps_context`
+    /// -- this module's own top-of-file doc comment ("Reload semantics")
+    /// claims a mutating-mode test for this case, but none previously
+    /// existed (a stale doc reference, corrected alongside this test).
+    #[test]
+    fn mutating_sighup_reload_with_changed_digest_emits_fresh_metadata_and_swaps_context() {
+        let config = configuration(Some("baseline"));
+        let context = context_for(&config);
+        let reloaded = {
+            let document = crate::config::parse(&reloaded_config_source(Some("baseline")))
+                .expect("valid syntax");
+            crate::config::validate(&document, &policy()).expect("valid semantics")
+        };
+        let new_context = context_for(&reloaded);
+        assert_ne!(
+            context.configuration_digest,
+            new_context.configuration_digest
+        );
+
+        let mut executor = FakeActionExecutor::new();
+        executor.queue(ExecutorOutcome::Applied(diff(3, (55, 85), (55, 85))));
+        let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+        let dropped = Rc::new(RefCell::new(false));
+        let lock = FakeMutationLock::acquires_ok(dropped);
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([0, 1]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false, false, false, true]);
+        let mut signals = FakeSignalSource::new([Some(Signal::ReloadConfig)]);
+        let mut reload =
+            FakeConfigReloadReader::new([Ok(reloaded_config_source(Some("baseline")))]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = mutating::run_daemon(
+            context.clone(),
+            &mut planner,
+            &policy(),
+            lock,
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        let records = decode(&sink);
+        let metadata: Vec<_> = records
+            .iter()
+            .filter_map(|record| match record {
+                TraceRecord::Metadata(context) => Some(context.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(metadata, vec![context, new_context]);
+    }
+
+    /// A genuinely reachable [`TraceConversionError`] through this
+    /// runtime's real telemetry -> trace pipeline: `TelemetrySample`'s
+    /// fields are private and only constructible via `convert_observation`,
+    /// which -- unlike `record.rs`'s own telemetry seam, whose `FakeSource`
+    /// injects `TraceConversionError` directly at an already-converted seam
+    /// -- yields at most a handful of `TelemetryIssue`s per sample (one per
+    /// hwmon/cpu/power/interval component), never the 32+ needed for
+    /// `TraceConversionError::TooManyIssues`. A timestamp whose `Duration`
+    /// cannot fit `u64` nanoseconds is reachable instead.
+    #[test]
+    fn observe_conversion_failure_from_a_duration_overflowing_timestamp_stops_with_an_error_record()
+    {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let overflowing = convert_observation(
+            raw_observation(0, u64::MAX, "60000\n", cpu_snapshot(1_000, 500)),
+            None,
+        )
+        .sample;
+        let mut telemetry = FakeTelemetrySource::new([Ok(overflowing)]);
+        let mut clock = FakeScheduleClock::new([0]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false]);
+        let mut signals = FakeSignalSource::new([None]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = observe::run_daemon(
+            context.clone(),
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(
+            outcome,
+            Err(DaemonError::Conversion(
+                TraceConversionError::DurationNanosecondsOverflow
+            ))
+        );
+        let records = decode(&sink);
+        let [TraceRecord::Metadata(_), TraceRecord::Error(error)] = records.as_slice() else {
+            panic!("expected metadata then a trailing error record: {records:?}");
+        };
+        assert_eq!(error.context, context);
+        assert_eq!(error.category, "conversion");
+    }
+
+    /// [`stop_with_error_record`]'s own `Err(EmitError::Sink(kind))` arm:
+    /// the sink itself fails while writing the *trailing* error record that
+    /// explains a primary failure (here, a hard telemetry-source failure),
+    /// so the sink error must replace the primary one in the returned
+    /// [`DaemonError`] rather than being silently swallowed.
+    #[test]
+    fn telemetry_hard_failure_then_sink_failure_while_writing_the_trailing_error_record_reports_the_sink_error()
+     {
+        struct FailAfterWriter(usize);
+        impl Write for FailAfterWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(io::Error::from(io::ErrorKind::Other));
+                }
+                self.0 -= 1;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let mut telemetry = FakeTelemetrySource::new([Err(TelemetrySourceError {
+            kind: io::ErrorKind::PermissionDenied,
+        })]);
+        let mut clock = FakeScheduleClock::new([0]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false]);
+        let mut signals = FakeSignalSource::new([None]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        // The startup metadata line is allowed to succeed; the trailing
+        // error record `stop_with_error_record` tries to write next is not.
+        let mut sink = FailAfterWriter(1);
+        let outcome = observe::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Err(DaemonError::Sink(io::ErrorKind::Other)));
+    }
+
+    /// The inner sleep-retry loop's `Ok(SleepOutcome::Interrupted) => {}`
+    /// arm followed by a later `Ok(SleepOutcome::Slept) => break`: an
+    /// interrupted sleep must be retried against the exact same fixed
+    /// deadline (not a freshly recomputed one), and the loop must actually
+    /// proceed to the next tick once the sleep eventually succeeds. The
+    /// existing cancellation-during-sleep test only ever observes one
+    /// `Interrupted` immediately followed by cancellation, never a second,
+    /// successful `sleep_until` call.
+    #[test]
+    fn observe_sleep_interruption_is_retried_against_the_same_deadline_then_proceeds_to_the_next_tick()
+     {
+        let config = configuration(None);
+        let context = context_for(&config);
+        let mut planner = ObservePlanner::new(&config).unwrap();
+        let first = valid_sample(0, 0);
+        let second = valid_sample(1, 1);
+        let mut telemetry = FakeTelemetrySource::new([Ok(first), Ok(second)]);
+        let mut clock = FakeScheduleClock::new([0, 1, 2]);
+        let mut sleeper = FakeSleeper {
+            outcomes: [Ok(SleepOutcome::Interrupted), Ok(SleepOutcome::Slept)].into(),
+            deadlines: Vec::new(),
+            order: None,
+        };
+        let mut cancellation = FakeCancellation::new([
+            false, false, false, false, // tick 1: 2 checkpoints + 2 sleep-loop checks
+            false, false, false, // tick 2: 2 checkpoints + 1 sleep-loop check
+            true,
+        ]);
+        let mut signals = FakeSignalSource::new([None, None]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = observe::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        assert_eq!(sleeper.deadlines.len(), 3);
+        assert_eq!(
+            sleeper.deadlines[0], sleeper.deadlines[1],
+            "an interrupted sleep must be retried against the exact same fixed deadline"
+        );
+        assert_eq!(sleeper.deadlines[0], time(2));
+        assert_eq!(sleeper.deadlines[2], time(3));
+        assert_eq!(
+            telemetry.epochs.len(),
+            2,
+            "the loop must actually reach a second tick once the sleep eventually succeeds"
+        );
+    }
+
+    /// [`SuppressionState::StillLost`]: once the lock is lost, every
+    /// subsequent tick must stay suppressed *without* re-logging
+    /// [`LogEvent::MutationLockLost`] or re-writing the `lock_lost` trace
+    /// error record -- the existing lock-loss test only ever runs one tick
+    /// past the loss, never proving the *second* suppressed tick stays
+    /// silent.
+    #[test]
+    fn mutating_lock_still_lost_on_a_later_tick_does_not_duplicate_the_lock_lost_log_or_record() {
+        let config = configuration(Some("baseline"));
+        let context = context_for(&config);
+        let mut executor = FakeActionExecutor::new();
+        executor.queue(ExecutorOutcome::Applied(diff(3, (55, 85), (55, 85))));
+        let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+        let dropped = Rc::new(RefCell::new(false));
+        let lock = FakeMutationLock::acquires_ok(dropped).with_loss([false, true]);
+        let first = valid_sample(0, 0);
+        let second = valid_sample(1, 1);
+        let third = valid_sample(2, 2);
+        let mut telemetry = FakeTelemetrySource::new([Ok(first), Ok(second), Ok(third)]);
+        let mut clock = FakeScheduleClock::new([0, 1, 2, 3]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([
+            false, false, false, false, false, false, false, false, false, true,
+        ]);
+        let mut signals = FakeSignalSource::new([None, None, None]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = mutating::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            lock,
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Cancelled));
+        assert_eq!(
+            log.events
+                .iter()
+                .filter(|event| matches!(event, LogEvent::MutationLockLost))
+                .count(),
+            1,
+            "a lock lost on tick 2 and still lost on tick 3 must log MutationLockLost exactly once: {:?}",
+            log.events
+        );
+        assert_eq!(
+            log.events
+                .iter()
+                .filter(|event| matches!(event, LogEvent::ReadbackVerification { .. }))
+                .count(),
+            1,
+            "only tick 1's apply reaches the executor; ticks 2 and 3 stay suppressed"
+        );
+        let records = decode(&sink);
+        assert_eq!(
+            records
+                .iter()
+                .filter(
+                    |record| matches!(record, TraceRecord::Error(error) if error.category == "lock_lost")
+                )
+                .count(),
+            1,
+            "the trailing lock-lost error record must also not be duplicated on tick 3"
+        );
+    }
+
+    /// [`mutating::MutatingHooks::on_stop`]'s reachable
+    /// [`StopAction::NoActionTaken`] arm: `stop_behavior = "baseline"`, lock
+    /// held, but the baseline profile is already the last-confirmed one, so
+    /// the synthetic stop-time decision's `MutatingPlanner::plan` call
+    /// returns `(PlannedAction::NoAction, None)` without reaching the
+    /// executor a second time. Distinct from
+    /// `mutating_stop_without_configured_stop_behavior_takes_no_final_action`
+    /// (`StopAction::NotConfigured`, a different arm entirely).
+    #[test]
+    fn mutating_stop_with_baseline_behavior_already_confirmed_takes_no_final_action() {
+        let config = configuration(Some("baseline"));
+        let context = context_for(&config);
+        let mut executor = FakeActionExecutor::new();
+        executor.queue(ExecutorOutcome::Applied(diff(3, (55, 85), (55, 85))));
+        let mut planner = MutatingPlanner::new(&config, executor).unwrap();
+        let dropped = Rc::new(RefCell::new(false));
+        let lock = FakeMutationLock::acquires_ok(dropped);
+        let mut telemetry = FakeTelemetrySource::new([Ok(valid_sample(0, 0))]);
+        let mut clock = FakeScheduleClock::new([0, 1]);
+        let mut sleeper = FakeSleeper::default();
+        let mut cancellation = FakeCancellation::new([false, false, false, false]);
+        let mut signals = FakeSignalSource::new([None, Some(Signal::Terminate)]);
+        let mut reload = FakeConfigReloadReader::new([]);
+        let mut log = RecordingLogSink::default();
+        let mut sink = Vec::new();
+        let outcome = mutating::run_daemon(
+            context,
+            &mut planner,
+            &policy(),
+            lock,
+            &mut telemetry,
+            &mut clock,
+            &mut sleeper,
+            &mut cancellation,
+            &mut signals,
+            &mut reload,
+            &mut log,
+            &mut sink,
+        );
+        assert_eq!(outcome, Ok(DaemonOutcome::Terminated));
+        assert!(matches!(
+            log.events.last(),
+            Some(LogEvent::GracefulShutdown {
+                action: StopAction::NoActionTaken,
+                ..
+            })
+        ));
+        let records = decode(&sink);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(record, TraceRecord::CompletedAction(_)))
+                .count(),
+            1,
+            "only tick 1's own apply produced a CompletedAction; the stop-time synthetic \
+             baseline decision found it already confirmed and took no further action"
+        );
+    }
+
+    /// Exhaustive coverage of [`log_event_tag`]'s match arms (used only by
+    /// [`RecordingLogSink`]'s order-tracking tests, which never exercise
+    /// every variant): every [`LogEvent`] variant must map to its own
+    /// distinct tag string.
+    #[test]
+    fn log_event_tag_covers_every_log_event_variant() {
+        let config = configuration(None);
+        let decision = TraceDecision {
+            context: context_for(&config),
+            monotonic_ns: 0,
+            previous_state: "responsive".to_owned(),
+            next_state: "responsive".to_owned(),
+            desired_profile: "responsive".to_owned(),
+            reason: "remaining_responsive".to_owned(),
+        };
+        let cases: Vec<(LogEvent, &str)> = vec![
+            (
+                LogEvent::PlatformVerified {
+                    platform: platform_fingerprint(),
+                },
+                "PlatformVerified",
+            ),
+            (
+                LogEvent::BaselineCaptureReference {
+                    baseline_profile_name: "responsive".to_owned(),
+                },
+                "BaselineCaptureReference",
+            ),
+            (
+                LogEvent::ThermalConfiguration {
+                    current_profile_name: None,
+                    proposed_profile_name: "responsive".to_owned(),
+                },
+                "ThermalConfiguration",
+            ),
+            (LogEvent::ProfileTransition(decision), "ProfileTransition"),
+            (
+                LogEvent::ReadbackVerification {
+                    profile_name: "responsive".to_owned(),
+                    outcome: ReadbackOutcomeLog::Applied,
+                },
+                "ReadbackVerification",
+            ),
+            (LogEvent::Degraded { issue_count: 1 }, "Degraded"),
+            (LogEvent::Recovered, "Recovered"),
+            (
+                LogEvent::ConfigurationReloadSucceeded {
+                    digest: "d".to_owned(),
+                },
+                "ConfigurationReloadSucceeded",
+            ),
+            (
+                LogEvent::ConfigurationReloadFailed {
+                    detail: "d".to_owned(),
+                },
+                "ConfigurationReloadFailed",
+            ),
+            (LogEvent::MutationLockLost, "MutationLockLost"),
+            (
+                LogEvent::GracefulShutdown {
+                    reason: ShutdownReasonLog::Cancelled,
+                    action: StopAction::ObserveWriteFree,
+                },
+                "GracefulShutdown",
+            ),
+        ];
+        for (event, expected) in cases {
+            assert_eq!(log_event_tag(&event), expected);
+        }
+    }
+}
