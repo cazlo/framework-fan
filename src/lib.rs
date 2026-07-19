@@ -8,6 +8,7 @@ pub mod cpu;
 pub mod ec;
 pub mod host;
 pub mod hwmon;
+pub mod lock;
 pub mod platform;
 pub mod profile;
 pub mod snapshot;

@@ -977,22 +977,220 @@ Completion evidence (2026-07-18):
 
 Red tests:
 
-- [ ] Acquire one advisory runtime lock and reject a second mutator with owner
+- [x] Acquire one advisory runtime lock and reject a second mutator with owner
   context where available.
-- [ ] Test lock release on normal return, every error return, and panic unwind
+- [x] Test lock release on normal return, every error return, and panic unwind
   where safe to assert.
-- [ ] Test read-only status does not require the mutation lock.
-- [ ] Test apply/restore acquire the lock before baseline capture or EC mutation.
-- [ ] Test unsafe lock paths, symlinks, permission failures, and stale-file
+- [x] Test read-only status does not require the mutation lock.
+- [x] Test apply/restore acquire the lock before baseline capture or EC mutation.
+- [x] Test unsafe lock paths, symlinks, permission failures, and stale-file
   behavior without host-global state.
 
 Green/refactor:
 
-- [ ] Implement an RAII lock guard using the smallest auditable local OS
+- [x] Implement an RAII lock guard using the smallest auditable local OS
   boundary.
-- [ ] Keep locking distinct from transaction validation and EC transport.
+- [x] Keep locking distinct from transaction validation and EC transport.
 
 Checkpoint: `feat: serialize local EC mutations`
+
+Completion evidence (2026-07-18):
+
+- New `src/lock.rs` module, registered in `lib.rs`, was populated with its
+  complete test module before any production type existed, following the
+  established whole-module red pattern. To capture the red step even though
+  the whole file was drafted together, the production code (everything above
+  `#[cfg(test)] mod tests`) was temporarily removed and `cargo test --lib
+  lock::` was run against the test-module-only file: it failed to compile
+  with 66 `E0425`/`E0433` errors for the absent `LockError`, `LockGuard`,
+  `LOCK_FILE_NAME`, `acquire_lock`, `acquire_lock_at`, and the unresolved
+  `crate::snapshot::SnapshotError` import the test module already
+  referenced, establishing the red step for the whole module at once; the
+  production implementation was then restored and all 12 tests passed
+  immediately on the first run once written.
+- **Prerequisite reuse change**: `snapshot::ConfinedDir` and
+  `snapshot::open_confined_dir` moved from private to `pub(crate)` (both the
+  struct and its two fields), so `lock.rs` reuses the identical
+  canonicalize-confine-owner/mode-check runtime-root logic Slice 2.4 already
+  built and tested, rather than a second implementation, per this slice's
+  explicit instruction to reuse `snapshot.rs`'s runtime-dir handling. No
+  existing public API or behavior changed; `snapshot.rs`'s own tests are
+  unaffected.
+- **Lock mechanism decision (the key judgment call this slice required)**:
+  recorded in full in `src/lock.rs`'s own module doc comment and
+  `docs/impl-log/README.md`'s dependency-and-tooling table, and restated here.
+  Two mechanisms were weighed: (1) a real Linux `flock(2)` advisory lock,
+  which the kernel releases automatically on process death with no
+  stale-file window, but which `std` cannot express, requiring a small
+  dedicated `unsafe`-confined module extending `AGENTS.md`'s "confine
+  unsafe/FFI to the Linux transport boundary" policy to a second boundary
+  beyond `ec::linux`; or (2) a pure-`std`, no-`unsafe` mechanism:
+  `OpenOptions::create_new` (`O_CREAT|O_EXCL`, atomic "create only if
+  absent," never following a symlink at the target path) to write the
+  holder's PID, with a lock file whose recorded PID has no `/proc/<pid>`
+  entry treated as stale and reclaimed. **Decision: option 2.** This
+  project already treats "prefer `std`, keep `unsafe` confined to exactly
+  the EC transport boundary" as a repeatedly-applied principle -- Slice
+  1.5's `host::SecureRoot` and Slice 2.4's `snapshot::open_confined_dir`
+  both separately chose a real-uid/owner comparison over a `geteuid()` FFI
+  call for exactly this reason -- and a mutation lock is not the EC
+  transport `ec::linux` exists for. The unsafe-boundary policy was
+  considered and **explicitly not extended**. The accepted tradeoff,
+  recorded rather than left implicit: unlike `flock`, a holder killed by an
+  uncatchable signal leaves a stale lock file behind until the next
+  acquisition attempt notices and reclaims it (`acquire_after_contention`),
+  and in the astronomically unlikely event the kernel reuses the dead
+  holder's exact PID for an unrelated process before that reclaim happens,
+  contention would be misreported as still legitimately held; every
+  ordinary release path (normal return, error return, panic unwind) is
+  unaffected, since `LockGuard::drop` removes the file directly in all
+  three cases -- the tradeoff applies only to a holder that cannot run its
+  own destructor at all. `/proc/<pid>` existence is a plain filesystem
+  read, never a signal to the holder (satisfying the hard constraint
+  against signaling unrelated processes in tests, and in production).
+- **API surface**: `acquire_lock(runtime_dir: &Path) -> Result<LockGuard,
+  LockError>` is the sole public entry point, matching
+  `snapshot::capture_original_snapshot`'s existing already-resolved
+  `runtime_dir` parameter shape so a future apply/restore transaction can
+  compose `let _guard = lock::acquire_lock(runtime_dir)?;` directly ahead of
+  it and any live EC call, satisfying design §11 step 1's ordering
+  requirement without Slice 2.6/2.7 needing to implement anything new in
+  this module. `acquire_lock_at(runtime_dir, proc_root)` is the private,
+  always-compiled, directly testable core (no `#[cfg(not(test))]` gating was
+  needed, unlike `snapshot::default_runtime_dir`/`host::read_default_platform_identity`'s
+  existing pattern, because `/proc/<pid>` -- unlike `XDG_RUNTIME_DIR` or real
+  DMI/hwmon data -- is a universal, always-present, host-portable Linux fact
+  for the running process's own PID, so calling the real `acquire_lock` in
+  ordinary tests with our own guaranteed-alive PID is legitimate and
+  deterministic); `acquire_lock` is a one-line wrapper supplying the real
+  `/proc`. `LockGuard` has no public constructor other than `acquire_lock`;
+  this is proven structurally, not just by convention, through a
+  `compile_fail` doctest attempting `LockGuard { path: PathBuf::new() }`
+  from outside the crate, mirroring `Profile`'s, `PlatformFingerprint`'s,
+  `ValidatedCandidate`'s, and `OriginalSnapshot`'s existing unforgeability
+  proofs. `LockError` collects three stable categories (`Directory`
+  wrapping the reused `SnapshotError`, `Io`, and `Contended { holder_pid:
+  Option<u32> }`), each with a tested `Display` message.
+- **Owner context on contention**: `a_second_acquisition_while_the_first_guard_is_held_is_rejected_with_our_own_pid`
+  proves a same-process re-acquisition attempt is rejected with
+  `LockError::Contended { holder_pid: Some(our_own_pid) }` (this module does
+  not treat same-process re-entrant acquisition specially; a second
+  `LockGuard` for an already-held lock is exactly as invalid as a different
+  process's attempt), and `acquire_lock_at_resolves_every_existing_lock_file_shape`'s
+  table proves the same for a fabricated "live" holder pid. `holder_pid` is
+  `None` only when it genuinely cannot be determined (an unreclaimable
+  non-regular entry such as a stray directory at the lock path, proven by
+  the table's `UnreclaimableDirectory` case, or a race where the file
+  vanishes between two reads).
+- **RAII release proof**: `dropping_the_guard_releases_the_lock` (normal
+  `drop`), `guard_is_released_on_normal_return_from_a_scope` (a helper
+  function that acquires and returns `Ok(())`),
+  `guard_is_released_on_an_early_error_return` (a helper function that
+  acquires and then returns `Err` via `?`), and
+  `guard_is_released_on_panic_unwind` (`std::panic::catch_unwind` around a
+  closure that acquires the lock and then panics while still holding the
+  guard) each assert the lock file is gone immediately afterward and that a
+  fresh `acquire_lock` succeeds right away, proving `Drop` genuinely ran
+  (including during unwind) rather than being skipped or leaving stale
+  state.
+- **Read-only status needs no lock**: proven both structurally and by test.
+  Structurally, `status.rs` has no `use crate::lock` and no `lock`/`LockGuard`
+  parameter anywhere in its public function signatures (`grep -c
+  'crate::lock' src/status.rs` is `0`), documented directly in `lock.rs`'s
+  own module doc comment. By test,
+  `status_operations_succeed_while_the_mutation_lock_is_held` holds a
+  `LockGuard` for the duration of a full `status::inspect_status` call
+  (using `ec::fake::FakeEcTransport` and the existing test-only
+  `TransportThermalReadEc` adapter, mirroring `status.rs`'s own test
+  fixtures) and asserts `StatusOutcome::Supported`, demonstrating the
+  read-only path completes normally while the mutation lock is exclusively
+  held elsewhere in the same process.
+- **Apply/restore ordering primitive**: since Slice 2.6/2.7's transaction
+  service does not exist yet, this slice proves the *composition*, not the
+  transaction itself:
+  `lock_can_be_acquired_and_then_the_boot_scoped_snapshot_captured_in_the_same_directory`
+  acquires the lock, then calls `snapshot::capture_original_snapshot` against
+  the identical `runtime_dir`, asserts both `lock` and `original-v1.json`
+  coexist under the same confined `framework-fan` directory without
+  interfering, and asserts only the snapshot file remains after the guard
+  drops. This is this slice's checklist-mandated "provide the primitive +
+  tests now": later slices consume `acquire_lock` as their literal first
+  statement.
+- **Unsafe lock paths, symlinks, permission failures, and stale-file
+  behavior**: `acquire_lock_rejects_a_non_absolute_runtime_directory` and
+  `acquire_lock_surfaces_directory_permission_failures` (a `chmod 000`
+  fixture directory, restored afterward) exercise the reused
+  `snapshot::open_confined_dir` failure paths through `LockError::Directory`.
+  `acquire_lock_at_resolves_every_existing_lock_file_shape` is a seven-case
+  table, all against fixture temp directories and a fixture `/proc`
+  stand-in (never the real `/proc` except for the one documented
+  self-PID exception above), covering: a dead holder's PID content
+  (reclaimed), a live holder's PID content (rejected with that PID), a
+  malformed non-numeric content (reclaimed), empty content (reclaimed), a
+  dangling symlink at the lock path (reclaimed without ever being
+  dereferenced), a symlink to a file containing a live-looking PID
+  (reclaimed -- proving the symlink defense: `read_holder_pid` checks
+  `fs::symlink_metadata` before ever reading content, so a pre-planted
+  symlink can never have its target's content trusted, and `remove_file`
+  never follows a symlink either), and a stray directory at the lock path
+  (an unreclaimable entry `fs::remove_file` cannot remove, reported as
+  `Contended { holder_pid: None }`, deterministically reaching the "reclaim
+  attempt itself lost" branch without needing real concurrency). No test
+  sends a signal to any process; every liveness check in these cases reads
+  a fixture directory standing in for `/proc`, not a real PID.
+- **Test count**: 252 hardware-independent library tests before this slice,
+  264 after (12 new, all in `lock`). `cargo test --all-targets --all-features`
+  passes with 264 lib tests; `cargo test --doc` passes 6 compile-fail
+  doctests (one new, on `LockGuard`); the pre-existing 1 ignored
+  `hardware_readonly` integration test is unchanged.
+- **Coverage**: `make check` passes -- `cargo fmt --check`, strict Clippy
+  (`--all-targets --all-features -- -D warnings`), the full test suite, Rust
+  1.85.0 MSRV checking, and pinned-nightly `nightly-2026-07-18` coverage,
+  still at the existing 99.3%-line workspace floor (measured 99.31% lines
+  workspace-wide, unchanged `COVERAGE_MIN_LINES`). `lock.rs` itself reports
+  98.19% lines (379/386) and 80.00% branches (8/10) in the merged view; the
+  5 remaining uncovered lines and 2 remaining uncovered branches are all one
+  documented, disk-fault-only gap (`attempt_create`'s non-`AlreadyExists`
+  `open` failure and its `write!`/`sync_all` failure cleanup, plus the two
+  pass-through call sites that only reach `LockError::Io` through it) --
+  mirroring `snapshot::capture_original_snapshot`'s own already-accepted
+  `write_all`/`sync_all` failure-mapping exception -- and one test-only
+  `panic!` guard body inside the table test's `unwrap_or_else`, matching the
+  established `status::tests`/`snapshot::tests` accepted pattern. Both are
+  recorded as new rows in `docs/impl-log/README.md`'s coverage-exceptions
+  table. No other line or branch in `lock.rs` was excluded; every
+  reclaim/contention/release/error-display branch is exercised in both
+  directions.
+- **Mutation testing**: a new `make mutation-lock` target (eight workers,
+  `--features mutation-testing`, matching `mutation-status`/`mutation-thermal`
+  since `lock.rs`'s own tests consume `ec::fake::FakeEcTransport` and the
+  re-exported `TransportThermalReadEc` adapter the same way) runs `cargo
+  mutants` against `src/lock.rs` alone; `docs/impl-log/README.md`'s tooling
+  table now mentions it. The first and only run tested 14 mutants in 8
+  seconds: 10 caught (including `LockGuard`'s `Drop` impl replaced with a
+  no-op, `holder_is_alive` replaced with `true`/`false`, `read_holder_pid`
+  replaced with constant `Some`/`None` values, the `AlreadyExists`
+  equality check flipped, `attempt_create` replaced with an unconditional
+  `Ok(())`, and `LockError`'s `Display` body replaced with a default), and
+  4 unviable `Default::default()` substitutions for `LockGuard` (a
+  deliberately non-`Default` type, matching the accepted Phase 1/2 pattern
+  across every prior mutation target). 0 missed, 0 timeouts; no exclusion
+  was needed, unlike `mutation-config`/`mutation-snapshot`'s reviewed
+  equivalent mutants.
+- **No hardware access of any kind** was performed: no `/dev/cros_ec`, real
+  `/sys`/DMI path, ignored test, or `hardware_readonly`/`hardware_write`
+  target was touched. The only real, non-fixture host path this module ever
+  reads is `/proc/<pid>` for a PID that is either this process's own
+  (guaranteed alive, never signaled) or a fixture stand-in directory -- no
+  signal is ever sent to any process, satisfying the hard constraint
+  against signaling unrelated processes even outside of tests. No Cargo
+  dependency (runtime or development) was added; the runtime dependency set
+  remains empty. No `unsafe` code was added anywhere in this slice; the
+  unsafe-boundary policy remains confined to exactly `ec::linux`, and this
+  slice's mechanism decision explicitly considered and declined to extend
+  it (recorded above and in `docs/impl-log/README.md`'s dependency table).
+  No git write command (`add`/`commit`/`reset`/etc.) was run; the working
+  tree is left dirty for review.
 
 ## Slice 2.6: verified apply transaction against fake EC
 

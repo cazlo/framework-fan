@@ -477,9 +477,9 @@ pub enum CaptureOutcome {
     AlreadyPresent,
 }
 
-struct ConfinedDir {
-    path: PathBuf,
-    owner_uid: u32,
+pub(crate) struct ConfinedDir {
+    pub(crate) path: PathBuf,
+    pub(crate) owner_uid: u32,
 }
 
 /// Resolves, and optionally creates, the confined `framework-fan` directory
@@ -493,7 +493,12 @@ struct ConfinedDir {
 /// expected owner: `XDG_RUNTIME_DIR` is created by the session manager for
 /// exactly the invoking user, so its owner uid is already "my uid" without
 /// needing any new syscall.
-fn open_confined_dir(
+///
+/// `pub(crate)` (not private) so [`crate::lock`] can reuse the identical
+/// runtime-root confinement rather than reimplementing a second copy of it;
+/// see that module's own doc comment for why the process-local mutation lock
+/// lives inside this same confined `framework-fan` directory.
+pub(crate) fn open_confined_dir(
     runtime_dir: &Path,
     create_if_missing: bool,
 ) -> Result<ConfinedDir, SnapshotError> {
