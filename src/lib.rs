@@ -11,6 +11,7 @@ pub mod hwmon;
 pub mod lock;
 pub mod platform;
 pub mod profile;
+pub mod sampler;
 pub mod snapshot;
 pub mod status;
 pub mod telemetry;

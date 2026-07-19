@@ -96,32 +96,111 @@ Completion evidence (2026-07-18):
 
 Red tests using injected roots and clock:
 
-- [ ] Discover AC/battery state by stable attributes rather than enumerated
+- [x] Discover AC/battery state by stable attributes rather than enumerated
   directory names.
-- [ ] Test AC present/absent/unknown, multiple supplies, malformed values,
+- [x] Test AC present/absent/unknown, multiple supplies, malformed values,
   permission errors, and disappearing files.
-- [ ] Build a `TelemetrySample` with monotonic timestamp, elapsed interval, all
+- [x] Build a `TelemetrySample` with monotonic timestamp, elapsed interval, all
   expected temperatures, actual/target RPM, aggregate/per-core CPU utilization,
   and power state.
-- [ ] Test elapsed time comes only from the injected monotonic clock and rejects
+- [x] Test elapsed time comes only from the injected monotonic clock and rejects
   zero/backward/overflowed intervals.
-- [ ] Compute APU temperature rise per second with exact boundary tests and no
+- [x] Compute APU temperature rise per second with exact boundary tests and no
   dependence on display rounding.
-- [ ] Classify validity/age for missing, stale, malformed, duplicated, and
+- [x] Classify validity/age for missing, stale, malformed, duplicated, and
   contradictory inputs.
-- [ ] Test a partial read cannot combine values from inconsistent sampling epochs
+- [x] Test a partial read cannot combine values from inconsistent sampling epochs
   without being marked invalid.
-- [ ] Test every host filesystem error becomes data/structured error as designed,
+- [x] Test every host filesystem error becomes data/structured error as designed,
   not a panic.
 
 Green/refactor:
 
-- [ ] Implement the sampler over injected roots/readers and `FakeClock`.
-- [ ] Separate raw observation, typed conversion, and validity classification.
-- [ ] Keep a complete invalid sample replayable when doing so is safe.
-- [ ] Ensure default tests never read host `/proc`, `/sys`, or power-supply paths.
+- [x] Implement the sampler over injected roots/readers and `FakeClock`.
+- [x] Separate raw observation, typed conversion, and validity classification.
+- [x] Keep a complete invalid sample replayable when doing so is safe.
+- [x] Ensure default tests never read host `/proc`, `/sys`, or power-supply paths.
 
 Checkpoint: `feat: aggregate typed telemetry samples`
+
+Completion evidence (2026-07-18):
+
+- **Red:** `cargo test --lib sampler:: -- --nocapture` was run immediately
+  after adding the focused test module and before its production symbols
+  existed. It failed to compile with 51 expected unresolved-symbol errors,
+  including `E0433 cannot find type TelemetrySampler`, `PowerState`,
+  `FakeClock`, and `E0425 cannot find function read_power_state`/
+  `convert_observation`. This established the aggregation contract before the
+  implementation.
+- **Design/API:** new `src/sampler.rs` keeps the layers explicit:
+  `FilesystemObserver` gathers an epoch-tagged `RawObservation` only through
+  injected `RootedFileReader` roots; `convert_observation` performs pure typed
+  conversion/delta/rise work; and `TelemetryValidity` contains the structured
+  `TelemetryIssue` classification. `TelemetrySampler<C: MonotonicClock>` owns
+  the prior sample and obtains timestamps only from its injected clock;
+  `FakeClock` is the deterministic test implementation. There is deliberately
+  no production default `/proc`, `/sys`, hwmon, DMI, or power-supply-path
+  wrapper in this slice.
+- **Power:** `read_power_state` identifies every direct child only by its
+  `type` attribute. The explicit `online` allowlist is `UPS`, `Mains`, `USB`,
+  `USB_DCP`, `USB_CDP`, `USB_ACA`, `USB_C`, `USB_PD`, `USB_PD_DRP`, `BrickID`,
+  and `Wireless`; only `Battery` is read through `present`, and unknown or
+  unrelated types are ignored. Directory names are never interpreted. Multiple
+  supplies combine with logical-any semantics, absent relevant supplies remain
+  `Unknown`, and missing/disappearing files, permission errors, malformed text,
+  and invalid binary values become `PowerError` data rather than panics. An
+  orchestrator-found regression test first demonstrated the prior `Mains`-only
+  routing failure: `cargo test --lib
+  sampler::tests::power_recognizes_all_external_supply_types_and_routes_batteries_separately
+  -- --exact --nocapture` failed because `UPS` with `online=1` returned AC
+  `Unknown`. The table now proves every allowlisted type, including `USB_C` and
+  `USB_PD`, contributes AC presence while preserving Battery/unknown routing.
+- **Integrity:** each raw component carries the epoch at which it was read.
+  Epoch mismatches are invalid and their value is omitted, so a partial read
+  cannot silently combine sampling epochs. A safely read sibling value remains
+  in the otherwise-invalid `TelemetrySample`, making the complete diagnostic
+  observation replayable without presenting it as valid. Existing exact hwmon
+  errors supply missing/malformed/duplicate/contradictory classification; CPU
+  parse/delta errors and all root-reader failures are similarly retained in
+  `TelemetryIssue`.
+- **Arithmetic:** zero, backward, and nanosecond-representation-overflow
+  intervals are rejected. `ApuTemperatureRise` stores raw millidegree and
+  nanosecond values and compares thresholds by exact integer cross
+  multiplication; the 4,000/3,999 m°C/s boundary tests do not use a formatted
+  temperature or a rounded floating-point presentation value.
+- **Green/focused checks:** `cargo fmt --all --check`, `cargo clippy --lib
+  --all-features -- -D warnings`, and `cargo test --lib sampler:: --
+  --nocapture` passed (18 sampler tests). Wider safe checks also passed:
+  `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test
+  --all-targets --all-features` (392 tests; the two hardware integration tests
+  remained ignored and were not selected). After inspecting both the complete
+  slice and the external-supply correction, the orchestrator ran canonical
+  `make check`; formatting, strict all-target Clippy, the same 392-test suite,
+  Rust 1.85.0 all-target/all-feature checking, and pinned-nightly coverage all
+  passed.
+- **Coverage:** `cargo +nightly-2026-07-18 llvm-cov --lib --all-features
+  --workspace --branch --show-missing-lines --fail-under-lines 98.2` passed at
+  98.44% workspace lines. `sampler.rs` reports 99.50% lines (803/807) and
+  100.00% meaningful branches (38/38). The only three missed source lines are
+  `convert_observation`'s defensive `apu_rise` `Err` arm; it is structurally
+  unreachable in a converted filesystem observation because `HwmonSample` has
+  private fields/no public constructor and `hwmon::read_sample` rejects every
+  negative temperature, leaving its two non-negative parsed inputs unable to
+  overflow checked subtraction. The underlying public `apu_rise` overflow is
+  still directly tested with the widest valid `MilliCelsius` inputs. This
+  narrow compiler/data-model exception is recorded in the README coverage
+  table; no meaningful sampler branch is omitted.
+- **Mutation testing:** `make mutation-sampler` (new focused target) ran
+  `cargo-mutants` 27.1.0 against `src/sampler.rs` only: 60 mutants, 34 caught,
+  26 compile-time-unviable `Default::default()` substitutions for deliberately
+  non-`Default` domain types, 0 missed, and 0 timeouts. The initial run found
+  three meaningful misses (type-whitespace validation and two APU-rise
+  observability paths); focused tests were added, then the final run was clean.
+- **No hardware access:** all inputs were in-memory fixture readers/byte
+  strings and `FakeClock`; no real `/proc`, `/sys`, DMI, hwmon, power-supply
+  path, `/dev/cros_ec`, ignored test, hardware command, or write-capable
+  command was opened/run. No dependency or `unsafe` code was added, and no git
+  write command (`add`, `commit`, `reset`, `clean`, etc.) was run.
 
 ## Slice 3.3: watch and structured live presentation
 
