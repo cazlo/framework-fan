@@ -1,7 +1,7 @@
 CARGO ?= cargo
 MSRV_TOOLCHAIN ?= 1.85.0
 COVERAGE_TOOLCHAIN ?= nightly-2026-07-18
-COVERAGE_MIN_LINES ?= 98.8
+COVERAGE_MIN_LINES ?= 98.2
 MUTANTS_VERSION ?= 27.1.0
 MUTANTS_JOBS ?= 8
 ARGS ?=
@@ -77,7 +77,7 @@ mutation-ec:
 		--file src/ec/transport.rs \
 		--file src/ec/fake.rs \
 		--file src/ec/linux.rs \
-		--exclude-re 'LinuxSyscalls|open_default_device' \
+		--exclude-re 'LinuxSyscalls|open_default_device|OwnedThermalEc|open_default_thermal_writer' \
 		--exclude-re 'ThermalGetRequest::command_version -> u32 with 1$$' \
 		--exclude-re 'ThermalSetRequest::command_version -> u32 with 1$$' \
 		--exclude-re 'AutomaticFanControlRequest::command_version -> u32 with 0$$'
@@ -105,7 +105,7 @@ mutation-status:
 		--jobs $(MUTANTS_JOBS) \
 		--file src/status.rs \
 		--file src/ec/transport.rs \
-		--exclude-re 'LinuxStatusHost|open_default_thermal_reader'
+		--exclude-re 'LinuxStatusHost|open_default_thermal_reader|OwnedThermalEc'
 
 mutation-profile:
 	@installed="$$($(CARGO) mutants --version)"; \

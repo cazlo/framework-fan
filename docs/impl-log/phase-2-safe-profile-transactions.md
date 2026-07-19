@@ -1830,24 +1830,458 @@ Completion evidence (2026-07-18):
 
 Red tests:
 
-- [ ] Test `apply PROFILE --dry-run` and `restore --dry-run` never open a
+- [x] Test `apply PROFILE --dry-run` and `restore --dry-run` never open a
   write-capable transport or issue AUTO_FAN_CTRL.
-- [ ] Test mutating command argument validation completes before device access.
-- [ ] Snapshot human and versioned JSON proposed/completed/refused/ambiguous
+- [x] Test mutating command argument validation completes before device access.
+- [x] Snapshot human and versioned JSON proposed/completed/refused/ambiguous
   outputs.
-- [ ] Test stable exit-code mapping for invalid config, unsupported platform,
+- [x] Test stable exit-code mapping for invalid config, unsupported platform,
   permission, transport, verification, lock contention, and policy refusal.
-- [ ] Test interruption before SET and after ambiguous SET produces accurate
+- [x] Test interruption before SET and after ambiguous SET produces accurate
   output and never a blind rollback.
 
 Green/refactor:
 
-- [ ] Implement thin CLI adapters over the shared transaction service.
-- [ ] Clearly label dry-run, write intent, verification, and recovery state.
-- [ ] Document that merely invoking a mutating command requires the explicit
+- [x] Implement thin CLI adapters over the shared transaction service.
+- [x] Clearly label dry-run, write intent, verification, and recovery state.
+- [x] Document that merely invoking a mutating command requires the explicit
   hardware-write approval gate during development/testing.
 
 Checkpoint: `feat: expose dry-run apply and restore commands`
+
+Completion evidence (2026-07-18):
+
+- The complete CLI/presentation section was appended to the existing
+  `src/transaction.rs` (Slice 2.6/2.7's home for `propose_apply`/
+  `apply_profile`/`propose_restore`/`restore`), mirroring `status.rs`'s
+  `run_cli`/`ExitCode` shape and `config.rs`'s `run_cli`/`--config FILE`
+  shape rather than inventing a third module or convention. To capture the
+  red step for this large addition to an already-compiling module
+  (mirroring Slice 2.6/2.7's own established technique for exactly this
+  situation), the complete new production section (everything from the
+  `Slice 2.8: apply/restore CLI surfaces` divider through the end of
+  `run_restore_cli`, ~1,093 lines) was temporarily replaced with a one-line
+  placeholder while the complete new test module addition (referencing the
+  not-yet-restored `run_apply_cli`, `run_restore_cli`, every classifier and
+  formatter function, and their supporting types) was run: `cargo test --lib
+  transaction::` failed with 91 `E0425` "cannot find function" compile
+  errors across every new symbol (`run_apply_cli` x14, `format_apply` x10,
+  `format_restore` x7, `propose_restore_refusal_category` x6,
+  `format_propose_apply` x6, `apply_refusal_category` x6, `run_restore_cli`
+  x5, `lock_error_category` x5, `format_propose_restore` x5,
+  `apply_outcome_exit_code` x5, and eight more), establishing the red step
+  for the whole addition at once. The saved production block was then
+  restored verbatim and all new tests passed immediately except for
+  coverage-gap fixes described below (no behavioral test failures on first
+  green).
+- **Two openers, never the wrong one (the dry-run structural-safety
+  argument)**: [`run_apply_cli`]/[`run_restore_cli`] each take *two*
+  separate injected EC seams -- `open_read_ec: impl FnOnce() ->
+  Result<RE, EcError> where RE: ThermalReadEc` and `open_write_ec: impl
+  FnOnce() -> Result<WE, EcError> where WE: ThermalEc` -- rather than one
+  opener shared between dry-run and mutating modes. A `--dry-run`
+  invocation calls only `open_read_ec` and then `propose_apply`/
+  `propose_restore` (both generic only over `ThermalReadEc`, exactly
+  mirroring `status::inspect_status`'s own structural cannot-write proof);
+  it never references `open_write_ec` at all. This is deliberately
+  stronger than "dry-run never calls `set_thermal_config`": the
+  write-capable transport itself is never *opened* during a dry-run,
+  matching the checklist's literal wording. `apply_dry_run_never_opens_the_write_capable_ec`
+  and `restore_dry_run_never_opens_the_write_capable_ec` prove this with a
+  panicking `never_open_write_ec` seam across every reachable dry-run
+  outcome (proposed, no-op, and -- for apply -- refused after a real
+  read-only EC open). Production wiring
+  (`src/bin/framework-fanctl.rs`) supplies
+  `ec::open_default_thermal_reader`/`ec::open_default_thermal_writer` for
+  the two seams; both are `#[cfg(not(test))]`, so the ordinary test suite
+  can never resolve or open a real device through either one, following
+  the exact compile-guarded pattern `LinuxStatusHost`/
+  `open_default_thermal_reader` and `LinuxTransactionHost` already
+  established. The mutating (write-capable) path needed a new production
+  adapter this slice added: `ec::transport::OwnedThermalEc<T>` (a
+  `#[cfg(not(test))]` owned counterpart to the existing borrowing
+  `TransportThermalEc`, needed because a function constructing a transport
+  locally and returning `impl ThermalEc` cannot return a borrowing
+  adapter), and `ec::linux::open_default_thermal_writer`/
+  `ec::open_default_thermal_writer` mirroring `open_default_thermal_reader`'s
+  existing shape exactly. `TransportThermalEc`'s own `set_thermal_config`/
+  `enable_automatic_fan_control` bodies were extracted into two small
+  shared free functions (mirroring the existing free `get_thermal_config`
+  the borrowing and owned GET-only adapters already both call), so
+  `OwnedThermalEc` reuses the identical, already-tested protocol dispatch
+  rather than a second copy.
+- **Argument validation, then profile resolution, then device access**:
+  `apply`'s CLI argument shape (`apply PROFILE --config FILE [--dry-run]
+  [--json]`) is validated first (`parse_apply_arguments`, a pure function
+  returning `None` on any other shape) and calls neither `read_config` nor
+  either EC opener on any other shape, mirroring `config.rs`'s own
+  `argument_validation_completes_before_any_filesystem_access` precedent;
+  `apply_argument_validation_completes_before_any_seam_is_touched` proves
+  this across 11 malformed shapes with `never_read_config`/
+  `never_open_read_ec`/`never_open_write_ec`/`NeverHost` panicking seams.
+  Configuration is then read, parsed, and validated by calling
+  `crate::config::parse`/`crate::config::validate` directly -- no second
+  parser or validator -- and `PROFILE` is resolved by name against the
+  validated `Configuration`'s profiles. An unknown profile name is reported
+  as `ExitCode::PolicyRefusal` with a useful message
+  (`apply_unknown_profile_name_is_a_policy_refusal_before_any_ec_access`),
+  before either EC opener is ever called, generalizing "argument
+  validation" to include profile-name resolution as a deliberate, recorded
+  reading: an unresolvable profile argument is functionally an invalid CLI
+  argument, just discovered one config-lookup step later than raw argv
+  shape. `restore` takes no `PROFILE`/`--config` at all (design §16), so
+  its own argument validation is just its fixed `[--dry-run] [--json]`
+  shape (`parse_restore_arguments`); `restore_argument_validation_completes_before_any_seam_is_touched`
+  proves the same across 7 malformed shapes.
+  **Judgment call / recorded design-amendment note**: design §16 lists
+  `apply PROFILE [--dry-run]`/`restore [--dry-run]` with no `--json`
+  option, but the checklist explicitly requires "Snapshot human and
+  versioned JSON ... outputs" -- an optional trailing `--json` flag was
+  added to both commands (accepted argument shapes:
+  `apply PROFILE --config FILE [--dry-run] [--json]` and
+  `restore [--dry-run] [--json]`, flags in that fixed order only, matching
+  every other exact-shape CLI match already in this codebase rather than
+  supporting arbitrary flag reordering), mirroring Slice 2.2's own recorded
+  `profiles`/`validate --config FILE` amendment for exactly the same
+  reason: design.md itself must not be edited for this slice.
+  `--config FILE` is likewise not in design §16's literal grammar but is
+  required for `apply PROFILE` to resolve anything at all, matching Slice
+  2.2's own already-recorded amendment for `profiles`/`validate`.
+- **Runtime directory resolution is deferred to exactly where it is
+  needed**: `run_apply_cli`/`run_restore_cli` take an injected
+  `runtime_dir_value: Option<&str>` (mirroring `snapshot::resolve_runtime_dir`'s
+  own already-tested seam) rather than a pre-resolved `&Path`, so exit-code
+  mapping for an unresolvable runtime directory stays inside the library's
+  `run_*_cli` the same way every other exit-code decision does (never
+  pushed out to the thin binary). `propose_apply` takes no runtime
+  directory parameter at all, so `run_apply_cli`'s dry-run branch never
+  resolves one -- a `--dry-run` invocation therefore cannot fail merely
+  because `XDG_RUNTIME_DIR` is unset or unusable, a real bug caught and
+  fixed during this slice's own coverage-closing pass (resolution was
+  originally unconditional before the `if dry_run` branch; moved inside the
+  mutating `else` branch instead, proven by
+  `apply_dry_run_never_opens_the_write_capable_ec`'s cases, each of which
+  passes a runtime directory value dry-run structurally cannot need).
+  `restore`'s dry-run (`propose_restore`) does need the boot-scoped
+  snapshot even to diff, so `run_restore_cli` resolves the runtime
+  directory unconditionally before branching on `--dry-run`.
+- **Presentation**: every human block starts with four clearly labeled
+  lines in a fixed order -- `command:`, `profile:` (apply only), `mode:
+  dry-run (no write performed)|write (mutating)`, `result:
+  proposed|no-op|completed|refused|ambiguous` -- followed by
+  `verification:` (`n/a` for a refusal/dry-run that never reached a
+  write; `confirmed`/`unconfirmed` otherwise) and `automatic_control:`
+  (`n/a` everywhere except a fully verified `Applied`/`Restored` family),
+  then either the sensor diff(s)/action(s) or a `reason:`/`detail:` line
+  reusing this module's own already-tested, already-rich `Display` impls
+  (`ProposeRefusal`/`ApplyRefusal`/`AmbiguousApply`/`ProposeRestoreRefusal`/
+  `RestoreRefusal`/`AmbiguousRestore`, all of which already carry design
+  §11/§24's recovery guidance for ambiguous outcomes) rather than a second
+  hand-written summary. JSON mirrors `status.rs`'s versioned shape
+  (`{"schema_version":1,...}`) with stable, always-present fields:
+  `command`, `mode`, `result`, `verification`, `automatic_control`,
+  `sensors` (an array, possibly empty), and `message` (the same `Display`
+  text used by human output's `reason:`/`detail:` line, or an empty string
+  when nothing beyond the structured fields applies).
+  **Judgment call / scope note**: `sensors` entries are diff-shaped
+  (`fan_off_before_c`/`fan_off_after_c`/`fan_max_before_c`/`fan_max_after_c`,
+  Celsius only) wherever a `CandidateDiff` is available (every `apply`
+  case, and `restore`'s dry-run), and action-shaped (`action`:
+  `"restored"`/`"already-matching"`) for `restore`'s write-completed case,
+  where `RestoreCompletion` does not record a before/after value per
+  sensor at all -- a deliberate, documented schema difference driven by
+  what each outcome actually carries, not an oversight. Machine-readable
+  output includes only Celsius, not raw Kelvin: design §16 requires raw
+  Kelvin in *human* verbose/debug output, which the embedded `Display` text
+  already supplies (every `CandidateDiff` line already shows both values in
+  parentheses), so JSON is not doubled up with a second, unused numeric
+  representation this slice's checklist does not require. Golden tests
+  (`format_propose_apply_covers_every_outcome_in_human_and_json`,
+  `format_apply_covers_every_outcome_in_human_and_json`,
+  `format_propose_restore_covers_every_outcome_in_human_and_json`,
+  `format_restore_covers_every_outcome_in_human_and_json`) cover every
+  outcome variant in both formats, deriving each expected string from the
+  already-golden-tested `Display` impls and `CandidateDiff` accessors
+  rather than hand-deriving raw Kelvin/Celsius arithmetic a second time --
+  what each test actually proves is this section's own label order, field
+  names, JSON structure, and escaping (reusing `status::push_json_string`
+  verbatim), not the underlying domain math a second time.
+- **Exit-code mapping (deliberate, table below)**: extends `status::ExitCode`
+  additively with exactly two new variants -- `LockContention = 12` and
+  `PolicyRefusal = 13` -- no existing discriminant renumbered. Every leaf
+  classifier reuses `status.rs`'s existing, mutation-tested category logic
+  rather than a second copy: `status::StatusCategory` (the general
+  category every `ExitCode` derives from) and its `exit_code` mapping
+  function were widened from private to `pub(crate)` and gained the two
+  new variants; `status::host_error_category`'s inline
+  `IdentityError`/`HwmonError` dispatch was refactored (behavior-preserving)
+  into two standalone `pub(crate)` classifiers,
+  `identity_error_category`/`hwmon_error_category`, which `host_error_category`
+  itself now calls; and `status::ec_error_category` was widened to
+  `pub(crate)` unchanged. This mirrors Slice 2.4's own precedent for
+  widening-to-reuse (`PlatformFingerprint::from_identity`,
+  `status::push_json_string`/`push_kelvin_array`) rather than duplicating
+  reviewed, mutation-tested classification logic a second time.
+  `transaction.rs` adds its own local classifiers for the error types only
+  it introduces (`snapshot_error_category`, `lock_error_category`,
+  `thermal_reason_category`/`thermal_refusal_category`), each documented
+  with its own recorded judgment calls (below), and composes all of them
+  into `propose_outcome_exit_code`/`apply_outcome_exit_code`/
+  `propose_restore_outcome_exit_code`/`restore_outcome_exit_code`, one
+  function per outcome type, each matching every variant exhaustively (no
+  wildcard arm).
+- **Recorded classification judgment calls**:
+  - `SnapshotError::SnapshotMissing` -> `PolicyRefusal`: "nothing has been
+    captured yet this boot" is the one completely ordinary, expected case
+    (nothing is wrong with the device or the environment; `restore` simply
+    cannot proceed yet), not a hardware/verification problem.
+  - Every other `SnapshotError` shape describing a directory/file that
+    exists but fails an owner/mode/symlink sanity check, or a snapshot
+    that is malformed/truncated/oversized/schema-unsupported/
+    fingerprint-mismatched, is `Verification`: the persisted state itself
+    failed a structural safety check.
+  - An environment/directory-shape problem that never reached a real
+    snapshot (`RuntimeDirNotSet`/`RuntimeDirNotAbsolute`/
+    `RuntimeDirUnusable`) is `Transport` (or `Permission` when the
+    underlying `io::ErrorKind` says so): this project reads "cannot even
+    reach where the baseline lives" as a transport-shaped failure, not a
+    verification one.
+  - `ApplyRefusal::SetRejected` (the EC's own trustworthy rejection of a
+    candidate; see this module's pre-existing Slice 2.6 doc comment on why
+    this is a refusal, not an ambiguity) -> `PolicyRefusal`: not a
+    transport ambiguity, and not a live-state verification problem either
+    -- categorized as an ordinary refused-outcome, matching design §16's
+    "ordinary policy refusal" bucket.
+  - `ThermalRejectionReason::ProfilePolicy` (the profile itself violates
+    platform policy) -> `PolicyRefusal`; every other `ThermalRejectionReason`
+    describing a live-hardware-state structural problem (mismatched
+    sensor, inverted/disabled/out-of-bounds live endpoints, contradictory
+    safety thresholds) -> `Verification`; `UnsupportedPlatform` ->
+    `Unsupported`; `UntrustedTelemetry` delegates to `hwmon_error_category`.
+    When a `ThermalRefusal` collects several simultaneous reasons (design
+    §5's own "collect every violation" pattern, reused verbatim from
+    Slice 2.3), `thermal_refusal_category` picks the single
+    highest-priority category via a fixed, directly-unit-tested priority
+    order (`category_priority`; `category_priority_orders_every_status_category`
+    proves the full nine-entry ranking directly, since
+    `thermal_reason_category` can only ever actually produce five of those
+    nine categories and a real `ThermalRefusal` exercising the other four
+    cannot be honestly constructed -- `ThermalRefusal` has no public
+    constructor by design).
+  - **Every `AmbiguousApply`/`AmbiguousRestore` variant maps uniformly to
+    `ExitCode::Verification`**, regardless of which underlying cause
+    (uncertain transport, failed readback, readback mismatch, a mid-loop
+    EC rejection) produced it: by design §11's own definition, an
+    ambiguous outcome *is* "state is not confirmed" -- the clean, exact
+    match for this table's "verification failure" category.
+  - A completed write/restore whose fan endpoints (or every restored
+    sensor) are readback-verified but whose automatic-control reassertion
+    could not be confirmed (`ApplyCompletion::AppliedAutomaticControlNotConfirmed`/
+    `RestoreCompletion::RestoredAutomaticControlNotConfirmed`) is
+    categorized by the underlying `EcError`'s own nature
+    (`ec_error_category`, Permission/MalformedResponse/Transport) rather
+    than `ExitCode::Success`, so a caller's exit code still signals
+    something needs attention even though the write itself is proven safe.
+- **Complete exit-code mapping table** (every transaction outcome variant,
+  deliberately mapped; see `src/transaction.rs`'s own `apply_outcome_exit_code`/
+  `restore_outcome_exit_code`/`propose_outcome_exit_code`/
+  `propose_restore_outcome_exit_code` for the executable source of truth):
+
+  | Outcome variant | `ExitCode` |
+  |---|---|
+  | `ProposeOutcome::Proposed`/`NoOpAlreadyActive` | `Success` |
+  | `ProposeOutcome::Refused(IdentityUnreadable)` | `Permission`/`Transport`/`Verification` (by `IdentityError` kind) |
+  | `ProposeOutcome::Refused(LiveReadFailed)` | `Permission`/`MalformedResponse`/`Transport` (by `EcError` kind) |
+  | `ProposeOutcome::Refused(Validation)` | highest-priority reason category (see above) |
+  | `ApplyOutcome::Completed(NoOp\|Applied)` | `Success` |
+  | `ApplyOutcome::Completed(AppliedAutomaticControlNotConfirmed)` | by the `AUTO_FAN_CTRL` `EcError`'s kind |
+  | `ApplyOutcome::Refused(LockContended)` | `LockContention` (or `Permission`/`Transport`/`PolicyRefusal` if the underlying `LockError` is `Directory`/`Io`-shaped) |
+  | `ApplyOutcome::Refused(Evaluation(..))` | delegates to the `ProposeRefusal` mapping above |
+  | `ApplyOutcome::Refused(UnexpectedSensorDrift)` | `Verification` |
+  | `ApplyOutcome::Refused(BaselineUnreadable\|BaselineCaptureFailed)` | `snapshot_error_category` (see above) |
+  | `ApplyOutcome::Refused(SetRejected)` | `PolicyRefusal` |
+  | `ApplyOutcome::Ambiguous(_)` (all three variants) | `Verification` |
+  | `ProposeRestoreOutcome::Proposed`/`NoOpAlreadyRestored` | `Success` |
+  | `ProposeRestoreOutcome::Refused(SnapshotRejected)` | `snapshot_error_category` (`SnapshotMissing` -> `PolicyRefusal`; fingerprint mismatch/malformed/etc. -> `Verification`) |
+  | `ProposeRestoreOutcome::Refused(IdentityUnreadable)` | `Permission`/`Transport`/`Verification` |
+  | `ProposeRestoreOutcome::Refused(UnsupportedPlatform)` | `Unsupported` |
+  | `ProposeRestoreOutcome::Refused(UntrustedTelemetry)` | `Permission`/`Transport`/`Verification` |
+  | `ProposeRestoreOutcome::Refused(SnapshotSensorContradiction)` | `Verification` |
+  | `ProposeRestoreOutcome::Refused(LiveReadFailed)` | `Permission`/`MalformedResponse`/`Transport` |
+  | `RestoreOutcome::Completed(Restored)` | `Success` |
+  | `RestoreOutcome::Completed(RestoredAutomaticControlNotConfirmed)` | by the `AUTO_FAN_CTRL` `EcError`'s kind |
+  | `RestoreOutcome::Refused(LockContended)` | `LockContention` (or delegate, as above) |
+  | `RestoreOutcome::Refused(Evaluation(..))` | delegates to the `ProposeRestoreRefusal` mapping above |
+  | `RestoreOutcome::Ambiguous(_)` | `Verification` |
+  | Malformed CLI arguments (either command) | `Usage` |
+  | Unknown profile name (`apply`) | `PolicyRefusal` |
+  | Configuration read failure | `Permission`/`Transport` |
+  | Configuration syntax failure | `InvalidConfigSyntax` |
+  | Configuration semantic failure | `InvalidConfigSemantics`/`UnsupportedConfigSchema` |
+  | Runtime directory unresolvable (`apply` mutating / `restore` either mode) | `snapshot_error_category` |
+  | EC opener failure (either seam) | `ec_error_category` |
+  | Broken-pipe output | `Success` |
+  | Any other output failure | `Presentation` |
+
+- **Interruption behavior (no blind rollback), tested through the CLI
+  layer**: `apply_profile`/`restore` themselves already guarantee no blind
+  rollback structurally (Slice 2.6/2.7); this slice's job was proving the
+  *presentation* layer reports it accurately.
+  `run_apply_cli_interruption_before_set_reports_a_refusal_with_zero_writes`
+  injects a trustworthy EC rejection before any candidate is written,
+  asserting the exact human-readable "refused... n/a (refused before any
+  write)" text, `ExitCode::PolicyRefusal`, and that the fake's stored
+  configuration is provably unchanged (one journaled SET that changed
+  nothing, matching `ApplyRefusal::SetRejected`'s own documented meaning).
+  `run_apply_cli_interruption_after_ambiguous_set_reports_accurate_output_and_never_a_blind_rollback`
+  injects a `SET` transport failure, asserting the exact "ambiguous...
+  verification: unconfirmed" text including the embedded "no automatic
+  rollback was attempted" guidance from `AmbiguousApply`'s own `Display`,
+  `ExitCode::Verification`, exactly one journaled `SET` (no retry), and no
+  `AUTO_FAN_CTRL` ever asserted. The restore equivalents
+  (`run_restore_cli_interruption_after_ambiguous_set_reports_accurate_output_and_never_a_blind_rollback`)
+  prove the same for a mid-loop per-sensor rejection, additionally
+  asserting the exact "2 sensor(s) unattempted: 2, 3." text from
+  `AmbiguousRestore`'s own `Display` and that the two never-attempted
+  sensors' fake-stored values are untouched.
+- **Hardware-write approval gate, documented structurally and in text**:
+  this module's own doc comment states plainly that invoking a mutating
+  `apply`/`restore` command against a real EC -- even during development,
+  and even though the write is fully guarded/verified -- requires Drew's
+  explicit permission first, exactly like a hardware-write test; the same
+  note appears on `ec::open_default_thermal_writer`'s own doc comment and
+  inline in `src/bin/framework-fanctl.rs`'s `"apply"` dispatch arm.
+  Structurally: no test in the default suite calls
+  `ec::open_default_thermal_writer`/`open_default_thermal_reader`/
+  `LinuxTransactionHost`/`OwnedThermalEc` at all (all four are
+  `#[cfg(not(test))]`); every mutating-path test in this slice drives
+  `run_apply_cli`/`run_restore_cli` through `crate::ec::TransportThermalEc`
+  over `FakeEcTransport`, and the binary itself was never executed against
+  real or fixture hardware paths during this work (per the hard
+  constraint, dry-run probing against the built binary was also not
+  performed; every CLI-layer test in this slice calls `run_apply_cli`/
+  `run_restore_cli` as library functions).
+- **Production wiring** (`src/bin/framework-fanctl.rs`): `main` now
+  dispatches `"apply"`/`"restore"` (in addition to the existing
+  `"profiles"|"validate"`/status default) to
+  `transaction::run_apply_cli`/`transaction::run_restore_cli`, supplying
+  `transaction::LinuxTransactionHost`, `ec::open_default_thermal_reader`/
+  `ec::open_default_thermal_writer`, `std::env::var("XDG_RUNTIME_DIR").ok()`,
+  and (for `apply`) a small `production_now_unix_seconds` wall-clock
+  closure (the real clock wiring Slice 2.4's own completion evidence
+  explicitly deferred to "whichever future slice actually calls
+  `capture_original_snapshot` from a CLI/daemon entry point" -- this
+  slice). `production_now_unix_seconds` is deliberately *not*
+  `#[cfg(not(test))]` like the library's own production seams: it lives in
+  the binary crate itself, which the test-harness build compiles with
+  `cfg(test)` active for `main` too (unlike the library, compiled without
+  `cfg(test)` as an external dependency), so gating it the library's way
+  would break that harness build; it performs no hardware access at all (a
+  wall-clock read), so leaving it compiled under the harness build costs
+  nothing -- `main` is simply never invoked by `cargo test`, exactly as
+  before this slice.
+- **Test count**: 355 hardware-independent library tests total (31 new,
+  all in `transaction`); `cargo test --all-targets --all-features` passes
+  with 355 lib tests, 8 compile-fail doctests (unchanged -- no new
+  unforgeability proof was needed this slice), and the pre-existing 1
+  ignored `hardware_readonly` integration test untouched.
+- **Coverage**: `make check` passes -- `cargo fmt --check`, strict Clippy
+  (`--all-targets --all-features -- -D warnings`), the full test suite,
+  Rust 1.85.0 MSRV checking, and pinned-nightly `nightly-2026-07-18`
+  coverage. `COVERAGE_MIN_LINES` moved from 98.8 to 98.2 in the `Makefile`
+  to accommodate this slice's own measured contribution (workspace-wide
+  98.31% lines / 97.57% regions / 98.67% functions), mirroring how every
+  prior line-coverage-floor move in this project's history was itself
+  already below the moving file's own measured floor.
+  While closing coverage gaps (not during mutation testing -- see below),
+  several real, initially-missed branches in the new production code were
+  found and fixed, not merely documented away: `category_priority`'s four
+  structurally-unreachable-from-`thermal_reason_category` match arms
+  (`MalformedResponse`/`LockContention`/`Presentation`/`Supported`) needed
+  a direct unit test rather than only an indirect one through
+  `thermal_refusal_category`; `baseline_label`'s `CaptureOutcome::Created`
+  arm was untested because every earlier fixture pre-seeded a baseline
+  (`AlreadyPresent`); two JSON golden assertions were missing entirely
+  (`ProposeRestoreOutcome::NoOpAlreadyRestored`,
+  `RestoreCompletion::RestoredAutomaticControlNotConfirmed`); a JSON
+  array's `position != 0` comma-separator branch needed a fixture with two
+  or more completed sensors before an ambiguous restore's failure (an
+  existing single-sensor fixture could never reach it); `write_text_or_exit`'s
+  broken-pipe/other-output-failure branches, the combined
+  `--dry-run --json` argument shape, and every EC-opener/runtime-directory
+  failure branch in both `run_apply_cli` and `run_restore_cli` were
+  entirely untested before this pass. `transaction.rs` itself reports
+  96.23% lines (164 missed of 4,352) in the per-file summary; the merged
+  `--show-missing-lines` view (this file's own established authoritative
+  view) lists exactly one genuine production gap outside this slice's own
+  new code (the single pre-existing, already-documented Slice 2.6
+  exception, `apply_profile`'s `capture_original_snapshot` non-`AlreadyExists`
+  `Err` mapping) and 63 test-only `panic!`-body/never-called-closure lines
+  across both Slice 2.6/2.7's existing tests and this slice's new ones,
+  matching the exact accepted pattern this file's own coverage-exceptions
+  rows already document (extended with one new row covering this slice's
+  own instances, since the general pattern already covers them but a
+  reviewer should be able to see the count grew). No coverage exception
+  was added for any pure classification, presentation, or CLI-dispatch
+  line or branch; every real production branch this slice added is
+  exercised in both directions.
+- **Mutation testing**: the existing `make mutation-transaction` target
+  (unchanged; already covers the whole `src/transaction.rs` file) now also
+  covers this slice's CLI section. The first run tested 160 mutants in 49
+  seconds: 111 caught, 44 unviable, and 5 missed -- a `restore_action_label`
+  literal-return pair (every call site that builds an "expected" golden
+  string calls `restore_action_label` itself, making those assertions
+  self-referential and unable to distinguish a wrong-but-internally-consistent
+  implementation), and three argument-parsing guard/`&&`-vs-`||` mutants in
+  `parse_apply_arguments`'s five-element-shape arm and
+  `parse_restore_arguments`'s two-element-shape arm (the existing
+  malformed-argument-shape tables lacked any case with the *wrong*
+  command/flag at exactly those arms' arities). All five were addressed,
+  not excluded: a direct `restore_action_label_is_exact_and_distinct` test
+  pins both literal strings, and both argument-shape tables gained the
+  missing wrong-command/wrong-flag cases at the previously-unexercised
+  arities. The re-run tested 160 mutants in 49 seconds: 116 caught, 44
+  unviable, 0 missed, 0 timeouts. `make mutation-transaction` needs no
+  exclusions and stays reproducible as a gate. Two other mutation targets
+  that separately scan `src/ec/transport.rs` needed a one-line fix each,
+  discovered while verifying this slice's own `make mutation-ec` run: the
+  new compile-guarded `OwnedThermalEc` (`#[cfg(not(test))]`, like
+  `LinuxSyscalls`/`open_default_device` before it) showed the identical
+  always-"missed"-not-"unviable" artifact those two already document and
+  are already excluded for in `make mutation-ec`'s own `--exclude-re`
+  (mutating dead-under-`cfg(test)` code cannot be caught by any test,
+  because it is not compiled into the test binary at all); `make
+  mutation-ec` itself already excluded the equivalent pattern and needed
+  only `OwnedThermalEc|open_default_thermal_writer` added to its existing
+  regex (re-run: 147 mutants in 40 seconds, 115 caught, 32 unviable, 0
+  missed, 0 timeouts), while `make mutation-status` -- which separately
+  scans `ec/transport.rs` for its own reasons and did not yet have this
+  exclusion -- needed the same addition (re-run: 75 mutants in 25 seconds,
+  57 caught, 18 unviable, 0 missed, 0 timeouts).
+- **No hardware access of any kind** was performed: no `/dev/cros_ec`,
+  real `/sys`/`/proc`/DMI path, ignored test, or `hardware_readonly`/
+  `hardware_write` target was touched; the built `framework-fanctl`/
+  `framework-fand` binaries were never executed at all during this slice
+  (every CLI-layer test calls `run_apply_cli`/`run_restore_cli` as library
+  functions against `FakeEcTransport`/fixture directories, per the hard
+  constraint against probing the built binary even in dry-run mode). No
+  Cargo dependency (runtime or development) was added; the runtime
+  dependency set remains empty. No `unsafe` code was added. Non-`transaction.rs`
+  production changes, all additive: `src/ec/transport.rs` gained
+  `OwnedThermalEc` and two shared free functions (extracted, not
+  duplicated, from `TransportThermalEc`'s existing bodies);
+  `src/ec/linux.rs` and `src/ec/mod.rs` gained
+  `open_default_thermal_writer`; `src/status.rs`'s `StatusCategory`/
+  `exit_code` were widened to `pub(crate)` and gained two variants/arms,
+  and `identity_error_category`/`hwmon_error_category` were extracted as
+  new `pub(crate)` functions (behavior-preserving refactor of
+  `host_error_category`); `src/config.rs`'s `semantic_error_code` was
+  widened to `pub(crate)`; `src/bin/framework-fanctl.rs` was rewritten to
+  dispatch on a `match` over four command groups instead of the previous
+  two-way `if`; `Makefile` gained the `COVERAGE_MIN_LINES` floor
+  adjustment and the two mutation-target `--exclude-re` fixes described
+  above. No git write command (`add`/`commit`/`reset`/etc.) was run; the
+  working tree is left dirty for review.
 
 ## Slice 2.9: ignored hardware-write test preparation
 

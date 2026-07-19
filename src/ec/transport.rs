@@ -238,31 +238,11 @@ impl<T: EcTransport> ThermalEc for TransportThermalEc<'_, T> {
         sensor: SensorIndex,
         config: &ThermalConfig,
     ) -> Result<(), EcError> {
-        let request = ThermalSetRequest::new(sensor, config);
-        let response = self
-            .transport
-            .execute(EcCommand::new(
-                request.command_version(),
-                request.command_id(),
-                request.payload(),
-                request.response_capacity(),
-            ))
-            .map_err(map_transport_error)?;
-        require_empty_response(&response)
+        set_thermal_config(self.transport, sensor, config)
     }
 
     fn enable_automatic_fan_control(&mut self) -> Result<(), EcError> {
-        let request = AutomaticFanControlRequest::new();
-        let response = self
-            .transport
-            .execute(EcCommand::new(
-                request.command_version(),
-                request.command_id(),
-                request.payload(),
-                request.response_capacity(),
-            ))
-            .map_err(map_transport_error)?;
-        require_empty_response(&response)
+        enable_automatic_fan_control(self.transport)
     }
 }
 
@@ -283,6 +263,56 @@ impl<T: EcTransport> ThermalReadEc for TransportThermalReadEc<T> {
     }
 }
 
+/// Adapter which owns a complete write-capable view of an underlying
+/// transport, unlike [`TransportThermalEc`] which only ever borrows one.
+///
+/// Slice 2.8's production mutating-command wiring
+/// ([`crate::ec::open_default_thermal_writer`]) needs a function that
+/// constructs a transport locally and returns `impl ThermalEc` to its
+/// caller; a borrowing adapter cannot outlive that local variable, so this
+/// type exists for exactly the same reason [`TransportThermalReadEc`] is
+/// already owned rather than borrowing. Every fake-backed test in this crate
+/// continues to use the borrowing [`TransportThermalEc`], which this type
+/// does not replace.
+///
+/// `#[cfg(not(test))]`: this type has exactly one caller
+/// ([`crate::ec::linux::open_default_thermal_writer`]), itself absent from
+/// unit-test builds like every other production device-opening constructor
+/// in this crate (`LinuxStatusHost`, `open_default_thermal_reader`,
+/// `LinuxTransactionHost`); gating the adapter the same way keeps it from
+/// being reported as genuinely dead code under the ordinary test
+/// configuration, where nothing else has any reason to construct it.
+#[cfg(not(test))]
+pub(crate) struct OwnedThermalEc<T> {
+    transport: T,
+}
+
+#[cfg(not(test))]
+impl<T> OwnedThermalEc<T> {
+    pub(crate) const fn new(transport: T) -> Self {
+        Self { transport }
+    }
+}
+
+#[cfg(not(test))]
+impl<T: EcTransport> ThermalEc for OwnedThermalEc<T> {
+    fn get_thermal_config(&mut self, sensor: SensorIndex) -> Result<ThermalConfig, EcError> {
+        get_thermal_config(&mut self.transport, sensor)
+    }
+
+    fn set_thermal_config(
+        &mut self,
+        sensor: SensorIndex,
+        config: &ThermalConfig,
+    ) -> Result<(), EcError> {
+        set_thermal_config(&mut self.transport, sensor, config)
+    }
+
+    fn enable_automatic_fan_control(&mut self) -> Result<(), EcError> {
+        enable_automatic_fan_control(&mut self.transport)
+    }
+}
+
 fn get_thermal_config(
     transport: &mut impl EcTransport,
     sensor: SensorIndex,
@@ -297,6 +327,36 @@ fn get_thermal_config(
         ))
         .map_err(map_transport_error)?;
     ThermalConfig::decode_get_response(&response).map_err(EcError::MalformedResponse)
+}
+
+fn set_thermal_config(
+    transport: &mut impl EcTransport,
+    sensor: SensorIndex,
+    config: &ThermalConfig,
+) -> Result<(), EcError> {
+    let request = ThermalSetRequest::new(sensor, config);
+    let response = transport
+        .execute(EcCommand::new(
+            request.command_version(),
+            request.command_id(),
+            request.payload(),
+            request.response_capacity(),
+        ))
+        .map_err(map_transport_error)?;
+    require_empty_response(&response)
+}
+
+fn enable_automatic_fan_control(transport: &mut impl EcTransport) -> Result<(), EcError> {
+    let request = AutomaticFanControlRequest::new();
+    let response = transport
+        .execute(EcCommand::new(
+            request.command_version(),
+            request.command_id(),
+            request.payload(),
+            request.response_capacity(),
+        ))
+        .map_err(map_transport_error)?;
+    require_empty_response(&response)
 }
 
 const fn map_transport_error(error: TransportError) -> EcError {

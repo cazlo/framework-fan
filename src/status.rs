@@ -244,6 +244,16 @@ pub enum ExitCode {
     /// Configuration declared a schema version this program does not
     /// support.
     UnsupportedConfigSchema = 11,
+    /// A mutating command (`apply`/`restore`) could not acquire the
+    /// process-local mutation lock because another process, or this one
+    /// re-entrantly, already holds it (Slice 2.8, design §21).
+    LockContention = 12,
+    /// A mutating command was refused for an ordinary policy reason that is
+    /// none of this table's other, more specific categories: an unknown
+    /// profile name, an EC's own trustworthy rejection of a candidate, or no
+    /// boot-scoped baseline having been captured yet to restore from (Slice
+    /// 2.8, design §16's "ordinary policy refusal").
+    PolicyRefusal = 13,
 }
 
 impl ExitCode {
@@ -254,8 +264,20 @@ impl ExitCode {
     }
 }
 
+/// The general-purpose category every stable [`ExitCode`] is derived from.
+///
+/// `pub(crate)`, not private: [`crate::transaction`]'s Slice 2.8 CLI
+/// presentation layer reuses this exact classification (and the leaf-error
+/// classifiers below) for `apply`/`restore` rather than duplicating a second
+/// category enum and a second copy of "is this permission-denied read
+/// transport or verification," mirroring how Slice 2.4 already widened
+/// [`push_json_string`]/[`push_kelvin_array`] for the identical reason.
+/// `LockContention` and `PolicyRefusal` exist only for that reuse: no
+/// [`StatusReport`] ever produces either, so [`report_category`] never
+/// returns them, but placing them here keeps this crate's exit-code table
+/// defined in exactly one place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StatusCategory {
+pub(crate) enum StatusCategory {
     Supported,
     Unsupported,
     Permission,
@@ -263,9 +285,13 @@ enum StatusCategory {
     MalformedResponse,
     Presentation,
     Verification,
+    /// See [`ExitCode::LockContention`].
+    LockContention,
+    /// See [`ExitCode::PolicyRefusal`].
+    PolicyRefusal,
 }
 
-const fn exit_code(category: StatusCategory) -> ExitCode {
+pub(crate) const fn exit_code(category: StatusCategory) -> ExitCode {
     match category {
         StatusCategory::Supported => ExitCode::Success,
         StatusCategory::Unsupported => ExitCode::Unsupported,
@@ -274,6 +300,8 @@ const fn exit_code(category: StatusCategory) -> ExitCode {
         StatusCategory::MalformedResponse => ExitCode::MalformedResponse,
         StatusCategory::Presentation => ExitCode::Presentation,
         StatusCategory::Verification => ExitCode::Verification,
+        StatusCategory::LockContention => ExitCode::LockContention,
+        StatusCategory::PolicyRefusal => ExitCode::PolicyRefusal,
     }
 }
 
@@ -295,23 +323,58 @@ fn report_category(report: &StatusReport) -> StatusCategory {
     }
 }
 
-fn host_error_category(error: &StatusHostError) -> StatusCategory {
+/// Categorizes a platform-identity read/parse failure: a permission-denied
+/// filesystem read is [`StatusCategory::Permission`], any other read failure
+/// is [`StatusCategory::Transport`], and a structurally invalid value is
+/// [`StatusCategory::Verification`].
+///
+/// `pub(crate)`: shared with [`crate::transaction`]'s Slice 2.8 CLI
+/// presentation layer; see [`StatusCategory`]'s own doc comment.
+pub(crate) const fn identity_error_category(error: &IdentityError) -> StatusCategory {
     match error {
-        StatusHostError::Identity(IdentityError::Read { kind, .. })
-        | StatusHostError::Hwmon(HwmonError::Read { kind, .. }) => {
-            if *kind == ReadFailureKind::PermissionDenied {
-                StatusCategory::Permission
-            } else {
-                StatusCategory::Transport
-            }
-        }
-        StatusHostError::Identity(IdentityError::Invalid { .. }) | StatusHostError::Hwmon(_) => {
-            StatusCategory::Verification
-        }
+        IdentityError::Read { kind, .. } => read_failure_category(*kind),
+        IdentityError::Invalid { .. } => StatusCategory::Verification,
     }
 }
 
-fn ec_error_category(error: &EcError) -> StatusCategory {
+/// Categorizes a hwmon discovery/mapping/sampling failure with the
+/// identical read-failure-kind split [`identity_error_category`] uses; every
+/// other `HwmonError` variant (missing/duplicate/malformed sensor mapping)
+/// is [`StatusCategory::Verification`].
+///
+/// `pub(crate)`: shared with [`crate::transaction`]'s Slice 2.8 CLI
+/// presentation layer; see [`StatusCategory`]'s own doc comment.
+pub(crate) const fn hwmon_error_category(error: &HwmonError) -> StatusCategory {
+    match error {
+        HwmonError::Read { kind, .. } => read_failure_category(*kind),
+        _ => StatusCategory::Verification,
+    }
+}
+
+const fn read_failure_category(kind: ReadFailureKind) -> StatusCategory {
+    if matches!(kind, ReadFailureKind::PermissionDenied) {
+        StatusCategory::Permission
+    } else {
+        StatusCategory::Transport
+    }
+}
+
+fn host_error_category(error: &StatusHostError) -> StatusCategory {
+    match error {
+        StatusHostError::Identity(error) => identity_error_category(error),
+        StatusHostError::Hwmon(error) => hwmon_error_category(error),
+    }
+}
+
+/// Categorizes a live EC command failure: a permission-denied syscall or a
+/// controller-level access-denial is [`StatusCategory::Permission`], a
+/// malformed response is [`StatusCategory::MalformedResponse`], and every
+/// other syscall/controller/transport-response failure is
+/// [`StatusCategory::Transport`].
+///
+/// `pub(crate)`: shared with [`crate::transaction`]'s Slice 2.8 CLI
+/// presentation layer; see [`StatusCategory`]'s own doc comment.
+pub(crate) fn ec_error_category(error: &EcError) -> StatusCategory {
     match error {
         EcError::Syscall(failure)
             if failure.category() == crate::ec::SyscallFailureCategory::PermissionDenied =>
@@ -1022,6 +1085,8 @@ mod tests {
             ),
             (StatusCategory::Presentation, ExitCode::Presentation),
             (StatusCategory::Verification, ExitCode::Verification),
+            (StatusCategory::LockContention, ExitCode::LockContention),
+            (StatusCategory::PolicyRefusal, ExitCode::PolicyRefusal),
         ];
         for (category, expected) in cases {
             assert_eq!(exit_code(category), expected);
@@ -1243,9 +1308,13 @@ mod tests {
             ExitCode::MalformedResponse,
             ExitCode::Presentation,
             ExitCode::Verification,
+            ExitCode::LockContention,
+            ExitCode::PolicyRefusal,
         ] {
             assert_eq!(code.get(), code as u8);
         }
+        assert_eq!(ExitCode::LockContention.get(), 12);
+        assert_eq!(ExitCode::PolicyRefusal.get(), 13);
 
         let identity_invalid = invalid_identity_error();
         let hwmon_permission = hwmon_permission_error();

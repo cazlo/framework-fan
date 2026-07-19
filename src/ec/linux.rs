@@ -16,7 +16,7 @@ use super::transport::{
     TransportResponseError,
 };
 #[cfg(not(test))]
-use super::transport::{ThermalReadEc, TransportThermalReadEc};
+use super::transport::{OwnedThermalEc, ThermalEc, ThermalReadEc, TransportThermalReadEc};
 
 const HEADER_FIELD_COUNT: usize = 5;
 const COMMAND_HEADER_SIZE: usize = HEADER_FIELD_COUNT * size_of::<u32>();
@@ -265,6 +265,15 @@ impl LinuxEcTransport<LinuxSyscalls> {
 #[cfg(not(test))]
 pub(super) fn open_default_thermal_reader() -> Result<impl ThermalReadEc, EcError> {
     LinuxEcTransport::open_default_device().map(TransportThermalReadEc::new)
+}
+
+/// Opens the production EC device behind a complete, write-capable
+/// [`ThermalEc`]. See [`open_default_thermal_reader`]'s identical shape;
+/// this is Slice 2.8's mutating-command counterpart, used only by
+/// `apply`/`restore`'s non-dry-run CLI path (`src/transaction.rs`).
+#[cfg(not(test))]
+pub(super) fn open_default_thermal_writer() -> Result<impl ThermalEc, EcError> {
+    LinuxEcTransport::open_default_device().map(OwnedThermalEc::new)
 }
 
 impl<S: Syscalls> EcTransport for LinuxEcTransport<S> {

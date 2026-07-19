@@ -271,6 +271,7 @@
 
 use std::error::Error;
 use std::fmt::{self, Write as _};
+use std::io::{self, Write};
 use std::path::Path;
 
 use crate::ec::protocol::{EcFailure, ThermalConfig};
@@ -284,9 +285,13 @@ use crate::platform::{
 };
 use crate::profile::Profile;
 use crate::snapshot::{self, CaptureOutcome, OriginalSnapshot, SnapshotError};
+use crate::status::{
+    ExitCode, OutputFormat, StatusCategory, ec_error_category, exit_code, hwmon_error_category,
+    identity_error_category, push_json_string,
+};
 use crate::thermal::{
     CandidateDiff, CandidateOutcome, SafetyContradiction, SensorIndex, ThermalRefusal,
-    ValidatedCandidate, safety_contradictions, validate_candidate,
+    ThermalRejectionReason, ValidatedCandidate, safety_contradictions, validate_candidate,
 };
 
 /// Injected identity/telemetry capability shared by [`propose_apply`] and
@@ -1520,14 +1525,1107 @@ pub fn restore<E: ThermalEc>(
     }
 }
 
+// ---------------------------------------------------------------------
+// Slice 2.8: apply/restore CLI surfaces.
+// ---------------------------------------------------------------------
+//
+// This section is `framework-fanctl apply`/`restore`'s complete presentation
+// and exit-code layer, mirroring `status.rs`'s `run_cli`/`format_report`/
+// `ExitCode` shape and `config.rs`'s `run_cli`/`--config FILE` shape rather
+// than inventing a third convention.
+//
+// # Two openers, never the wrong one
+//
+// [`run_apply_cli`] and [`run_restore_cli`] each take *two* separate EC
+// opener seams -- `open_read_ec: impl FnOnce() -> Result<RE, EcError> where
+// RE: ThermalReadEc` and `open_write_ec: impl FnOnce() -> Result<WE,
+// EcError> where WE: ThermalEc` -- rather than one. A `--dry-run` invocation
+// calls only `open_read_ec` and then [`propose_apply`]/[`propose_restore`]
+// (both generic only over `ThermalReadEc`, exactly like
+// [`crate::status::inspect_status`]'s own structural proof); it never even
+// references `open_write_ec`, which this module's own tests assert with a
+// panicking seam. A non-dry-run invocation calls only `open_write_ec` and
+// then [`apply_profile`]/[`restore`]. This is deliberately stronger than
+// merely not *calling* [`crate::ec::ThermalEc::set_thermal_config`] during a
+// dry-run: the write-capable transport itself is never opened, matching the
+// checklist's literal requirement ("never open a write-capable transport").
+// Production wiring (`src/bin/framework-fanctl.rs`) supplies
+// [`crate::ec::open_default_thermal_reader`] and
+// [`crate::ec::open_default_thermal_writer`] for the two seams; both are
+// `#[cfg(not(test))]`, so the ordinary test suite can never resolve or open
+// a real device through either one, following the exact compile-guarded
+// pattern `LinuxStatusHost`/`open_default_thermal_reader` and
+// `LinuxTransactionHost` already established.
+//
+// # Argument validation, then profile resolution, then device access
+//
+// `apply`'s CLI argument shape (exactly `apply PROFILE --config FILE
+// [--dry-run] [--json]`) is validated first and calls neither
+// `read_config` nor either opener on any other shape, mirroring
+// `config.rs`'s own `argument_validation_completes_before_any_filesystem_access`
+// precedent. Configuration is then read, parsed, and validated (reusing
+// [`crate::config::parse`]/[`crate::config::validate`] verbatim -- no second
+// parser or validator), and `PROFILE` is resolved against the validated
+// [`crate::config::Configuration`]'s named profiles. An unknown profile name
+// is reported as [`ExitCode::PolicyRefusal`] with a useful message -- and,
+// like every earlier failure in this sequence, before either EC opener is
+// ever called. `restore` takes no `PROFILE`/`--config` at all (design §16),
+// so its own argument validation is just its fixed `[--dry-run] [--json]`
+// shape.
+//
+// # A hardware-write approval gate applies during development
+//
+// This module's own tests -- and every test in this crate's default suite
+// -- exercise the non-dry-run `apply`/`restore` paths exclusively through
+// [`crate::ec::fake::FakeEcTransport`], never through
+// [`crate::ec::open_default_thermal_writer`] or any other real transport.
+// Per `AGENTS.md`'s hardware authority section, actually invoking a
+// mutating `framework-fanctl apply`/`restore` command against a real EC --
+// even during development or manual testing, and even though the resulting
+// write is fully guarded, verified, and (for `restore`) itself a recovery
+// path -- requires Drew's explicit permission in the current conversation
+// before the command is run, exactly like a hardware-write test. This is
+// documented here, in each production opener's own doc comment
+// (`crate::ec::open_default_thermal_writer`), and in the CLI's own usage
+// text below.
+
+/// Formats a `--json` versioned message payload shared by every refused or
+/// ambiguous outcome below: `{"schema_version":1,"command":"...",
+/// ...,"message":"<Display text>"}`. Kept as one small shared tail so every
+/// JSON encoder in this section agrees on how a free-text detail is quoted.
+fn push_message_json(output: &mut String, message: &str) {
+    output.push_str("\"message\":");
+    push_json_string(output, message);
+}
+
+/// One `apply`/`restore` dry-run or completed sensor entry's before/after
+/// Celsius fan endpoints, reused by every JSON encoder below that has a
+/// [`CandidateDiff`] available (`apply`'s dry-run and write-completed
+/// cases, and `restore`'s dry-run case).
+fn push_diff_sensor_json(output: &mut String, diff: &CandidateDiff) {
+    write!(
+        output,
+        "{{\"index\":{},\"fan_off_before_c\":{},\"fan_off_after_c\":{},\"fan_max_before_c\":{},\"fan_max_after_c\":{}}}",
+        diff.sensor().get(),
+        diff.fan_off_before().get(),
+        diff.fan_off_after().get(),
+        diff.fan_max_before().get(),
+        diff.fan_max_after().get(),
+    )
+    .expect("string write");
+}
+
+/// One restored sensor's final action, used only by `restore`'s
+/// write-completed JSON (no before/after values are available there; see
+/// [`RestoreCompletion`]'s own doc comment).
+fn push_restored_sensor_json(output: &mut String, sensor: RestoredSensor) {
+    write!(
+        output,
+        "{{\"index\":{},\"action\":\"{}\"}}",
+        sensor.sensor.get(),
+        restore_action_label(sensor.action),
+    )
+    .expect("string write");
+}
+
+const fn restore_action_label(action: RestoreAction) -> &'static str {
+    match action {
+        RestoreAction::AlreadyMatching => "already-matching",
+        RestoreAction::Restored => "restored",
+    }
+}
+
+const fn baseline_label(outcome: &CaptureOutcome) -> &'static str {
+    match outcome {
+        CaptureOutcome::Created(_) => "created-this-boot",
+        CaptureOutcome::AlreadyPresent => "already-present-this-boot",
+    }
+}
+
+// ---- Exit-code category classification -------------------------------
+//
+// Every classifier below returns the shared `StatusCategory`
+// (`crate::status`, widened for exactly this reuse in Slice 2.8) rather than
+// a second, parallel category enum, and every outcome-level function ends
+// by calling `crate::status::exit_code` -- the same single, additively
+// extended table `status.rs`/`config.rs` already use. No renumbering: Slice
+// 2.8 only adds `ExitCode::LockContention` (12) and `ExitCode::PolicyRefusal`
+// (13) to the existing table.
+
+fn io_error_kind_category(kind: io::ErrorKind) -> StatusCategory {
+    if kind == io::ErrorKind::PermissionDenied {
+        StatusCategory::Permission
+    } else {
+        StatusCategory::Transport
+    }
+}
+
+/// Categorizes every [`SnapshotError`] shape. Recorded judgment calls (see
+/// `docs/impl-log/phase-2-safe-profile-transactions.md`'s Slice 2.8
+/// completion evidence for the full table and rationale): an environment/
+/// directory-shape problem that never reached a real snapshot is
+/// [`StatusCategory::Transport`] (or [`StatusCategory::Permission`] when the
+/// underlying [`io::ErrorKind`] says so); a directory or file that exists
+/// but fails an owner/mode/symlink sanity check, or a snapshot that is
+/// malformed, truncated, oversized, schema-unsupported, or
+/// fingerprint-mismatched, is [`StatusCategory::Verification`] (the
+/// persisted state itself failed a structural safety check); and "nothing
+/// has been captured yet this boot" -- the one completely ordinary,
+/// expected-in-practice case -- is [`StatusCategory::PolicyRefusal`] (there
+/// is nothing wrong with the device or the environment; `restore` simply
+/// cannot proceed yet).
+fn snapshot_error_category(error: &SnapshotError) -> StatusCategory {
+    match error {
+        SnapshotError::RuntimeDirNotSet | SnapshotError::RuntimeDirNotAbsolute(_) => {
+            StatusCategory::Transport
+        }
+        SnapshotError::RuntimeDirUnusable(kind)
+        | SnapshotError::Io(kind)
+        | SnapshotError::Rename(kind) => io_error_kind_category(*kind),
+        SnapshotError::RuntimeDirEscape | SnapshotError::RuntimeDirWrongOwnerOrMode => {
+            StatusCategory::Verification
+        }
+        SnapshotError::SnapshotMissing => StatusCategory::PolicyRefusal,
+        SnapshotError::SnapshotEscape
+        | SnapshotError::SnapshotNotRegularFile
+        | SnapshotError::SnapshotWrongOwnerOrMode
+        | SnapshotError::SnapshotTooLarge { .. }
+        | SnapshotError::Truncated
+        | SnapshotError::Malformed(_)
+        | SnapshotError::UnsupportedSchemaVersion(_)
+        | SnapshotError::FingerprintMismatch(_) => StatusCategory::Verification,
+    }
+}
+
+/// Categorizes a [`LockError`]: genuine contention is
+/// [`ExitCode::LockContention`]'s own driving category; every other shape
+/// delegates to the classifier for its wrapped cause.
+fn lock_error_category(error: &LockError) -> StatusCategory {
+    match error {
+        LockError::Directory(error) => snapshot_error_category(error),
+        LockError::Io(kind) => io_error_kind_category(*kind),
+        LockError::Contended { .. } => StatusCategory::LockContention,
+    }
+}
+
+/// Fixed priority order [`thermal_refusal_category`] uses to pick one
+/// category when [`ThermalRefusal`] collected several simultaneous reasons,
+/// mirroring [`crate::status::report_category`]'s own `min_by_key` pattern
+/// over a `Partial` status report's several thermal GET failures: the most
+/// actionable/severe category wins.
+const fn category_priority(category: StatusCategory) -> u8 {
+    match category {
+        StatusCategory::Permission => 0,
+        StatusCategory::Unsupported => 1,
+        StatusCategory::Verification => 2,
+        StatusCategory::PolicyRefusal => 3,
+        StatusCategory::MalformedResponse => 4,
+        StatusCategory::Transport => 5,
+        StatusCategory::LockContention => 6,
+        StatusCategory::Presentation => 7,
+        StatusCategory::Supported => 8,
+    }
+}
+
+/// Categorizes one [`ThermalRejectionReason`]: an unsupported platform
+/// reuses [`StatusCategory::Unsupported`]; untrusted telemetry delegates to
+/// [`hwmon_error_category`]; every live-state structural safety violation
+/// (mismatched sensor, inverted/disabled/out-of-bounds live endpoints,
+/// contradictory safety thresholds) is [`StatusCategory::Verification`]; and
+/// the profile itself violating platform policy is
+/// [`StatusCategory::PolicyRefusal`] -- the "ordinary policy refusal"
+/// design §16 names, distinct from a live-hardware verification problem.
+fn thermal_reason_category(reason: &ThermalRejectionReason) -> StatusCategory {
+    match reason {
+        ThermalRejectionReason::UnsupportedPlatform(_) => StatusCategory::Unsupported,
+        ThermalRejectionReason::UntrustedTelemetry(error) => hwmon_error_category(error),
+        ThermalRejectionReason::LiveSensorMismatch { .. }
+        | ThermalRejectionReason::LiveEndpointsInverted { .. }
+        | ThermalRejectionReason::LiveSensorDisabled { .. }
+        | ThermalRejectionReason::LiveFanMaxNotBelowHostWarning { .. }
+        | ThermalRejectionReason::ContradictorySafetyThresholds(_) => StatusCategory::Verification,
+        ThermalRejectionReason::ProfilePolicy(_) => StatusCategory::PolicyRefusal,
+    }
+}
+
+fn thermal_refusal_category(refusal: &ThermalRefusal) -> StatusCategory {
+    refusal
+        .reasons()
+        .iter()
+        .map(thermal_reason_category)
+        .min_by_key(|category| category_priority(*category))
+        .unwrap_or(StatusCategory::Verification)
+}
+
+fn propose_refusal_category(refusal: &ProposeRefusal) -> StatusCategory {
+    match refusal {
+        ProposeRefusal::IdentityUnreadable(error) => identity_error_category(error),
+        ProposeRefusal::LiveReadFailed { error, .. } => ec_error_category(error),
+        ProposeRefusal::Validation(refusal) => thermal_refusal_category(refusal),
+    }
+}
+
+fn apply_refusal_category(refusal: &ApplyRefusal) -> StatusCategory {
+    match refusal {
+        ApplyRefusal::LockContended(error) => lock_error_category(error),
+        ApplyRefusal::Evaluation(refusal) => propose_refusal_category(refusal),
+        ApplyRefusal::UnexpectedSensorDrift(_) => StatusCategory::Verification,
+        ApplyRefusal::BaselineUnreadable(error) | ApplyRefusal::BaselineCaptureFailed(error) => {
+            snapshot_error_category(error)
+        }
+        // The EC's own trustworthy rejection of a candidate: not a
+        // transport ambiguity (see this module's own "SET EC failure is a
+        // refusal, not an ambiguity" doc comment above), and not a
+        // live-state verification problem either -- categorized as an
+        // ordinary policy refusal.
+        ApplyRefusal::SetRejected { .. } => StatusCategory::PolicyRefusal,
+    }
+}
+
+fn propose_restore_refusal_category(refusal: &ProposeRestoreRefusal) -> StatusCategory {
+    match refusal {
+        ProposeRestoreRefusal::SnapshotRejected(error) => snapshot_error_category(error),
+        ProposeRestoreRefusal::IdentityUnreadable(error) => identity_error_category(error),
+        ProposeRestoreRefusal::UnsupportedPlatform(_) => StatusCategory::Unsupported,
+        ProposeRestoreRefusal::UntrustedTelemetry(error) => hwmon_error_category(error),
+        ProposeRestoreRefusal::SnapshotSensorContradiction(_) => StatusCategory::Verification,
+        ProposeRestoreRefusal::LiveReadFailed { error, .. } => ec_error_category(error),
+    }
+}
+
+fn restore_refusal_category(refusal: &RestoreRefusal) -> StatusCategory {
+    match refusal {
+        RestoreRefusal::LockContended(error) => lock_error_category(error),
+        RestoreRefusal::Evaluation(refusal) => propose_restore_refusal_category(refusal),
+    }
+}
+
+/// The complete, deliberate exit-code mapping for every [`ProposeOutcome`]
+/// variant. See this section's own module doc comment and
+/// `docs/impl-log/phase-2-safe-profile-transactions.md`'s Slice 2.8
+/// completion evidence for the full table.
+fn propose_outcome_exit_code(outcome: &ProposeOutcome) -> ExitCode {
+    match outcome {
+        ProposeOutcome::Proposed(_) | ProposeOutcome::NoOpAlreadyActive(_) => ExitCode::Success,
+        ProposeOutcome::Refused(refusal) => exit_code(propose_refusal_category(refusal)),
+    }
+}
+
+/// The complete, deliberate exit-code mapping for every [`ApplyOutcome`]
+/// variant. A completed write whose fan endpoints are readback-verified but
+/// whose automatic-control reassertion could not be confirmed is
+/// categorized by that specific EC failure (permission/transport/malformed)
+/// rather than [`ExitCode::Success`], so a caller's exit code still signals
+/// something needs attention even though the write itself is safe.
+/// **Every [`AmbiguousApply`] variant maps uniformly to
+/// [`ExitCode::Verification`]**: by design.md §11's own definition, an
+/// ambiguous outcome *is* "state is not confirmed" -- the clean match for
+/// this table's "verification failure" category -- regardless of which of
+/// the three underlying causes (uncertain transport, failed readback,
+/// readback mismatch) produced it.
+fn apply_outcome_exit_code(outcome: &ApplyOutcome) -> ExitCode {
+    match outcome {
+        ApplyOutcome::Completed(ApplyCompletion::NoOp(_) | ApplyCompletion::Applied { .. }) => {
+            ExitCode::Success
+        }
+        ApplyOutcome::Completed(ApplyCompletion::AppliedAutomaticControlNotConfirmed {
+            error,
+            ..
+        }) => exit_code(ec_error_category(error)),
+        ApplyOutcome::Refused(refusal) => exit_code(apply_refusal_category(refusal)),
+        ApplyOutcome::Ambiguous(_) => ExitCode::Verification,
+    }
+}
+
+/// The complete, deliberate exit-code mapping for every
+/// [`ProposeRestoreOutcome`] variant.
+fn propose_restore_outcome_exit_code(outcome: &ProposeRestoreOutcome) -> ExitCode {
+    match outcome {
+        ProposeRestoreOutcome::Proposed(_) | ProposeRestoreOutcome::NoOpAlreadyRestored(_) => {
+            ExitCode::Success
+        }
+        ProposeRestoreOutcome::Refused(refusal) => {
+            exit_code(propose_restore_refusal_category(refusal))
+        }
+    }
+}
+
+/// The complete, deliberate exit-code mapping for every [`RestoreOutcome`]
+/// variant, mirroring [`apply_outcome_exit_code`]'s identical reasoning for
+/// [`AmbiguousRestore`] (uniformly [`ExitCode::Verification`]) and a
+/// confirmed-but-automatic-control-unconfirmed completion.
+fn restore_outcome_exit_code(outcome: &RestoreOutcome) -> ExitCode {
+    match outcome {
+        RestoreOutcome::Completed(RestoreCompletion::Restored { .. }) => ExitCode::Success,
+        RestoreOutcome::Completed(RestoreCompletion::RestoredAutomaticControlNotConfirmed {
+            error,
+            ..
+        }) => exit_code(ec_error_category(error)),
+        RestoreOutcome::Refused(refusal) => exit_code(restore_refusal_category(refusal)),
+        RestoreOutcome::Ambiguous(_) => ExitCode::Verification,
+    }
+}
+
+// ---- Presentation: human and versioned JSON ---------------------------
+//
+// Every human block below starts with the same four clearly labeled lines
+// (checklist green bullet 2's "clearly label dry-run, write intent,
+// verification, and recovery state"), in this fixed order:
+//
+//   command: apply|restore
+//   [profile: NAME]                  (apply only)
+//   mode: dry-run (no write performed)|write (mutating)
+//   result: proposed|no-op|completed|refused|ambiguous
+//
+// followed by `verification:` (n/a for a refusal that never reached a
+// write; confirmed/unconfirmed otherwise), `automatic_control:` (apply's
+// `Applied`/restore's `Restored` family only; n/a everywhere else), and
+// finally either the sensor diff(s)/action(s) or a `reason:`/`detail:` line
+// reusing this module's own already-tested, already-rich `Display` impls
+// (which already carry design §11/§24's recovery guidance for every
+// ambiguous outcome) rather than a second hand-written summary.
+//
+// JSON mirrors `status.rs`'s versioned shape
+// (`{"schema_version":1,...}`) with stable, always-present fields:
+// `command`, `mode`, `result`, `verification`, `automatic_control`,
+// `sensors` (an array, possibly empty), and `message` (the same `Display`
+// text used by human output's `reason:`/`detail:` line, or an empty string
+// when nothing beyond the structured fields applies). `sensors` entries are
+// diff-shaped (`fan_off_before_c`/`fan_off_after_c`/...) wherever a
+// `CandidateDiff` is available (every `apply` case, and `restore`'s
+// dry-run) and action-shaped (`action`: `"restored"`/`"already-matching"`)
+// for `restore`'s write-completed case, where no before/after value is
+// recorded (see `RestoreCompletion`'s own doc comment); this is a
+// documented, deliberate schema difference driven by what each outcome
+// actually carries, not an oversight. Machine-readable output includes only
+// Celsius: design §16 requires raw Kelvin in *human* verbose/debug output,
+// which the embedded `Display` text already supplies (every `CandidateDiff`
+// line already shows both), so JSON is not doubled up with a second,
+// unused numeric representation.
+
+fn format_propose_apply_human(profile: &str, outcome: &ProposeOutcome) -> String {
+    let mut output = String::new();
+    writeln!(output, "command: apply").expect("string write");
+    writeln!(output, "profile: {profile}").expect("string write");
+    writeln!(output, "mode: dry-run (no write performed)").expect("string write");
+    match outcome {
+        ProposeOutcome::Proposed(diff) => {
+            writeln!(output, "result: proposed").expect("string write");
+            output.push_str("verification: n/a (dry-run)\n");
+            output.push_str("automatic_control: n/a (dry-run)\n");
+            writeln!(output, "{diff}").expect("string write");
+        }
+        ProposeOutcome::NoOpAlreadyActive(diff) => {
+            writeln!(output, "result: no-op (already active)").expect("string write");
+            output.push_str("verification: n/a (dry-run)\n");
+            output.push_str("automatic_control: n/a (dry-run)\n");
+            writeln!(output, "{diff}").expect("string write");
+        }
+        ProposeOutcome::Refused(refusal) => {
+            writeln!(output, "result: refused").expect("string write");
+            output.push_str("verification: n/a (refused before any read completed)\n");
+            output.push_str("automatic_control: n/a (dry-run)\n");
+            writeln!(output, "reason: {refusal}").expect("string write");
+        }
+    }
+    output
+}
+
+fn format_propose_apply_json(profile: &str, outcome: &ProposeOutcome) -> String {
+    let mut output = String::from("{\"schema_version\":1,\"command\":\"apply\",\"profile\":");
+    push_json_string(&mut output, profile);
+    output.push_str(",\"mode\":\"dry-run\",");
+    match outcome {
+        ProposeOutcome::Proposed(diff) => {
+            output.push_str(
+                "\"result\":\"proposed\",\"verification\":\"n/a\",\"automatic_control\":\"n/a\",\"sensors\":[",
+            );
+            push_diff_sensor_json(&mut output, diff);
+            output.push_str("],");
+            push_message_json(&mut output, "");
+        }
+        ProposeOutcome::NoOpAlreadyActive(diff) => {
+            output.push_str(
+                "\"result\":\"no-op\",\"verification\":\"n/a\",\"automatic_control\":\"n/a\",\"sensors\":[",
+            );
+            push_diff_sensor_json(&mut output, diff);
+            output.push_str("],");
+            push_message_json(&mut output, "");
+        }
+        ProposeOutcome::Refused(refusal) => {
+            output.push_str(
+                "\"result\":\"refused\",\"verification\":\"n/a\",\"automatic_control\":\"n/a\",\"sensors\":[],",
+            );
+            push_message_json(&mut output, &refusal.to_string());
+        }
+    }
+    output.push_str("}\n");
+    output
+}
+
+fn format_propose_apply(profile: &str, outcome: &ProposeOutcome, format: OutputFormat) -> String {
+    match format {
+        OutputFormat::Human => format_propose_apply_human(profile, outcome),
+        OutputFormat::Json => format_propose_apply_json(profile, outcome),
+    }
+}
+
+fn format_apply_human(profile: &str, outcome: &ApplyOutcome) -> String {
+    let mut output = String::new();
+    writeln!(output, "command: apply").expect("string write");
+    writeln!(output, "profile: {profile}").expect("string write");
+    writeln!(output, "mode: write (mutating)").expect("string write");
+    match outcome {
+        ApplyOutcome::Completed(ApplyCompletion::NoOp(candidate)) => {
+            writeln!(output, "result: no-op (already active)").expect("string write");
+            output.push_str(
+                "verification: confirmed (live configuration already matched; no SET issued)\n",
+            );
+            output.push_str("automatic_control: n/a (no write performed)\n");
+            writeln!(output, "{}", candidate.diff()).expect("string write");
+        }
+        ApplyOutcome::Completed(ApplyCompletion::Applied {
+            candidate,
+            baseline,
+        }) => {
+            writeln!(output, "result: completed").expect("string write");
+            output.push_str("verification: confirmed (readback matched the candidate)\n");
+            output.push_str("automatic_control: confirmed\n");
+            writeln!(output, "baseline: {}", baseline_label(baseline)).expect("string write");
+            writeln!(output, "{}", candidate.diff()).expect("string write");
+        }
+        ApplyOutcome::Completed(ApplyCompletion::AppliedAutomaticControlNotConfirmed {
+            candidate,
+            baseline,
+            error,
+        }) => {
+            writeln!(output, "result: completed").expect("string write");
+            output.push_str("verification: confirmed (readback matched the candidate)\n");
+            writeln!(output, "automatic_control: not confirmed: {error}").expect("string write");
+            writeln!(output, "baseline: {}", baseline_label(baseline)).expect("string write");
+            writeln!(output, "{}", candidate.diff()).expect("string write");
+            output.push_str(
+                "recovery: the fan endpoints are verified and require no action; confirm \
+                 automatic fan control is active (for example via `status`) and retry only the \
+                 automatic-control assertion if it is not\n",
+            );
+        }
+        ApplyOutcome::Refused(refusal) => {
+            writeln!(output, "result: refused").expect("string write");
+            output.push_str("verification: n/a (refused before any write)\n");
+            output.push_str("automatic_control: n/a (no write performed)\n");
+            writeln!(output, "reason: {refusal}").expect("string write");
+        }
+        ApplyOutcome::Ambiguous(ambiguous) => {
+            writeln!(output, "result: ambiguous").expect("string write");
+            output.push_str("verification: unconfirmed\n");
+            output.push_str("automatic_control: n/a (never asserted after an ambiguous outcome)\n");
+            writeln!(output, "detail: {ambiguous}").expect("string write");
+        }
+    }
+    output
+}
+
+fn format_apply_json(profile: &str, outcome: &ApplyOutcome) -> String {
+    let mut output = String::from("{\"schema_version\":1,\"command\":\"apply\",\"profile\":");
+    push_json_string(&mut output, profile);
+    output.push_str(",\"mode\":\"write\",");
+    match outcome {
+        ApplyOutcome::Completed(ApplyCompletion::NoOp(candidate)) => {
+            output.push_str(
+                "\"result\":\"no-op\",\"verification\":\"confirmed\",\"automatic_control\":\"n/a\",\"sensors\":[",
+            );
+            push_diff_sensor_json(&mut output, &candidate.diff());
+            output.push_str("],");
+            push_message_json(&mut output, "");
+        }
+        ApplyOutcome::Completed(ApplyCompletion::Applied {
+            candidate,
+            baseline,
+        }) => {
+            write!(
+                output,
+                "\"result\":\"completed\",\"verification\":\"confirmed\",\"automatic_control\":\"confirmed\",\"baseline\":\"{}\",\"sensors\":[",
+                baseline_label(baseline)
+            )
+            .expect("string write");
+            push_diff_sensor_json(&mut output, &candidate.diff());
+            output.push_str("],");
+            push_message_json(&mut output, "");
+        }
+        ApplyOutcome::Completed(ApplyCompletion::AppliedAutomaticControlNotConfirmed {
+            candidate,
+            baseline,
+            error,
+        }) => {
+            write!(
+                output,
+                "\"result\":\"completed\",\"verification\":\"confirmed\",\"automatic_control\":\"not-confirmed\",\"baseline\":\"{}\",\"sensors\":[",
+                baseline_label(baseline)
+            )
+            .expect("string write");
+            push_diff_sensor_json(&mut output, &candidate.diff());
+            output.push_str("],");
+            push_message_json(&mut output, &error.to_string());
+        }
+        ApplyOutcome::Refused(refusal) => {
+            output.push_str(
+                "\"result\":\"refused\",\"verification\":\"n/a\",\"automatic_control\":\"n/a\",\"sensors\":[],",
+            );
+            push_message_json(&mut output, &refusal.to_string());
+        }
+        ApplyOutcome::Ambiguous(ambiguous) => {
+            output.push_str(
+                "\"result\":\"ambiguous\",\"verification\":\"unconfirmed\",\"automatic_control\":\"n/a\",\"sensors\":[],",
+            );
+            push_message_json(&mut output, &ambiguous.to_string());
+        }
+    }
+    output.push_str("}\n");
+    output
+}
+
+fn format_apply(profile: &str, outcome: &ApplyOutcome, format: OutputFormat) -> String {
+    match format {
+        OutputFormat::Human => format_apply_human(profile, outcome),
+        OutputFormat::Json => format_apply_json(profile, outcome),
+    }
+}
+
+fn format_propose_restore_human(outcome: &ProposeRestoreOutcome) -> String {
+    let mut output = String::new();
+    writeln!(output, "command: restore").expect("string write");
+    writeln!(output, "mode: dry-run (no write performed)").expect("string write");
+    match outcome {
+        ProposeRestoreOutcome::Proposed(diff) => {
+            writeln!(output, "result: proposed").expect("string write");
+            output.push_str("verification: n/a (dry-run)\n");
+            output.push_str("automatic_control: n/a (dry-run)\n");
+            for sensor in diff.sensors() {
+                writeln!(output, "{sensor}").expect("string write");
+            }
+        }
+        ProposeRestoreOutcome::NoOpAlreadyRestored(diff) => {
+            writeln!(output, "result: no-op (already restored)").expect("string write");
+            output.push_str("verification: n/a (dry-run)\n");
+            output.push_str("automatic_control: n/a (dry-run)\n");
+            for sensor in diff.sensors() {
+                writeln!(output, "{sensor}").expect("string write");
+            }
+        }
+        ProposeRestoreOutcome::Refused(refusal) => {
+            writeln!(output, "result: refused").expect("string write");
+            output.push_str("verification: n/a (refused before any EC command)\n");
+            output.push_str("automatic_control: n/a (dry-run)\n");
+            writeln!(output, "reason: {refusal}").expect("string write");
+        }
+    }
+    output
+}
+
+fn format_propose_restore_json(outcome: &ProposeRestoreOutcome) -> String {
+    let mut output =
+        String::from("{\"schema_version\":1,\"command\":\"restore\",\"mode\":\"dry-run\",");
+    match outcome {
+        ProposeRestoreOutcome::Proposed(diff) => {
+            output.push_str(
+                "\"result\":\"proposed\",\"verification\":\"n/a\",\"automatic_control\":\"n/a\",\"sensors\":[",
+            );
+            for (position, sensor) in diff.sensors().iter().enumerate() {
+                if position != 0 {
+                    output.push(',');
+                }
+                push_diff_sensor_json(&mut output, sensor);
+            }
+            output.push_str("],");
+            push_message_json(&mut output, "");
+        }
+        ProposeRestoreOutcome::NoOpAlreadyRestored(diff) => {
+            output.push_str(
+                "\"result\":\"no-op\",\"verification\":\"n/a\",\"automatic_control\":\"n/a\",\"sensors\":[",
+            );
+            for (position, sensor) in diff.sensors().iter().enumerate() {
+                if position != 0 {
+                    output.push(',');
+                }
+                push_diff_sensor_json(&mut output, sensor);
+            }
+            output.push_str("],");
+            push_message_json(&mut output, "");
+        }
+        ProposeRestoreOutcome::Refused(refusal) => {
+            output.push_str(
+                "\"result\":\"refused\",\"verification\":\"n/a\",\"automatic_control\":\"n/a\",\"sensors\":[],",
+            );
+            push_message_json(&mut output, &refusal.to_string());
+        }
+    }
+    output.push_str("}\n");
+    output
+}
+
+fn format_propose_restore(outcome: &ProposeRestoreOutcome, format: OutputFormat) -> String {
+    match format {
+        OutputFormat::Human => format_propose_restore_human(outcome),
+        OutputFormat::Json => format_propose_restore_json(outcome),
+    }
+}
+
+fn format_restore_human(outcome: &RestoreOutcome) -> String {
+    let mut output = String::new();
+    writeln!(output, "command: restore").expect("string write");
+    writeln!(output, "mode: write (mutating)").expect("string write");
+    match outcome {
+        RestoreOutcome::Completed(RestoreCompletion::Restored { sensors, .. }) => {
+            writeln!(output, "result: completed").expect("string write");
+            output.push_str("verification: confirmed (readback matched every captured sensor)\n");
+            output.push_str("automatic_control: confirmed\n");
+            for sensor in sensors {
+                writeln!(
+                    output,
+                    "sensor {}: {}",
+                    sensor.sensor.get(),
+                    restore_action_label(sensor.action)
+                )
+                .expect("string write");
+            }
+        }
+        RestoreOutcome::Completed(RestoreCompletion::RestoredAutomaticControlNotConfirmed {
+            sensors,
+            error,
+            ..
+        }) => {
+            writeln!(output, "result: completed").expect("string write");
+            output.push_str("verification: confirmed (readback matched every captured sensor)\n");
+            writeln!(output, "automatic_control: not confirmed: {error}").expect("string write");
+            for sensor in sensors {
+                writeln!(
+                    output,
+                    "sensor {}: {}",
+                    sensor.sensor.get(),
+                    restore_action_label(sensor.action)
+                )
+                .expect("string write");
+            }
+            output.push_str(
+                "recovery: every sensor is verified and requires no action; confirm automatic \
+                 fan control is active (for example via `status`) and retry only the \
+                 automatic-control assertion if it is not\n",
+            );
+        }
+        RestoreOutcome::Refused(refusal) => {
+            writeln!(output, "result: refused").expect("string write");
+            output.push_str("verification: n/a (refused before any EC command)\n");
+            output.push_str("automatic_control: n/a (no write performed)\n");
+            writeln!(output, "reason: {refusal}").expect("string write");
+        }
+        RestoreOutcome::Ambiguous(ambiguous) => {
+            writeln!(output, "result: ambiguous").expect("string write");
+            output.push_str("verification: unconfirmed\n");
+            output.push_str("automatic_control: n/a (never asserted after an ambiguous outcome)\n");
+            writeln!(output, "detail: {ambiguous}").expect("string write");
+        }
+    }
+    output
+}
+
+fn format_restore_json(outcome: &RestoreOutcome) -> String {
+    let mut output =
+        String::from("{\"schema_version\":1,\"command\":\"restore\",\"mode\":\"write\",");
+    match outcome {
+        RestoreOutcome::Completed(RestoreCompletion::Restored { sensors, .. }) => {
+            output.push_str(
+                "\"result\":\"completed\",\"verification\":\"confirmed\",\"automatic_control\":\"confirmed\",\"sensors\":[",
+            );
+            for (position, sensor) in sensors.iter().enumerate() {
+                if position != 0 {
+                    output.push(',');
+                }
+                push_restored_sensor_json(&mut output, *sensor);
+            }
+            output.push_str("],");
+            push_message_json(&mut output, "");
+        }
+        RestoreOutcome::Completed(RestoreCompletion::RestoredAutomaticControlNotConfirmed {
+            sensors,
+            error,
+            ..
+        }) => {
+            output.push_str(
+                "\"result\":\"completed\",\"verification\":\"confirmed\",\"automatic_control\":\"not-confirmed\",\"sensors\":[",
+            );
+            for (position, sensor) in sensors.iter().enumerate() {
+                if position != 0 {
+                    output.push(',');
+                }
+                push_restored_sensor_json(&mut output, *sensor);
+            }
+            output.push_str("],");
+            push_message_json(&mut output, &error.to_string());
+        }
+        RestoreOutcome::Refused(refusal) => {
+            output.push_str(
+                "\"result\":\"refused\",\"verification\":\"n/a\",\"automatic_control\":\"n/a\",\"sensors\":[],",
+            );
+            push_message_json(&mut output, &refusal.to_string());
+        }
+        RestoreOutcome::Ambiguous(ambiguous) => {
+            output.push_str(
+                "\"result\":\"ambiguous\",\"verification\":\"unconfirmed\",\"automatic_control\":\"n/a\",\"sensors\":[",
+            );
+            for (position, sensor) in ambiguous.completed.iter().enumerate() {
+                if position != 0 {
+                    output.push(',');
+                }
+                push_restored_sensor_json(&mut output, *sensor);
+            }
+            output.push_str("],");
+            push_message_json(&mut output, &ambiguous.to_string());
+        }
+    }
+    output.push_str("}\n");
+    output
+}
+
+fn format_restore(outcome: &RestoreOutcome, format: OutputFormat) -> String {
+    match format {
+        OutputFormat::Human => format_restore_human(outcome),
+        OutputFormat::Json => format_restore_json(outcome),
+    }
+}
+
+/// Writes `text`, treating a downstream closed pipe as graceful, mirroring
+/// `status.rs`'s `write_report`/`config.rs`'s `write_all_or_exit` idiom
+/// (each CLI module keeps its own tiny copy rather than sharing one; see
+/// `config.rs`'s own precedent for writing a second copy instead of reusing
+/// `status::write_report`, which is coupled to `StatusReport` specifically).
+fn write_text_or_exit(output: &mut impl Write, text: &str, code_if_written: ExitCode) -> ExitCode {
+    match output.write_all(text.as_bytes()) {
+        Ok(()) => code_if_written,
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::Success,
+        Err(_) => ExitCode::Presentation,
+    }
+}
+
+fn apply_usage_error(output: &mut impl Write) -> ExitCode {
+    write_text_or_exit(
+        output,
+        "usage: framework-fanctl apply PROFILE --config FILE [--dry-run] [--json]\n",
+        ExitCode::Usage,
+    )
+}
+
+fn restore_usage_error(output: &mut impl Write) -> ExitCode {
+    write_text_or_exit(
+        output,
+        "usage: framework-fanctl restore [--dry-run] [--json]\n",
+        ExitCode::Usage,
+    )
+}
+
+fn config_read_error_code(error: &io::Error) -> ExitCode {
+    exit_code(io_error_kind_category(error.kind()))
+}
+
+/// Parses `apply`'s fixed argument shapes: `apply PROFILE --config FILE
+/// [--dry-run] [--json]`. `--dry-run` and `--json`, when both present, must
+/// appear in that order (matching every other flag-shape match in this
+/// crate's CLI modules, which accept exact shapes rather than reordering
+/// flags).
+fn parse_apply_arguments<S: AsRef<str>>(
+    arguments: &[S],
+) -> Option<(String, String, bool, OutputFormat)> {
+    match arguments {
+        [command, profile, flag, path]
+            if command.as_ref() == "apply" && flag.as_ref() == "--config" =>
+        {
+            Some((
+                profile.as_ref().to_owned(),
+                path.as_ref().to_owned(),
+                false,
+                OutputFormat::Human,
+            ))
+        }
+        [command, profile, flag, path, tail]
+            if command.as_ref() == "apply" && flag.as_ref() == "--config" =>
+        {
+            match tail.as_ref() {
+                "--dry-run" => Some((
+                    profile.as_ref().to_owned(),
+                    path.as_ref().to_owned(),
+                    true,
+                    OutputFormat::Human,
+                )),
+                "--json" => Some((
+                    profile.as_ref().to_owned(),
+                    path.as_ref().to_owned(),
+                    false,
+                    OutputFormat::Json,
+                )),
+                _ => None,
+            }
+        }
+        [command, profile, flag, path, dry, json]
+            if command.as_ref() == "apply"
+                && flag.as_ref() == "--config"
+                && dry.as_ref() == "--dry-run"
+                && json.as_ref() == "--json" =>
+        {
+            Some((
+                profile.as_ref().to_owned(),
+                path.as_ref().to_owned(),
+                true,
+                OutputFormat::Json,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Parses `restore`'s fixed argument shapes: `restore [--dry-run]
+/// [--json]`.
+fn parse_restore_arguments<S: AsRef<str>>(arguments: &[S]) -> Option<(bool, OutputFormat)> {
+    match arguments {
+        [command] if command.as_ref() == "restore" => Some((false, OutputFormat::Human)),
+        [command, tail] if command.as_ref() == "restore" => match tail.as_ref() {
+            "--dry-run" => Some((true, OutputFormat::Human)),
+            "--json" => Some((false, OutputFormat::Json)),
+            _ => None,
+        },
+        [command, dry, json]
+            if command.as_ref() == "restore"
+                && dry.as_ref() == "--dry-run"
+                && json.as_ref() == "--json" =>
+        {
+            Some((true, OutputFormat::Json))
+        }
+        _ => None,
+    }
+}
+
+/// Validates exact CLI arguments, resolves `PROFILE` from validated
+/// configuration, and dispatches to [`propose_apply`] (`--dry-run`) or
+/// [`apply_profile`] (mutating) -- never opening either EC seam, and never
+/// calling `read_config`, before argument validation succeeds.
+///
+/// `open_read_ec` and `open_write_ec` are two separate injected seams, only
+/// one of which is ever called for a given invocation; see this section's
+/// own module doc comment ("Two openers, never the wrong one").
+#[allow(clippy::too_many_arguments)]
+pub fn run_apply_cli<A, S, R, H, RF, RE, WF, WE, C, W>(
+    arguments: A,
+    read_config: R,
+    policy: &ProfilePolicy,
+    host: &mut H,
+    open_read_ec: RF,
+    open_write_ec: WF,
+    runtime_dir_value: Option<&str>,
+    now_unix_seconds: C,
+    output: &mut W,
+) -> ExitCode
+where
+    A: IntoIterator<Item = S>,
+    S: AsRef<str>,
+    R: FnOnce(&str) -> io::Result<String>,
+    H: TransactionHost,
+    RF: FnOnce() -> Result<RE, EcError>,
+    RE: ThermalReadEc,
+    WF: FnOnce() -> Result<WE, EcError>,
+    WE: ThermalEc,
+    C: FnOnce() -> u64,
+    W: Write,
+{
+    let arguments: Vec<S> = arguments.into_iter().collect();
+    let Some((profile_name, config_path, dry_run, format)) = parse_apply_arguments(&arguments)
+    else {
+        return apply_usage_error(output);
+    };
+
+    let source = match read_config(&config_path) {
+        Ok(source) => source,
+        Err(error) => {
+            return write_text_or_exit(
+                output,
+                &format!("error: failed to read configuration: {error}\n"),
+                config_read_error_code(&error),
+            );
+        }
+    };
+
+    let document = match crate::config::parse(&source) {
+        Ok(document) => document,
+        Err(error) => {
+            return write_text_or_exit(
+                output,
+                &format!("error: invalid configuration syntax at {error}\n"),
+                ExitCode::InvalidConfigSyntax,
+            );
+        }
+    };
+
+    let configuration = match crate::config::validate(&document, policy) {
+        Ok(configuration) => configuration,
+        Err(errors) => {
+            let code = crate::config::semantic_error_code(&errors);
+            let mut text = String::from("error: invalid configuration:\n");
+            for violation in errors.violations() {
+                writeln!(text, "  - {violation}").expect("string write");
+            }
+            return write_text_or_exit(output, &text, code);
+        }
+    };
+
+    let Some((_, profile)) = configuration
+        .profiles()
+        .iter()
+        .find(|(name, _)| name == &profile_name)
+    else {
+        return write_text_or_exit(
+            output,
+            &format!("error: unknown profile `{profile_name}`\n"),
+            ExitCode::PolicyRefusal,
+        );
+    };
+
+    let epoch = SampleEpoch::new(0);
+
+    // `propose_apply` takes no runtime directory at all -- resolving one
+    // for a dry-run would only invent a failure mode this path structurally
+    // cannot need (see `apply_profile`'s own signature). Resolution is
+    // deferred to exactly the mutating branch that actually needs it.
+    if dry_run {
+        let mut ec = match open_read_ec() {
+            Ok(ec) => ec,
+            Err(error) => {
+                return write_text_or_exit(
+                    output,
+                    &format!("error: cannot open the EC for reading: {error}\n"),
+                    exit_code(ec_error_category(&error)),
+                );
+            }
+        };
+        let outcome = propose_apply(&mut ec, host, profile, policy, epoch);
+        let code = propose_outcome_exit_code(&outcome);
+        write_text_or_exit(
+            output,
+            &format_propose_apply(&profile_name, &outcome, format),
+            code,
+        )
+    } else {
+        let runtime_dir = match snapshot::resolve_runtime_dir(runtime_dir_value) {
+            Ok(path) => path,
+            Err(error) => {
+                return write_text_or_exit(
+                    output,
+                    &format!("error: {error}\n"),
+                    exit_code(snapshot_error_category(&error)),
+                );
+            }
+        };
+        let mut ec = match open_write_ec() {
+            Ok(ec) => ec,
+            Err(error) => {
+                return write_text_or_exit(
+                    output,
+                    &format!("error: cannot open the EC for writing: {error}\n"),
+                    exit_code(ec_error_category(&error)),
+                );
+            }
+        };
+        let outcome = apply_profile(
+            &mut ec,
+            host,
+            &runtime_dir,
+            profile,
+            policy,
+            epoch,
+            now_unix_seconds,
+        );
+        let code = apply_outcome_exit_code(&outcome);
+        write_text_or_exit(output, &format_apply(&profile_name, &outcome, format), code)
+    }
+}
+
+/// Validates exact CLI arguments and dispatches to [`propose_restore`]
+/// (`--dry-run`) or [`restore`] (mutating). See [`run_apply_cli`]'s own doc
+/// comment ("Two openers, never the wrong one"); the same structure applies
+/// here.
+pub fn run_restore_cli<A, S, H, RF, RE, WF, WE, W>(
+    arguments: A,
+    host: &mut H,
+    open_read_ec: RF,
+    open_write_ec: WF,
+    runtime_dir_value: Option<&str>,
+    output: &mut W,
+) -> ExitCode
+where
+    A: IntoIterator<Item = S>,
+    S: AsRef<str>,
+    H: TransactionHost,
+    RF: FnOnce() -> Result<RE, EcError>,
+    RE: ThermalReadEc,
+    WF: FnOnce() -> Result<WE, EcError>,
+    WE: ThermalEc,
+    W: Write,
+{
+    let arguments: Vec<S> = arguments.into_iter().collect();
+    let Some((dry_run, format)) = parse_restore_arguments(&arguments) else {
+        return restore_usage_error(output);
+    };
+
+    let runtime_dir = match snapshot::resolve_runtime_dir(runtime_dir_value) {
+        Ok(path) => path,
+        Err(error) => {
+            return write_text_or_exit(
+                output,
+                &format!("error: {error}\n"),
+                exit_code(snapshot_error_category(&error)),
+            );
+        }
+    };
+
+    let epoch = SampleEpoch::new(0);
+
+    if dry_run {
+        let mut ec = match open_read_ec() {
+            Ok(ec) => ec,
+            Err(error) => {
+                return write_text_or_exit(
+                    output,
+                    &format!("error: cannot open the EC for reading: {error}\n"),
+                    exit_code(ec_error_category(&error)),
+                );
+            }
+        };
+        let outcome = propose_restore(&mut ec, host, &runtime_dir, epoch);
+        let code = propose_restore_outcome_exit_code(&outcome);
+        write_text_or_exit(output, &format_propose_restore(&outcome, format), code)
+    } else {
+        let mut ec = match open_write_ec() {
+            Ok(ec) => ec,
+            Err(error) => {
+                return write_text_or_exit(
+                    output,
+                    &format!("error: cannot open the EC for writing: {error}\n"),
+                    exit_code(ec_error_category(&error)),
+                );
+            }
+        };
+        let outcome = restore(&mut ec, host, &runtime_dir, epoch);
+        let code = restore_outcome_exit_code(&outcome);
+        write_text_or_exit(output, &format_restore(&outcome, format), code)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ec::fake::FakeEcTransport;
-    use crate::ec::protocol::{EcResult, ThermalSafetyThresholds};
+    use crate::ec::protocol::{EcResult, ThermalField, ThermalSafetyThresholds};
     use crate::ec::{SyscallFailure, SyscallOperation};
     use crate::host::ReadFailureKind;
     use crate::platform::{EcVersion, IdentityField, PlatformIdentity, direct_apu_profile_policy};
+    use crate::profile::RejectionReason as ProfileRejectionReason;
     use crate::snapshot::{SNAPSHOT_DIR_NAME, SNAPSHOT_FILE_NAME};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -4017,5 +5115,2139 @@ mod tests {
                 .contains("unattempted:"),
             "the empty-unattempted branch must not print the list punctuation"
         );
+    }
+
+    // =======================================================================
+    // Slice 2.8: apply/restore CLI surfaces.
+    // =======================================================================
+
+    // -- exit-code classification --
+
+    /// A genuine [`PlatformMismatch`], obtained the only way one can be
+    /// constructed (it has no public constructor -- see
+    /// [`crate::platform::PlatformMismatch`]'s own unforgeability): matching
+    /// a deliberately wrong identity against [`SUPPORTED_PLATFORM`].
+    fn unsupported_platform_mismatch() -> PlatformMismatch {
+        let mut wrong = identity();
+        wrong.bios_version = "04.00".into();
+        SUPPORTED_PLATFORM
+            .match_identity(&wrong)
+            .expect_err("a mismatched bios_version is unsupported")
+    }
+
+    #[test]
+    fn thermal_reason_category_covers_every_variant() {
+        let cases = [
+            (
+                ThermalRejectionReason::UnsupportedPlatform(unsupported_platform_mismatch()),
+                StatusCategory::Unsupported,
+            ),
+            (
+                ThermalRejectionReason::UntrustedTelemetry(HwmonError::MissingLabel { slot: 4 }),
+                StatusCategory::Verification,
+            ),
+            (
+                ThermalRejectionReason::UntrustedTelemetry(HwmonError::Read {
+                    path: "hwmon19/name".into(),
+                    kind: ReadFailureKind::PermissionDenied,
+                }),
+                StatusCategory::Permission,
+            ),
+            (
+                ThermalRejectionReason::UntrustedTelemetry(HwmonError::Read {
+                    path: "hwmon19/name".into(),
+                    kind: ReadFailureKind::Io,
+                }),
+                StatusCategory::Transport,
+            ),
+            (
+                ThermalRejectionReason::LiveSensorMismatch {
+                    live_sensor: sensor(0),
+                    profile_sensor: sensor(3),
+                },
+                StatusCategory::Verification,
+            ),
+            (
+                ThermalRejectionReason::LiveEndpointsInverted {
+                    fan_off: celsius(80),
+                    fan_max: celsius(50),
+                },
+                StatusCategory::Verification,
+            ),
+            (
+                ThermalRejectionReason::LiveSensorDisabled {
+                    fan_off: celsius(50),
+                    fan_max: celsius(50),
+                },
+                StatusCategory::Verification,
+            ),
+            (
+                ThermalRejectionReason::LiveFanMaxNotBelowHostWarning {
+                    fan_max: celsius(96),
+                    host_warning: celsius(90),
+                },
+                StatusCategory::Verification,
+            ),
+            (
+                ThermalRejectionReason::ContradictorySafetyThresholds(
+                    SafetyContradiction::HostNotStrictlyIncreasing {
+                        lower_field: ThermalField::HostWarning,
+                        lower_value: kelvin_c(101),
+                        higher_field: ThermalField::HostHigh,
+                        higher_value: kelvin_c(101),
+                    },
+                ),
+                StatusCategory::Verification,
+            ),
+            (
+                ThermalRejectionReason::ProfilePolicy(ProfileRejectionReason::UnsupportedSensor {
+                    sensor: sensor(0),
+                    supported: sensor(3),
+                }),
+                StatusCategory::PolicyRefusal,
+            ),
+        ];
+        for (reason, expected) in cases {
+            assert_eq!(thermal_reason_category(&reason), expected, "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn snapshot_error_category_covers_every_variant() {
+        let cases = [
+            (SnapshotError::RuntimeDirNotSet, StatusCategory::Transport),
+            (
+                SnapshotError::RuntimeDirNotAbsolute(PathBuf::from("relative")),
+                StatusCategory::Transport,
+            ),
+            (
+                SnapshotError::RuntimeDirUnusable(std::io::ErrorKind::PermissionDenied),
+                StatusCategory::Permission,
+            ),
+            (
+                SnapshotError::RuntimeDirUnusable(std::io::ErrorKind::NotFound),
+                StatusCategory::Transport,
+            ),
+            (
+                SnapshotError::RuntimeDirEscape,
+                StatusCategory::Verification,
+            ),
+            (
+                SnapshotError::RuntimeDirWrongOwnerOrMode,
+                StatusCategory::Verification,
+            ),
+            (
+                SnapshotError::Io(std::io::ErrorKind::PermissionDenied),
+                StatusCategory::Permission,
+            ),
+            (
+                SnapshotError::Io(std::io::ErrorKind::Other),
+                StatusCategory::Transport,
+            ),
+            (
+                SnapshotError::Rename(std::io::ErrorKind::PermissionDenied),
+                StatusCategory::Permission,
+            ),
+            (
+                SnapshotError::Rename(std::io::ErrorKind::Other),
+                StatusCategory::Transport,
+            ),
+            (
+                SnapshotError::SnapshotMissing,
+                StatusCategory::PolicyRefusal,
+            ),
+            (SnapshotError::SnapshotEscape, StatusCategory::Verification),
+            (
+                SnapshotError::SnapshotNotRegularFile,
+                StatusCategory::Verification,
+            ),
+            (
+                SnapshotError::SnapshotWrongOwnerOrMode,
+                StatusCategory::Verification,
+            ),
+            (
+                SnapshotError::SnapshotTooLarge {
+                    limit: 100,
+                    actual: 200,
+                },
+                StatusCategory::Verification,
+            ),
+            (SnapshotError::Truncated, StatusCategory::Verification),
+            (
+                SnapshotError::Malformed(crate::snapshot::DecodeError {
+                    offset: 0,
+                    kind: crate::snapshot::DecodeErrorKind::UnexpectedCharacter('x'),
+                }),
+                StatusCategory::Verification,
+            ),
+            (
+                SnapshotError::UnsupportedSchemaVersion(2),
+                StatusCategory::Verification,
+            ),
+            (
+                SnapshotError::FingerprintMismatch(vec![]),
+                StatusCategory::Verification,
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(snapshot_error_category(&error), expected, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn lock_error_category_covers_every_variant() {
+        assert_eq!(
+            lock_error_category(&LockError::Directory(SnapshotError::SnapshotMissing)),
+            StatusCategory::PolicyRefusal
+        );
+        assert_eq!(
+            lock_error_category(&LockError::Io(std::io::ErrorKind::PermissionDenied)),
+            StatusCategory::Permission
+        );
+        assert_eq!(
+            lock_error_category(&LockError::Io(std::io::ErrorKind::Other)),
+            StatusCategory::Transport
+        );
+        assert_eq!(
+            lock_error_category(&LockError::Contended {
+                holder_pid: Some(123)
+            }),
+            StatusCategory::LockContention
+        );
+        assert_eq!(
+            lock_error_category(&LockError::Contended { holder_pid: None }),
+            StatusCategory::LockContention
+        );
+    }
+
+    #[test]
+    fn restore_action_label_is_exact_and_distinct() {
+        // Every call site that builds an expected string for a golden test
+        // does so by calling `restore_action_label` itself (there is no
+        // independent source of truth to hand-derive from), which makes
+        // those assertions self-referential and unable to distinguish a
+        // wrong-but-consistent implementation; this test pins the two exact
+        // literal strings directly.
+        assert_eq!(restore_action_label(RestoreAction::Restored), "restored");
+        assert_eq!(
+            restore_action_label(RestoreAction::AlreadyMatching),
+            "already-matching"
+        );
+    }
+
+    #[test]
+    fn category_priority_orders_every_status_category() {
+        // A direct, exhaustive proof of every rank: `thermal_refusal_category`
+        // (this function's only caller) only ever compares the five
+        // categories `thermal_reason_category` can produce
+        // (Permission/Unsupported/Verification/PolicyRefusal/Transport), so
+        // this table -- covering all nine `StatusCategory` variants -- is
+        // tested directly rather than trying to contrive a `ThermalRefusal`
+        // exercising ranks `thermal_reason_category` can never actually
+        // produce.
+        let ranks = [
+            (StatusCategory::Permission, 0),
+            (StatusCategory::Unsupported, 1),
+            (StatusCategory::Verification, 2),
+            (StatusCategory::PolicyRefusal, 3),
+            (StatusCategory::MalformedResponse, 4),
+            (StatusCategory::Transport, 5),
+            (StatusCategory::LockContention, 6),
+            (StatusCategory::Presentation, 7),
+            (StatusCategory::Supported, 8),
+        ];
+        for (category, expected) in ranks {
+            assert_eq!(category_priority(category), expected, "{category:?}");
+        }
+    }
+
+    #[test]
+    fn propose_refusal_category_and_apply_refusal_category_cover_every_variant() {
+        assert_eq!(
+            propose_refusal_category(&ProposeRefusal::IdentityUnreadable(IdentityError::Read {
+                field: IdentityField::SysVendor,
+                kind: ReadFailureKind::PermissionDenied,
+            })),
+            StatusCategory::Permission
+        );
+        assert_eq!(
+            propose_refusal_category(&ProposeRefusal::LiveReadFailed {
+                sensor: sensor(3),
+                error: EcError::MalformedResponse(
+                    crate::ec::protocol::ProtocolError::InvalidLength {
+                        expected: 32,
+                        actual: 1,
+                    }
+                ),
+            }),
+            StatusCategory::MalformedResponse
+        );
+
+        // `Validation` delegates to `thermal_refusal_category`, proven
+        // end-to-end through a genuine out-of-policy-bounds rejection:
+        // `ThermalRefusal` has no public constructor by design (see
+        // `thermal.rs`'s own unforgeability precedent), so this is the only
+        // honest way to obtain one.
+        let mut fake = fake_with_apu(55, 85);
+        let mut ec = crate::ec::TransportThermalReadEc::new(&mut fake);
+        let mut host = FixtureHost::supported();
+        let outcome = propose_apply(
+            &mut ec,
+            &mut host,
+            &apu_profile(10, 80),
+            &policy(),
+            SampleEpoch::new(1),
+        );
+        let ProposeOutcome::Refused(refusal @ ProposeRefusal::Validation(_)) = &outcome else {
+            panic!("expected a policy-bounds validation refusal, got {outcome:?}");
+        };
+        assert_eq!(
+            propose_refusal_category(refusal),
+            StatusCategory::PolicyRefusal
+        );
+        assert_eq!(propose_outcome_exit_code(&outcome), ExitCode::PolicyRefusal);
+
+        assert_eq!(
+            apply_refusal_category(&ApplyRefusal::LockContended(LockError::Contended {
+                holder_pid: Some(1)
+            })),
+            StatusCategory::LockContention
+        );
+        assert_eq!(
+            apply_refusal_category(&ApplyRefusal::Evaluation(
+                ProposeRefusal::IdentityUnreadable(IdentityError::Read {
+                    field: IdentityField::SysVendor,
+                    kind: ReadFailureKind::Io,
+                })
+            )),
+            StatusCategory::Transport
+        );
+        assert_eq!(
+            apply_refusal_category(&ApplyRefusal::UnexpectedSensorDrift(vec![])),
+            StatusCategory::Verification
+        );
+        assert_eq!(
+            apply_refusal_category(&ApplyRefusal::BaselineUnreadable(
+                SnapshotError::SnapshotWrongOwnerOrMode
+            )),
+            StatusCategory::Verification
+        );
+        assert_eq!(
+            apply_refusal_category(&ApplyRefusal::BaselineCaptureFailed(
+                SnapshotError::RuntimeDirNotSet
+            )),
+            StatusCategory::Transport
+        );
+        assert_eq!(
+            apply_refusal_category(&ApplyRefusal::SetRejected {
+                sensor: sensor(3),
+                candidate: config(50, 80),
+                failure: EcFailure {
+                    result: EcResult::Busy
+                },
+            }),
+            StatusCategory::PolicyRefusal
+        );
+    }
+
+    #[test]
+    fn propose_restore_refusal_category_and_restore_refusal_category_cover_every_variant() {
+        assert_eq!(
+            propose_restore_refusal_category(&ProposeRestoreRefusal::SnapshotRejected(
+                SnapshotError::SnapshotMissing
+            )),
+            StatusCategory::PolicyRefusal
+        );
+        assert_eq!(
+            propose_restore_refusal_category(&ProposeRestoreRefusal::IdentityUnreadable(
+                IdentityError::Read {
+                    field: IdentityField::SysVendor,
+                    kind: ReadFailureKind::PermissionDenied,
+                }
+            )),
+            StatusCategory::Permission
+        );
+        assert_eq!(
+            propose_restore_refusal_category(&ProposeRestoreRefusal::UnsupportedPlatform(
+                unsupported_platform_mismatch()
+            )),
+            StatusCategory::Unsupported
+        );
+        assert_eq!(
+            propose_restore_refusal_category(&ProposeRestoreRefusal::UntrustedTelemetry(
+                HwmonError::MissingLabel { slot: 4 }
+            )),
+            StatusCategory::Verification
+        );
+        assert_eq!(
+            propose_restore_refusal_category(&ProposeRestoreRefusal::SnapshotSensorContradiction(
+                vec![]
+            )),
+            StatusCategory::Verification
+        );
+        assert_eq!(
+            propose_restore_refusal_category(&ProposeRestoreRefusal::LiveReadFailed {
+                sensor: sensor(0),
+                error: EcError::Syscall(SyscallFailure {
+                    operation: SyscallOperation::Command,
+                    raw_os_error: Some(13),
+                }),
+            }),
+            StatusCategory::Permission
+        );
+
+        assert_eq!(
+            restore_refusal_category(&RestoreRefusal::LockContended(LockError::Io(
+                std::io::ErrorKind::Other
+            ))),
+            StatusCategory::Transport
+        );
+        assert_eq!(
+            restore_refusal_category(&RestoreRefusal::Evaluation(
+                ProposeRestoreRefusal::SnapshotRejected(SnapshotError::SnapshotMissing)
+            )),
+            StatusCategory::PolicyRefusal
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercising every ApplyOutcome variant's exit code against a real fake-driven apply_profile call is clearest in one function"
+    )]
+    fn apply_outcome_exit_code_covers_every_variant() {
+        // Completed(NoOp): live already matches, no baseline touched.
+        {
+            let mut fake = fake_with_apu(50, 80);
+            let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+            let mut host = FixtureHost::supported();
+            let outcome = apply_profile(
+                &mut ec,
+                &mut host,
+                RuntimeFixture::new().root(),
+                &apu_profile(50, 80),
+                &policy(),
+                SampleEpoch::new(1),
+                never_read_clock,
+            );
+            assert_eq!(
+                apply_outcome_exit_code(&outcome),
+                ExitCode::Success,
+                "{outcome:?}"
+            );
+        }
+        // Completed(Applied): the ordinary steady-state success.
+        {
+            let fixture = RuntimeFixture::new();
+            let mut fake = fake_with_apu(55, 85);
+            seed_baseline(&fixture, &fake);
+            let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+            let mut host = FixtureHost::supported();
+            let outcome = apply_profile(
+                &mut ec,
+                &mut host,
+                fixture.root(),
+                &apu_profile(50, 80),
+                &policy(),
+                SampleEpoch::new(1),
+                || 1_700_002_000,
+            );
+            assert_eq!(
+                apply_outcome_exit_code(&outcome),
+                ExitCode::Success,
+                "{outcome:?}"
+            );
+        }
+        // Completed(AppliedAutomaticControlNotConfirmed): verified SET, but
+        // AUTO_FAN_CTRL itself fails with a permission-denied syscall.
+        {
+            let fixture = RuntimeFixture::new();
+            let mut fake = fake_with_apu(55, 85);
+            seed_baseline(&fixture, &fake);
+            fake.queue_response(config(55, 85).encode_get_response());
+            fake.queue_response(Vec::new());
+            fake.queue_response(config(50, 80).encode_get_response());
+            fake.queue_syscall_failure(SyscallFailure {
+                operation: SyscallOperation::Command,
+                raw_os_error: Some(13),
+            });
+            let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+            let mut host = FixtureHost::supported();
+            let outcome = apply_profile(
+                &mut ec,
+                &mut host,
+                fixture.root(),
+                &apu_profile(50, 80),
+                &policy(),
+                SampleEpoch::new(1),
+                || 1_700_002_100,
+            );
+            assert_eq!(
+                apply_outcome_exit_code(&outcome),
+                ExitCode::Permission,
+                "{outcome:?}"
+            );
+        }
+        // Refused(SetRejected): a trustworthy EC rejection.
+        {
+            let fixture = RuntimeFixture::new();
+            let mut fake = fake_with_apu(55, 85);
+            seed_baseline(&fixture, &fake);
+            fake.queue_response(config(55, 85).encode_get_response());
+            fake.queue_ec_failure(EcResult::Busy).unwrap();
+            let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+            let mut host = FixtureHost::supported();
+            let outcome = apply_profile(
+                &mut ec,
+                &mut host,
+                fixture.root(),
+                &apu_profile(50, 80),
+                &policy(),
+                SampleEpoch::new(1),
+                || 1_700_002_200,
+            );
+            assert_eq!(
+                apply_outcome_exit_code(&outcome),
+                ExitCode::PolicyRefusal,
+                "{outcome:?}"
+            );
+        }
+        // Ambiguous(SetTransportFailure): always Verification.
+        {
+            let fixture = RuntimeFixture::new();
+            let mut fake = fake_with_apu(55, 85);
+            seed_baseline(&fixture, &fake);
+            fake.queue_response(config(55, 85).encode_get_response());
+            fake.queue_syscall_failure(SyscallFailure {
+                operation: SyscallOperation::Command,
+                raw_os_error: Some(5),
+            });
+            let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+            let mut host = FixtureHost::supported();
+            let outcome = apply_profile(
+                &mut ec,
+                &mut host,
+                fixture.root(),
+                &apu_profile(50, 80),
+                &policy(),
+                SampleEpoch::new(1),
+                || 1_700_002_300,
+            );
+            assert_eq!(
+                apply_outcome_exit_code(&outcome),
+                ExitCode::Verification,
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_outcome_exit_code_covers_every_variant() {
+        // Completed(Restored): the ordinary full success.
+        {
+            let fixture = RuntimeFixture::new();
+            seed_baseline_sensors(&fixture, baseline_sensors());
+            let mut fake = fake_with_sensors(drifted_sensors());
+            let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+            let mut host = FixtureHost::supported();
+            let outcome = restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+            assert_eq!(
+                restore_outcome_exit_code(&outcome),
+                ExitCode::Success,
+                "{outcome:?}"
+            );
+        }
+        // Completed(RestoredAutomaticControlNotConfirmed).
+        {
+            let fixture = RuntimeFixture::new();
+            seed_baseline_sensors(&fixture, baseline_sensors());
+            let mut fake = fake_with_sensors(drifted_sensors());
+            fake.queue_response(baseline_sensors()[0].encode_get_response());
+            fake.queue_response(drifted_sensors()[1].encode_get_response());
+            fake.queue_response(Vec::new());
+            fake.queue_response(config(42, 91).encode_get_response());
+            fake.queue_response(baseline_sensors()[2].encode_get_response());
+            fake.queue_response(drifted_sensors()[3].encode_get_response());
+            fake.queue_response(Vec::new());
+            fake.queue_response(config(55, 85).encode_get_response());
+            fake.queue_syscall_failure(SyscallFailure {
+                operation: SyscallOperation::Command,
+                raw_os_error: Some(13),
+            });
+            let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+            let mut host = FixtureHost::supported();
+            let outcome = restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+            assert_eq!(
+                restore_outcome_exit_code(&outcome),
+                ExitCode::Permission,
+                "{outcome:?}"
+            );
+        }
+        // Refused: no snapshot captured yet.
+        {
+            let fixture = RuntimeFixture::new();
+            let mut fake = fake_with_sensors(baseline_sensors());
+            let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+            let mut host = FixtureHost::supported();
+            let outcome = restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+            assert_eq!(
+                restore_outcome_exit_code(&outcome),
+                ExitCode::PolicyRefusal,
+                "{outcome:?}"
+            );
+        }
+        // Ambiguous: always Verification.
+        {
+            let fixture = RuntimeFixture::new();
+            seed_baseline_sensors(&fixture, baseline_sensors());
+            let mut fake = fake_with_sensors(drifted_sensors());
+            fake.queue_response(baseline_sensors()[0].encode_get_response());
+            fake.queue_response(drifted_sensors()[1].encode_get_response());
+            fake.queue_ec_failure(EcResult::Busy).unwrap();
+            let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+            let mut host = FixtureHost::supported();
+            let outcome = restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+            assert_eq!(
+                restore_outcome_exit_code(&outcome),
+                ExitCode::Verification,
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn propose_restore_outcome_exit_code_covers_every_variant() {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+
+        let mut fake_changed = fake_with_sensors(drifted_sensors());
+        let mut ec_changed = crate::ec::TransportThermalReadEc::new(&mut fake_changed);
+        let mut host = FixtureHost::supported();
+        let proposed = propose_restore(
+            &mut ec_changed,
+            &mut host,
+            fixture.root(),
+            SampleEpoch::new(1),
+        );
+        assert_eq!(
+            propose_restore_outcome_exit_code(&proposed),
+            ExitCode::Success,
+            "{proposed:?}"
+        );
+
+        let mut fake_matching = fake_with_sensors(baseline_sensors());
+        let mut ec_matching = crate::ec::TransportThermalReadEc::new(&mut fake_matching);
+        let no_op = propose_restore(
+            &mut ec_matching,
+            &mut host,
+            fixture.root(),
+            SampleEpoch::new(1),
+        );
+        assert_eq!(
+            propose_restore_outcome_exit_code(&no_op),
+            ExitCode::Success,
+            "{no_op:?}"
+        );
+
+        let empty_fixture = RuntimeFixture::new();
+        let mut fake_empty = fake_with_sensors(baseline_sensors());
+        let mut ec_empty = crate::ec::TransportThermalReadEc::new(&mut fake_empty);
+        let refused = propose_restore(
+            &mut ec_empty,
+            &mut host,
+            empty_fixture.root(),
+            SampleEpoch::new(1),
+        );
+        assert_eq!(
+            propose_restore_outcome_exit_code(&refused),
+            ExitCode::PolicyRefusal,
+            "{refused:?}"
+        );
+    }
+
+    // -- golden human/JSON presentation --
+    //
+    // Every case below composes its expected string from the already-golden-
+    // tested `Display` implementations these outcome types provide
+    // (`CandidateDiff`, `ProposeRefusal`, `ApplyRefusal`, `AmbiguousApply`,
+    // and their restore equivalents) rather than hand-deriving raw Kelvin
+    // arithmetic a second time; what each test actually proves is this
+    // section's own label order, field names, and JSON structure.
+
+    fn diff_sensor_json(diff: &CandidateDiff) -> String {
+        format!(
+            "{{\"index\":{},\"fan_off_before_c\":{},\"fan_off_after_c\":{},\"fan_max_before_c\":{},\"fan_max_after_c\":{}}}",
+            diff.sensor().get(),
+            diff.fan_off_before().get(),
+            diff.fan_off_after().get(),
+            diff.fan_max_before().get(),
+            diff.fan_max_after().get(),
+        )
+    }
+
+    #[test]
+    fn format_propose_apply_covers_every_outcome_in_human_and_json() {
+        // Proposed
+        let mut proposed_fake = fake_with_apu(55, 85);
+        let mut proposed_ec = crate::ec::TransportThermalReadEc::new(&mut proposed_fake);
+        let mut host = FixtureHost::supported();
+        let proposed = propose_apply(
+            &mut proposed_ec,
+            &mut host,
+            &apu_profile(50, 80),
+            &policy(),
+            SampleEpoch::new(1),
+        );
+        let ProposeOutcome::Proposed(diff) = &proposed else {
+            panic!("expected proposed, got {proposed:?}");
+        };
+        assert_eq!(
+            format_propose_apply("responsive", &proposed, OutputFormat::Human),
+            format!(
+                "command: apply\nprofile: responsive\nmode: dry-run (no write performed)\n\
+                 result: proposed\nverification: n/a (dry-run)\nautomatic_control: n/a (dry-run)\n{diff}\n"
+            )
+        );
+        assert_eq!(
+            format_propose_apply("responsive", &proposed, OutputFormat::Json),
+            format!(
+                "{{\"schema_version\":1,\"command\":\"apply\",\"profile\":\"responsive\",\"mode\":\"dry-run\",\
+                 \"result\":\"proposed\",\"verification\":\"n/a\",\"automatic_control\":\"n/a\",\"sensors\":[{}],\"message\":\"\"}}\n",
+                diff_sensor_json(diff)
+            )
+        );
+
+        // NoOpAlreadyActive
+        let mut no_op_fake = fake_with_apu(50, 80);
+        let mut no_op_ec = crate::ec::TransportThermalReadEc::new(&mut no_op_fake);
+        let no_op = propose_apply(
+            &mut no_op_ec,
+            &mut host,
+            &apu_profile(50, 80),
+            &policy(),
+            SampleEpoch::new(1),
+        );
+        let ProposeOutcome::NoOpAlreadyActive(diff) = &no_op else {
+            panic!("expected no-op, got {no_op:?}");
+        };
+        assert_eq!(
+            format_propose_apply("responsive", &no_op, OutputFormat::Human),
+            format!(
+                "command: apply\nprofile: responsive\nmode: dry-run (no write performed)\n\
+                 result: no-op (already active)\nverification: n/a (dry-run)\nautomatic_control: n/a (dry-run)\n{diff}\n"
+            )
+        );
+        assert_eq!(
+            format_propose_apply("responsive", &no_op, OutputFormat::Json),
+            format!(
+                "{{\"schema_version\":1,\"command\":\"apply\",\"profile\":\"responsive\",\"mode\":\"dry-run\",\
+                 \"result\":\"no-op\",\"verification\":\"n/a\",\"automatic_control\":\"n/a\",\"sensors\":[{}],\"message\":\"\"}}\n",
+                diff_sensor_json(diff)
+            )
+        );
+
+        // Refused
+        let mut refused_fake = fake_with_apu(55, 85);
+        refused_fake.queue_syscall_failure(SyscallFailure {
+            operation: SyscallOperation::Command,
+            raw_os_error: Some(5),
+        });
+        let mut refused_ec = crate::ec::TransportThermalReadEc::new(&mut refused_fake);
+        let refused = propose_apply(
+            &mut refused_ec,
+            &mut host,
+            &apu_profile(50, 80),
+            &policy(),
+            SampleEpoch::new(1),
+        );
+        let ProposeOutcome::Refused(refusal) = &refused else {
+            panic!("expected refused, got {refused:?}");
+        };
+        assert_eq!(
+            format_propose_apply("responsive", &refused, OutputFormat::Human),
+            format!(
+                "command: apply\nprofile: responsive\nmode: dry-run (no write performed)\n\
+                 result: refused\nverification: n/a (refused before any read completed)\n\
+                 automatic_control: n/a (dry-run)\nreason: {refusal}\n"
+            )
+        );
+        assert_eq!(
+            format_propose_apply("responsive", &refused, OutputFormat::Json),
+            format!(
+                "{{\"schema_version\":1,\"command\":\"apply\",\"profile\":\"responsive\",\"mode\":\"dry-run\",\
+                 \"result\":\"refused\",\"verification\":\"n/a\",\"automatic_control\":\"n/a\",\"sensors\":[],\"message\":\"{}\"}}\n",
+                refusal
+                    .to_string()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+            )
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercising every ApplyOutcome variant's golden human and JSON presentation is clearest in one function"
+    )]
+    fn format_apply_covers_every_outcome_in_human_and_json() {
+        // Completed(NoOp)
+        let mut no_op_fake = fake_with_apu(50, 80);
+        let mut no_op_ec = crate::ec::TransportThermalEc::new(&mut no_op_fake);
+        let mut host = FixtureHost::supported();
+        let no_op = apply_profile(
+            &mut no_op_ec,
+            &mut host,
+            RuntimeFixture::new().root(),
+            &apu_profile(50, 80),
+            &policy(),
+            SampleEpoch::new(1),
+            never_read_clock,
+        );
+        let ApplyOutcome::Completed(ApplyCompletion::NoOp(candidate)) = &no_op else {
+            panic!("expected a no-op completion, got {no_op:?}");
+        };
+        let diff = candidate.diff();
+        assert_eq!(
+            format_apply("responsive", &no_op, OutputFormat::Human),
+            format!(
+                "command: apply\nprofile: responsive\nmode: write (mutating)\n\
+                 result: no-op (already active)\n\
+                 verification: confirmed (live configuration already matched; no SET issued)\n\
+                 automatic_control: n/a (no write performed)\n{diff}\n"
+            )
+        );
+        assert_eq!(
+            format_apply("responsive", &no_op, OutputFormat::Json),
+            format!(
+                "{{\"schema_version\":1,\"command\":\"apply\",\"profile\":\"responsive\",\"mode\":\"write\",\
+                 \"result\":\"no-op\",\"verification\":\"confirmed\",\"automatic_control\":\"n/a\",\"sensors\":[{}],\"message\":\"\"}}\n",
+                diff_sensor_json(&diff)
+            )
+        );
+
+        // Completed(Applied)
+        let fixture = RuntimeFixture::new();
+        let mut applied_fake = fake_with_apu(55, 85);
+        seed_baseline(&fixture, &applied_fake);
+        let mut applied_ec = crate::ec::TransportThermalEc::new(&mut applied_fake);
+        let applied = apply_profile(
+            &mut applied_ec,
+            &mut host,
+            fixture.root(),
+            &apu_profile(50, 80),
+            &policy(),
+            SampleEpoch::new(1),
+            || 1_700_003_000,
+        );
+        let ApplyOutcome::Completed(ApplyCompletion::Applied {
+            candidate,
+            baseline,
+        }) = &applied
+        else {
+            panic!("expected an applied completion, got {applied:?}");
+        };
+        let diff = candidate.diff();
+        assert_eq!(
+            format_apply("responsive", &applied, OutputFormat::Human),
+            format!(
+                "command: apply\nprofile: responsive\nmode: write (mutating)\n\
+                 result: completed\nverification: confirmed (readback matched the candidate)\n\
+                 automatic_control: confirmed\nbaseline: {}\n{diff}\n",
+                baseline_label(baseline)
+            )
+        );
+        assert_eq!(
+            format_apply("responsive", &applied, OutputFormat::Json),
+            format!(
+                "{{\"schema_version\":1,\"command\":\"apply\",\"profile\":\"responsive\",\"mode\":\"write\",\
+                 \"result\":\"completed\",\"verification\":\"confirmed\",\"automatic_control\":\"confirmed\",\
+                 \"baseline\":\"{}\",\"sensors\":[{}],\"message\":\"\"}}\n",
+                baseline_label(baseline),
+                diff_sensor_json(&diff)
+            )
+        );
+
+        // Completed(AppliedAutomaticControlNotConfirmed)
+        let unconfirmed_fixture = RuntimeFixture::new();
+        let mut unconfirmed_fake = fake_with_apu(55, 85);
+        seed_baseline(&unconfirmed_fixture, &unconfirmed_fake);
+        unconfirmed_fake.queue_response(config(55, 85).encode_get_response());
+        unconfirmed_fake.queue_response(Vec::new());
+        unconfirmed_fake.queue_response(config(50, 80).encode_get_response());
+        unconfirmed_fake.queue_syscall_failure(SyscallFailure {
+            operation: SyscallOperation::Command,
+            raw_os_error: Some(5),
+        });
+        let mut unconfirmed_ec = crate::ec::TransportThermalEc::new(&mut unconfirmed_fake);
+        let unconfirmed = apply_profile(
+            &mut unconfirmed_ec,
+            &mut host,
+            unconfirmed_fixture.root(),
+            &apu_profile(50, 80),
+            &policy(),
+            SampleEpoch::new(1),
+            || 1_700_003_100,
+        );
+        let ApplyOutcome::Completed(ApplyCompletion::AppliedAutomaticControlNotConfirmed {
+            candidate,
+            baseline,
+            error,
+        }) = &unconfirmed
+        else {
+            panic!("expected automatic control not confirmed, got {unconfirmed:?}");
+        };
+        let diff = candidate.diff();
+        assert_eq!(
+            format_apply("responsive", &unconfirmed, OutputFormat::Human),
+            format!(
+                "command: apply\nprofile: responsive\nmode: write (mutating)\n\
+                 result: completed\nverification: confirmed (readback matched the candidate)\n\
+                 automatic_control: not confirmed: {error}\nbaseline: {}\n{diff}\n\
+                 recovery: the fan endpoints are verified and require no action; confirm \
+                 automatic fan control is active (for example via `status`) and retry only the \
+                 automatic-control assertion if it is not\n",
+                baseline_label(baseline)
+            )
+        );
+        assert_eq!(
+            format_apply("responsive", &unconfirmed, OutputFormat::Json),
+            format!(
+                "{{\"schema_version\":1,\"command\":\"apply\",\"profile\":\"responsive\",\"mode\":\"write\",\
+                 \"result\":\"completed\",\"verification\":\"confirmed\",\"automatic_control\":\"not-confirmed\",\
+                 \"baseline\":\"{}\",\"sensors\":[{}],\"message\":\"{}\"}}\n",
+                baseline_label(baseline),
+                diff_sensor_json(&diff),
+                error.to_string().replace('\\', "\\\\").replace('"', "\\\"")
+            )
+        );
+
+        // Refused(SetRejected)
+        let refused_fixture = RuntimeFixture::new();
+        let mut refused_fake = fake_with_apu(55, 85);
+        seed_baseline(&refused_fixture, &refused_fake);
+        refused_fake.queue_response(config(55, 85).encode_get_response());
+        refused_fake.queue_ec_failure(EcResult::Busy).unwrap();
+        let mut refused_ec = crate::ec::TransportThermalEc::new(&mut refused_fake);
+        let refused = apply_profile(
+            &mut refused_ec,
+            &mut host,
+            refused_fixture.root(),
+            &apu_profile(50, 80),
+            &policy(),
+            SampleEpoch::new(1),
+            || 1_700_003_200,
+        );
+        let ApplyOutcome::Refused(refusal) = &refused else {
+            panic!("expected refused, got {refused:?}");
+        };
+        assert_eq!(
+            format_apply("responsive", &refused, OutputFormat::Human),
+            format!(
+                "command: apply\nprofile: responsive\nmode: write (mutating)\n\
+                 result: refused\nverification: n/a (refused before any write)\n\
+                 automatic_control: n/a (no write performed)\nreason: {refusal}\n"
+            )
+        );
+        assert_eq!(
+            format_apply("responsive", &refused, OutputFormat::Json),
+            format!(
+                "{{\"schema_version\":1,\"command\":\"apply\",\"profile\":\"responsive\",\"mode\":\"write\",\
+                 \"result\":\"refused\",\"verification\":\"n/a\",\"automatic_control\":\"n/a\",\"sensors\":[],\"message\":\"{}\"}}\n",
+                refusal
+                    .to_string()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+            )
+        );
+
+        // Ambiguous
+        let ambiguous_fixture = RuntimeFixture::new();
+        let mut ambiguous_fake = fake_with_apu(55, 85);
+        seed_baseline(&ambiguous_fixture, &ambiguous_fake);
+        ambiguous_fake.queue_response(config(55, 85).encode_get_response());
+        ambiguous_fake.queue_syscall_failure(SyscallFailure {
+            operation: SyscallOperation::Command,
+            raw_os_error: Some(5),
+        });
+        let mut ambiguous_ec = crate::ec::TransportThermalEc::new(&mut ambiguous_fake);
+        let ambiguous = apply_profile(
+            &mut ambiguous_ec,
+            &mut host,
+            ambiguous_fixture.root(),
+            &apu_profile(50, 80),
+            &policy(),
+            SampleEpoch::new(1),
+            || 1_700_003_300,
+        );
+        let ApplyOutcome::Ambiguous(detail) = &ambiguous else {
+            panic!("expected ambiguous, got {ambiguous:?}");
+        };
+        assert_eq!(
+            format_apply("responsive", &ambiguous, OutputFormat::Human),
+            format!(
+                "command: apply\nprofile: responsive\nmode: write (mutating)\n\
+                 result: ambiguous\nverification: unconfirmed\n\
+                 automatic_control: n/a (never asserted after an ambiguous outcome)\ndetail: {detail}\n"
+            )
+        );
+        assert_eq!(
+            format_apply("responsive", &ambiguous, OutputFormat::Json),
+            format!(
+                "{{\"schema_version\":1,\"command\":\"apply\",\"profile\":\"responsive\",\"mode\":\"write\",\
+                 \"result\":\"ambiguous\",\"verification\":\"unconfirmed\",\"automatic_control\":\"n/a\",\"sensors\":[],\"message\":\"{}\"}}\n",
+                detail
+                    .to_string()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+            )
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercising every ProposeRestoreOutcome variant's golden human and JSON presentation is clearest in one function"
+    )]
+    fn format_propose_restore_covers_every_outcome_in_human_and_json() {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let mut host = FixtureHost::supported();
+
+        // Proposed
+        let mut proposed_fake = fake_with_sensors(drifted_sensors());
+        let mut proposed_ec = crate::ec::TransportThermalReadEc::new(&mut proposed_fake);
+        let proposed = propose_restore(
+            &mut proposed_ec,
+            &mut host,
+            fixture.root(),
+            SampleEpoch::new(1),
+        );
+        let ProposeRestoreOutcome::Proposed(diff) = &proposed else {
+            panic!("expected proposed, got {proposed:?}");
+        };
+        let mut expected_human = String::from(
+            "command: restore\nmode: dry-run (no write performed)\nresult: proposed\n\
+             verification: n/a (dry-run)\nautomatic_control: n/a (dry-run)\n",
+        );
+        for sensor in diff.sensors() {
+            writeln!(expected_human, "{sensor}").expect("string write");
+        }
+        assert_eq!(
+            format_propose_restore(&proposed, OutputFormat::Human),
+            expected_human
+        );
+        let mut expected_sensors_json = String::new();
+        for (position, sensor) in diff.sensors().iter().enumerate() {
+            if position != 0 {
+                expected_sensors_json.push(',');
+            }
+            expected_sensors_json.push_str(&diff_sensor_json(sensor));
+        }
+        assert_eq!(
+            format_propose_restore(&proposed, OutputFormat::Json),
+            format!(
+                "{{\"schema_version\":1,\"command\":\"restore\",\"mode\":\"dry-run\",\"result\":\"proposed\",\
+                 \"verification\":\"n/a\",\"automatic_control\":\"n/a\",\"sensors\":[{expected_sensors_json}],\"message\":\"\"}}\n"
+            )
+        );
+
+        // NoOpAlreadyRestored
+        let mut no_op_fake = fake_with_sensors(baseline_sensors());
+        let mut no_op_ec = crate::ec::TransportThermalReadEc::new(&mut no_op_fake);
+        let no_op = propose_restore(
+            &mut no_op_ec,
+            &mut host,
+            fixture.root(),
+            SampleEpoch::new(1),
+        );
+        let ProposeRestoreOutcome::NoOpAlreadyRestored(diff) = &no_op else {
+            panic!("expected no-op, got {no_op:?}");
+        };
+        let mut expected_human = String::from(
+            "command: restore\nmode: dry-run (no write performed)\nresult: no-op (already restored)\n\
+             verification: n/a (dry-run)\nautomatic_control: n/a (dry-run)\n",
+        );
+        for sensor in diff.sensors() {
+            writeln!(expected_human, "{sensor}").expect("string write");
+        }
+        assert_eq!(
+            format_propose_restore(&no_op, OutputFormat::Human),
+            expected_human
+        );
+        let mut expected_no_op_sensors_json = String::new();
+        for (position, sensor) in diff.sensors().iter().enumerate() {
+            if position != 0 {
+                expected_no_op_sensors_json.push(',');
+            }
+            expected_no_op_sensors_json.push_str(&diff_sensor_json(sensor));
+        }
+        assert_eq!(
+            format_propose_restore(&no_op, OutputFormat::Json),
+            format!(
+                "{{\"schema_version\":1,\"command\":\"restore\",\"mode\":\"dry-run\",\"result\":\"no-op\",\
+                 \"verification\":\"n/a\",\"automatic_control\":\"n/a\",\"sensors\":[{expected_no_op_sensors_json}],\"message\":\"\"}}\n"
+            )
+        );
+
+        // Refused
+        let empty_fixture = RuntimeFixture::new();
+        let mut refused_fake = fake_with_sensors(baseline_sensors());
+        let mut refused_ec = crate::ec::TransportThermalReadEc::new(&mut refused_fake);
+        let refused = propose_restore(
+            &mut refused_ec,
+            &mut host,
+            empty_fixture.root(),
+            SampleEpoch::new(1),
+        );
+        let ProposeRestoreOutcome::Refused(refusal) = &refused else {
+            panic!("expected refused, got {refused:?}");
+        };
+        assert_eq!(
+            format_propose_restore(&refused, OutputFormat::Human),
+            format!(
+                "command: restore\nmode: dry-run (no write performed)\nresult: refused\n\
+                 verification: n/a (refused before any EC command)\nautomatic_control: n/a (dry-run)\n\
+                 reason: {refusal}\n"
+            )
+        );
+        assert_eq!(
+            format_propose_restore(&refused, OutputFormat::Json),
+            format!(
+                "{{\"schema_version\":1,\"command\":\"restore\",\"mode\":\"dry-run\",\"result\":\"refused\",\
+                 \"verification\":\"n/a\",\"automatic_control\":\"n/a\",\"sensors\":[],\"message\":\"{}\"}}\n",
+                refusal
+                    .to_string()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+            )
+        );
+    }
+
+    fn restored_sensor_json(sensor: RestoredSensor) -> String {
+        format!(
+            "{{\"index\":{},\"action\":\"{}\"}}",
+            sensor.sensor.get(),
+            restore_action_label(sensor.action)
+        )
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercising every RestoreOutcome variant's golden human and JSON presentation is clearest in one function"
+    )]
+    fn format_restore_covers_every_outcome_in_human_and_json() {
+        // Completed(Restored)
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let mut fake = fake_with_sensors(drifted_sensors());
+        let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+        let mut host = FixtureHost::supported();
+        let completed = restore(&mut ec, &mut host, fixture.root(), SampleEpoch::new(1));
+        let RestoreOutcome::Completed(RestoreCompletion::Restored { sensors, .. }) = &completed
+        else {
+            panic!("expected a completed restore, got {completed:?}");
+        };
+        let mut expected_human = String::from(
+            "command: restore\nmode: write (mutating)\nresult: completed\n\
+             verification: confirmed (readback matched every captured sensor)\n\
+             automatic_control: confirmed\n",
+        );
+        for sensor in sensors {
+            writeln!(
+                expected_human,
+                "sensor {}: {}",
+                sensor.sensor.get(),
+                restore_action_label(sensor.action)
+            )
+            .expect("string write");
+        }
+        assert_eq!(
+            format_restore(&completed, OutputFormat::Human),
+            expected_human
+        );
+        let mut expected_sensors_json = String::new();
+        for (position, sensor) in sensors.iter().enumerate() {
+            if position != 0 {
+                expected_sensors_json.push(',');
+            }
+            expected_sensors_json.push_str(&restored_sensor_json(*sensor));
+        }
+        assert_eq!(
+            format_restore(&completed, OutputFormat::Json),
+            format!(
+                "{{\"schema_version\":1,\"command\":\"restore\",\"mode\":\"write\",\"result\":\"completed\",\
+                 \"verification\":\"confirmed\",\"automatic_control\":\"confirmed\",\"sensors\":[{expected_sensors_json}],\"message\":\"\"}}\n"
+            )
+        );
+
+        // Completed(RestoredAutomaticControlNotConfirmed)
+        let unconfirmed_fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&unconfirmed_fixture, baseline_sensors());
+        let mut unconfirmed_fake = fake_with_sensors(drifted_sensors());
+        unconfirmed_fake.queue_response(baseline_sensors()[0].encode_get_response());
+        unconfirmed_fake.queue_response(drifted_sensors()[1].encode_get_response());
+        unconfirmed_fake.queue_response(Vec::new());
+        unconfirmed_fake.queue_response(config(42, 91).encode_get_response());
+        unconfirmed_fake.queue_response(baseline_sensors()[2].encode_get_response());
+        unconfirmed_fake.queue_response(drifted_sensors()[3].encode_get_response());
+        unconfirmed_fake.queue_response(Vec::new());
+        unconfirmed_fake.queue_response(config(55, 85).encode_get_response());
+        unconfirmed_fake.queue_syscall_failure(SyscallFailure {
+            operation: SyscallOperation::Command,
+            raw_os_error: Some(5),
+        });
+        let mut unconfirmed_ec = crate::ec::TransportThermalEc::new(&mut unconfirmed_fake);
+        let unconfirmed = restore(
+            &mut unconfirmed_ec,
+            &mut host,
+            unconfirmed_fixture.root(),
+            SampleEpoch::new(1),
+        );
+        let RestoreOutcome::Completed(RestoreCompletion::RestoredAutomaticControlNotConfirmed {
+            sensors,
+            error,
+            ..
+        }) = &unconfirmed
+        else {
+            panic!("expected automatic control not confirmed, got {unconfirmed:?}");
+        };
+        let mut expected_human = String::from(
+            "command: restore\nmode: write (mutating)\nresult: completed\n\
+             verification: confirmed (readback matched every captured sensor)\n",
+        );
+        writeln!(expected_human, "automatic_control: not confirmed: {error}")
+            .expect("string write");
+        for sensor in sensors {
+            writeln!(
+                expected_human,
+                "sensor {}: {}",
+                sensor.sensor.get(),
+                restore_action_label(sensor.action)
+            )
+            .expect("string write");
+        }
+        expected_human.push_str(
+            "recovery: every sensor is verified and requires no action; confirm automatic \
+             fan control is active (for example via `status`) and retry only the \
+             automatic-control assertion if it is not\n",
+        );
+        assert_eq!(
+            format_restore(&unconfirmed, OutputFormat::Human),
+            expected_human
+        );
+        let mut expected_unconfirmed_sensors_json = String::new();
+        for (position, sensor) in sensors.iter().enumerate() {
+            if position != 0 {
+                expected_unconfirmed_sensors_json.push(',');
+            }
+            expected_unconfirmed_sensors_json.push_str(&restored_sensor_json(*sensor));
+        }
+        assert_eq!(
+            format_restore(&unconfirmed, OutputFormat::Json),
+            format!(
+                "{{\"schema_version\":1,\"command\":\"restore\",\"mode\":\"write\",\"result\":\"completed\",\
+                 \"verification\":\"confirmed\",\"automatic_control\":\"not-confirmed\",\"sensors\":[{expected_unconfirmed_sensors_json}],\"message\":\"{}\"}}\n",
+                error.to_string().replace('\\', "\\\\").replace('"', "\\\"")
+            )
+        );
+
+        // Refused
+        let refused_fixture = RuntimeFixture::new();
+        let mut refused_fake = fake_with_sensors(baseline_sensors());
+        let mut refused_ec = crate::ec::TransportThermalEc::new(&mut refused_fake);
+        let refused = restore(
+            &mut refused_ec,
+            &mut host,
+            refused_fixture.root(),
+            SampleEpoch::new(1),
+        );
+        let RestoreOutcome::Refused(refusal) = &refused else {
+            panic!("expected refused, got {refused:?}");
+        };
+        assert_eq!(
+            format_restore(&refused, OutputFormat::Human),
+            format!(
+                "command: restore\nmode: write (mutating)\nresult: refused\n\
+                 verification: n/a (refused before any EC command)\n\
+                 automatic_control: n/a (no write performed)\nreason: {refusal}\n"
+            )
+        );
+        assert_eq!(
+            format_restore(&refused, OutputFormat::Json),
+            format!(
+                "{{\"schema_version\":1,\"command\":\"restore\",\"mode\":\"write\",\"result\":\"refused\",\
+                 \"verification\":\"n/a\",\"automatic_control\":\"n/a\",\"sensors\":[],\"message\":\"{}\"}}\n",
+                refusal
+                    .to_string()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+            )
+        );
+
+        // Ambiguous: the failure lands on sensor 3, after two *different*
+        // completed actions (sensor 0 already matching, sensor 1 restored,
+        // sensor 2 already matching) so the JSON `sensors` array's
+        // `position != 0` comma-separator branch is genuinely exercised
+        // (a single-entry `completed` list, as an earlier fixture in this
+        // file uses, can never reach it).
+        let ambiguous_fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&ambiguous_fixture, baseline_sensors());
+        let mut ambiguous_fake = fake_with_sensors(drifted_sensors());
+        ambiguous_fake.queue_response(baseline_sensors()[0].encode_get_response());
+        ambiguous_fake.queue_response(drifted_sensors()[1].encode_get_response());
+        ambiguous_fake.queue_response(Vec::new());
+        ambiguous_fake.queue_response(config(42, 91).encode_get_response());
+        ambiguous_fake.queue_response(baseline_sensors()[2].encode_get_response());
+        ambiguous_fake.queue_response(drifted_sensors()[3].encode_get_response());
+        ambiguous_fake.queue_ec_failure(EcResult::Busy).unwrap();
+        let mut ambiguous_ec = crate::ec::TransportThermalEc::new(&mut ambiguous_fake);
+        let ambiguous = restore(
+            &mut ambiguous_ec,
+            &mut host,
+            ambiguous_fixture.root(),
+            SampleEpoch::new(1),
+        );
+        let RestoreOutcome::Ambiguous(detail) = &ambiguous else {
+            panic!("expected ambiguous, got {ambiguous:?}");
+        };
+        assert_eq!(
+            format_restore(&ambiguous, OutputFormat::Human),
+            format!(
+                "command: restore\nmode: write (mutating)\nresult: ambiguous\n\
+                 verification: unconfirmed\n\
+                 automatic_control: n/a (never asserted after an ambiguous outcome)\ndetail: {detail}\n"
+            )
+        );
+        let mut expected_completed_json = String::new();
+        for (position, sensor) in detail.completed.iter().enumerate() {
+            if position != 0 {
+                expected_completed_json.push(',');
+            }
+            expected_completed_json.push_str(&restored_sensor_json(*sensor));
+        }
+        assert_eq!(
+            format_restore(&ambiguous, OutputFormat::Json),
+            format!(
+                "{{\"schema_version\":1,\"command\":\"restore\",\"mode\":\"write\",\"result\":\"ambiguous\",\
+                 \"verification\":\"unconfirmed\",\"automatic_control\":\"n/a\",\"sensors\":[{expected_completed_json}],\"message\":\"{}\"}}\n",
+                detail
+                    .to_string()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+            )
+        );
+    }
+
+    // -- CLI argument validation, profile resolution, and seam proofs --
+
+    const VALID_CONFIG: &str = "version = 1\nbaseline_profile = \"responsive\"\n\n\
+                                 [profiles.responsive.apu]\nfan_off_c = 50\nfan_max_c = 80\n";
+
+    fn never_read_config(_: &str) -> std::io::Result<String> {
+        panic!("this invocation must never read the configuration file")
+    }
+
+    fn never_open_read_ec() -> Result<crate::ec::TransportThermalReadEc<FakeEcTransport>, EcError> {
+        panic!("this invocation must never open a read-only EC transport")
+    }
+
+    fn never_open_write_ec()
+    -> Result<crate::ec::TransportThermalEc<'static, FakeEcTransport>, EcError> {
+        panic!("this invocation must never open a write-capable EC transport")
+    }
+
+    /// A [`TransactionHost`] that panics if either method is ever called;
+    /// used everywhere a CLI-level test proves argument/profile validation
+    /// completes before any device access at all (device access being the
+    /// only place either seam is reached).
+    struct NeverHost;
+
+    impl TransactionHost for NeverHost {
+        fn read_identity(&mut self) -> Result<PlatformIdentity, IdentityError> {
+            panic!("this invocation must never read platform identity")
+        }
+
+        fn read_telemetry(&mut self, _: SampleEpoch) -> Result<HwmonSample, HwmonError> {
+            panic!("this invocation must never read telemetry")
+        }
+    }
+
+    #[test]
+    fn apply_argument_validation_completes_before_any_seam_is_touched() {
+        let bad_shapes: [&[&str]; 11] = [
+            &[],
+            &["apply"],
+            &["apply", "responsive"],
+            &["apply", "responsive", "--config"],
+            &["apply", "responsive", "--bad", "cfg.toml"],
+            &["restore", "responsive", "--config", "cfg.toml"],
+            &["apply", "responsive", "--config", "cfg.toml", "--bad"],
+            // Five-element shapes with a wrong command/flag, distinguishing
+            // the second match arm's guard from an always-true or
+            // OR-instead-of-AND mutation of the same condition.
+            &["restore", "responsive", "--config", "cfg.toml", "--dry-run"],
+            &["apply", "responsive", "--bad", "cfg.toml", "--dry-run"],
+            &[
+                "apply",
+                "responsive",
+                "--config",
+                "cfg.toml",
+                "--dry-run",
+                "--bad",
+            ],
+            &[
+                "apply",
+                "responsive",
+                "--config",
+                "cfg.toml",
+                "--json",
+                "--dry-run",
+            ],
+        ];
+        for args in bad_shapes {
+            let mut host = NeverHost;
+            let mut output = Vec::new();
+            let code = run_apply_cli(
+                args.iter().copied(),
+                never_read_config,
+                &policy(),
+                &mut host,
+                never_open_read_ec,
+                never_open_write_ec,
+                Some("/nonexistent"),
+                never_read_clock,
+                &mut output,
+            );
+            assert_eq!(code, ExitCode::Usage, "{args:?}");
+            assert_eq!(
+                output,
+                b"usage: framework-fanctl apply PROFILE --config FILE [--dry-run] [--json]\n"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_argument_validation_completes_before_any_seam_is_touched() {
+        let bad_shapes: [&[&str]; 7] = [
+            &[],
+            &["restore", "extra"],
+            &["apply"],
+            // A two-element shape with the wrong command, distinguishing
+            // the second match arm's guard from an always-true mutation.
+            &["apply", "--dry-run"],
+            &["restore", "--bad"],
+            &["restore", "--dry-run", "--bad"],
+            &["restore", "--json", "--dry-run"],
+        ];
+        for args in bad_shapes {
+            let mut host = NeverHost;
+            let mut output = Vec::new();
+            let code = run_restore_cli(
+                args.iter().copied(),
+                &mut host,
+                never_open_read_ec,
+                never_open_write_ec,
+                Some("/nonexistent"),
+                &mut output,
+            );
+            assert_eq!(code, ExitCode::Usage, "{args:?}");
+            assert_eq!(
+                output,
+                b"usage: framework-fanctl restore [--dry-run] [--json]\n"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_unknown_profile_name_is_a_policy_refusal_before_any_ec_access() {
+        let mut host = NeverHost;
+        let mut output = Vec::new();
+        let code = run_apply_cli(
+            ["apply", "unknown", "--config", "cfg.toml"],
+            |_: &str| Ok(VALID_CONFIG.to_owned()),
+            &policy(),
+            &mut host,
+            never_open_read_ec,
+            never_open_write_ec,
+            Some("/nonexistent"),
+            never_read_clock,
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::PolicyRefusal);
+        assert_eq!(output, b"error: unknown profile `unknown`\n");
+    }
+
+    #[test]
+    fn apply_config_and_runtime_dir_failures_map_to_the_documented_exit_codes() {
+        let mut host = NeverHost;
+
+        // Permission-denied configuration read.
+        {
+            let mut output = Vec::new();
+            let code = run_apply_cli(
+                ["apply", "responsive", "--config", "cfg.toml"],
+                |_: &str| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                &policy(),
+                &mut host,
+                never_open_read_ec,
+                never_open_write_ec,
+                Some("/nonexistent"),
+                never_read_clock,
+                &mut output,
+            );
+            assert_eq!(code, ExitCode::Permission);
+        }
+        // Any other configuration read failure.
+        {
+            let mut output = Vec::new();
+            let code = run_apply_cli(
+                ["apply", "responsive", "--config", "cfg.toml"],
+                |_: &str| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                &policy(),
+                &mut host,
+                never_open_read_ec,
+                never_open_write_ec,
+                Some("/nonexistent"),
+                never_read_clock,
+                &mut output,
+            );
+            assert_eq!(code, ExitCode::Transport);
+        }
+        // Syntax error.
+        {
+            let mut output = Vec::new();
+            let code = run_apply_cli(
+                ["apply", "responsive", "--config", "cfg.toml"],
+                |_: &str| Ok("not = valid = toml".to_owned()),
+                &policy(),
+                &mut host,
+                never_open_read_ec,
+                never_open_write_ec,
+                Some("/nonexistent"),
+                never_read_clock,
+                &mut output,
+            );
+            assert_eq!(code, ExitCode::InvalidConfigSyntax);
+        }
+        // Semantic error (missing required keys).
+        {
+            let mut output = Vec::new();
+            let code = run_apply_cli(
+                ["apply", "responsive", "--config", "cfg.toml"],
+                |_: &str| Ok("version = 1\n".to_owned()),
+                &policy(),
+                &mut host,
+                never_open_read_ec,
+                never_open_write_ec,
+                Some("/nonexistent"),
+                never_read_clock,
+                &mut output,
+            );
+            assert_eq!(code, ExitCode::InvalidConfigSemantics);
+        }
+        // Unsupported schema version takes priority.
+        {
+            let mut output = Vec::new();
+            let code = run_apply_cli(
+                ["apply", "responsive", "--config", "cfg.toml"],
+                |_: &str| {
+                    Ok("version = 2\nbaseline_profile = \"responsive\"\n\n\
+                        [profiles.responsive.apu]\nfan_off_c = 50\nfan_max_c = 80\n"
+                        .to_owned())
+                },
+                &policy(),
+                &mut host,
+                never_open_read_ec,
+                never_open_write_ec,
+                Some("/nonexistent"),
+                never_read_clock,
+                &mut output,
+            );
+            assert_eq!(code, ExitCode::UnsupportedConfigSchema);
+        }
+        // Runtime directory cannot be resolved: profile resolved fine, but
+        // the mutating path's own runtime-dir resolution fails before either
+        // EC opener is ever called.
+        {
+            let mut output = Vec::new();
+            let code = run_apply_cli(
+                ["apply", "responsive", "--config", "cfg.toml"],
+                |_: &str| Ok(VALID_CONFIG.to_owned()),
+                &policy(),
+                &mut host,
+                never_open_read_ec,
+                never_open_write_ec,
+                None,
+                never_read_clock,
+                &mut output,
+            );
+            assert_eq!(code, ExitCode::Transport);
+        }
+    }
+
+    #[test]
+    fn apply_dry_run_never_opens_the_write_capable_ec() {
+        // Proposed.
+        {
+            let mut fake = fake_with_apu(55, 85);
+            let mut host = FixtureHost::supported();
+            let mut output = Vec::new();
+            let code = run_apply_cli(
+                ["apply", "responsive", "--config", "cfg.toml", "--dry-run"],
+                |_: &str| Ok(VALID_CONFIG.to_owned()),
+                &policy(),
+                &mut host,
+                || Ok(crate::ec::TransportThermalReadEc::new(&mut fake)),
+                never_open_write_ec,
+                Some("/nonexistent-unused-by-dry-run"),
+                never_read_clock,
+                &mut output,
+            );
+            assert_eq!(code, ExitCode::Success);
+            assert!(String::from_utf8_lossy(&output).contains("result: proposed"));
+            assert!(no_writes_recorded(&fake));
+        }
+        // NoOpAlreadyActive.
+        {
+            let mut fake = fake_with_apu(50, 80);
+            let mut host = FixtureHost::supported();
+            let mut output = Vec::new();
+            let code = run_apply_cli(
+                ["apply", "responsive", "--config", "cfg.toml", "--dry-run"],
+                |_: &str| Ok(VALID_CONFIG.to_owned()),
+                &policy(),
+                &mut host,
+                || Ok(crate::ec::TransportThermalReadEc::new(&mut fake)),
+                never_open_write_ec,
+                None,
+                never_read_clock,
+                &mut output,
+            );
+            assert_eq!(code, ExitCode::Success);
+            assert!(String::from_utf8_lossy(&output).contains("result: no-op"));
+        }
+        // Refused (after a real read-only EC open).
+        {
+            let mut fake = fake_with_apu(55, 85);
+            fake.queue_syscall_failure(SyscallFailure {
+                operation: SyscallOperation::Command,
+                raw_os_error: Some(5),
+            });
+            let mut host = FixtureHost::supported();
+            let mut output = Vec::new();
+            let code = run_apply_cli(
+                ["apply", "responsive", "--config", "cfg.toml", "--dry-run"],
+                |_: &str| Ok(VALID_CONFIG.to_owned()),
+                &policy(),
+                &mut host,
+                || Ok(crate::ec::TransportThermalReadEc::new(&mut fake)),
+                never_open_write_ec,
+                None,
+                never_read_clock,
+                &mut output,
+            );
+            assert_eq!(code, ExitCode::Transport);
+            assert!(String::from_utf8_lossy(&output).contains("result: refused"));
+        }
+    }
+
+    #[test]
+    fn restore_dry_run_never_opens_the_write_capable_ec() {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let mut fake = fake_with_sensors(drifted_sensors());
+        let mut host = FixtureHost::supported();
+        let mut output = Vec::new();
+        let code = run_restore_cli(
+            ["restore", "--dry-run"],
+            &mut host,
+            || Ok(crate::ec::TransportThermalReadEc::new(&mut fake)),
+            never_open_write_ec,
+            fixture.root().to_str(),
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::Success);
+        assert!(String::from_utf8_lossy(&output).contains("result: proposed"));
+        assert!(no_writes_recorded(&fake));
+    }
+
+    // -- full pipeline and interruption behavior --
+
+    #[test]
+    fn run_apply_cli_end_to_end_success_in_human_and_json() {
+        let fixture = RuntimeFixture::new();
+        let mut fake = fake_with_apu(55, 85);
+        seed_baseline(&fixture, &fake);
+        let mut host = FixtureHost::supported();
+        let mut output = Vec::new();
+        let runtime_dir_value = fixture.root().to_str().expect("fixture path is UTF-8");
+        let code = run_apply_cli(
+            ["apply", "responsive", "--config", "cfg.toml", "--json"],
+            |_: &str| Ok(VALID_CONFIG.to_owned()),
+            &policy(),
+            &mut host,
+            never_open_read_ec,
+            || Ok(crate::ec::TransportThermalEc::new(&mut fake)),
+            Some(runtime_dir_value),
+            || 1_700_004_000,
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::Success);
+        let text = String::from_utf8(output).expect("valid utf-8");
+        assert!(text.starts_with("{\"schema_version\":1,\"command\":\"apply\""));
+        assert!(text.contains("\"result\":\"completed\""));
+        assert!(text.contains("\"verification\":\"confirmed\""));
+        assert!(text.contains("\"automatic_control\":\"confirmed\""));
+        assert_eq!(fake.configuration(sensor(3)), Some(config(50, 80)));
+        assert!(!fixture.lock_file().exists());
+    }
+
+    #[test]
+    fn run_apply_cli_interruption_before_set_reports_a_refusal_with_zero_writes() {
+        // The EC's own trustworthy rejection of the candidate: a failure
+        // discovered strictly before SET, so state is provably unchanged.
+        let fixture = RuntimeFixture::new();
+        let mut fake = fake_with_apu(55, 85);
+        seed_baseline(&fixture, &fake);
+        fake.queue_response(config(55, 85).encode_get_response());
+        fake.queue_ec_failure(EcResult::Busy).unwrap();
+        let mut host = FixtureHost::supported();
+        let mut output = Vec::new();
+        let runtime_dir_value = fixture.root().to_str().expect("fixture path is UTF-8");
+        let code = run_apply_cli(
+            ["apply", "responsive", "--config", "cfg.toml"],
+            |_: &str| Ok(VALID_CONFIG.to_owned()),
+            &policy(),
+            &mut host,
+            never_open_read_ec,
+            || Ok(crate::ec::TransportThermalEc::new(&mut fake)),
+            Some(runtime_dir_value),
+            || 1_700_004_100,
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::PolicyRefusal);
+        let text = String::from_utf8(output).expect("valid utf-8");
+        assert!(text.contains("result: refused"));
+        assert!(text.contains("verification: n/a (refused before any write)"));
+        assert!(text.contains("automatic_control: n/a (no write performed)"));
+        // A trustworthy rejection is still a genuinely attempted SET (see
+        // `ApplyRefusal::SetRejected`'s own doc comment): exactly one is
+        // journaled, but it changed nothing.
+        assert_eq!(set_count(&fake), 1);
+        assert_eq!(fake.configuration(sensor(3)), Some(config(55, 85)));
+        assert!(!fixture.lock_file().exists());
+    }
+
+    #[test]
+    fn run_apply_cli_interruption_after_ambiguous_set_reports_accurate_output_and_never_a_blind_rollback()
+     {
+        let fixture = RuntimeFixture::new();
+        let mut fake = fake_with_apu(55, 85);
+        seed_baseline(&fixture, &fake);
+        // GET(target) passes through; SET fails at the transport layer,
+        // leaving genuine doubt about whether the EC received it.
+        fake.queue_response(config(55, 85).encode_get_response());
+        fake.queue_syscall_failure(SyscallFailure {
+            operation: SyscallOperation::Command,
+            raw_os_error: Some(5),
+        });
+        let mut host = FixtureHost::supported();
+        let mut output = Vec::new();
+        let runtime_dir_value = fixture.root().to_str().expect("fixture path is UTF-8");
+        let code = run_apply_cli(
+            ["apply", "responsive", "--config", "cfg.toml"],
+            |_: &str| Ok(VALID_CONFIG.to_owned()),
+            &policy(),
+            &mut host,
+            never_open_read_ec,
+            || Ok(crate::ec::TransportThermalEc::new(&mut fake)),
+            Some(runtime_dir_value),
+            || 1_700_004_200,
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::Verification);
+        let text = String::from_utf8(output).expect("valid utf-8");
+        assert!(text.contains("result: ambiguous"));
+        assert!(text.contains("verification: unconfirmed"));
+        assert!(
+            text.contains("automatic_control: n/a (never asserted after an ambiguous outcome)")
+        );
+        assert!(
+            text.contains("no automatic rollback was attempted"),
+            "the CLI must surface the transaction's own no-blind-rollback guidance: {text}"
+        );
+        // Exactly one SET was attempted (no retry), and no AUTO_FAN_CTRL was
+        // ever asserted after the ambiguous outcome.
+        assert_eq!(set_count(&fake), 1);
+        assert!(
+            fake.journal()
+                .iter()
+                .all(|command| command.command_id() != 0x0052)
+        );
+        assert!(!fixture.lock_file().exists());
+    }
+
+    #[test]
+    fn run_restore_cli_end_to_end_success() {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let mut fake = fake_with_sensors(drifted_sensors());
+        let mut host = FixtureHost::supported();
+        let mut output = Vec::new();
+        let runtime_dir_value = fixture.root().to_str().expect("fixture path is UTF-8");
+        let code = run_restore_cli(
+            ["restore"],
+            &mut host,
+            never_open_read_ec,
+            || Ok(crate::ec::TransportThermalEc::new(&mut fake)),
+            Some(runtime_dir_value),
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::Success);
+        let text = String::from_utf8(output).expect("valid utf-8");
+        assert!(text.contains("result: completed"));
+        assert!(text.contains("automatic_control: confirmed"));
+        assert_eq!(fake.configuration(sensor(1)), Some(config(42, 91)));
+        assert_eq!(fake.configuration(sensor(3)), Some(config(55, 85)));
+        assert!(!fixture.lock_file().exists());
+    }
+
+    #[test]
+    fn run_restore_cli_refuses_when_no_snapshot_captured_with_zero_ec_commands() {
+        let fixture = RuntimeFixture::new();
+        let mut fake = fake_with_sensors(baseline_sensors());
+        let mut host = FixtureHost::supported();
+        let mut output = Vec::new();
+        let runtime_dir_value = fixture.root().to_str().expect("fixture path is UTF-8");
+        let code = run_restore_cli(
+            ["restore", "--json"],
+            &mut host,
+            never_open_read_ec,
+            || Ok(crate::ec::TransportThermalEc::new(&mut fake)),
+            Some(runtime_dir_value),
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::PolicyRefusal);
+        let text = String::from_utf8(output).expect("valid utf-8");
+        assert!(text.contains("\"result\":\"refused\""));
+        assert!(fake.journal().is_empty());
+        assert!(!fixture.lock_file().exists());
+    }
+
+    #[test]
+    fn run_restore_cli_interruption_after_ambiguous_set_reports_accurate_output_and_never_a_blind_rollback()
+     {
+        let fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&fixture, baseline_sensors());
+        let mut fake = fake_with_sensors(drifted_sensors());
+        // sensor 0's GET passes through (already matches); sensor 1's GET
+        // passes through with its real (drifted) bytes; its SET is
+        // rejected -- a trustworthy per-sensor rejection that still halts
+        // the whole restore without attempting sensors 2/3.
+        fake.queue_response(baseline_sensors()[0].encode_get_response());
+        fake.queue_response(drifted_sensors()[1].encode_get_response());
+        fake.queue_ec_failure(EcResult::Busy).unwrap();
+        let mut host = FixtureHost::supported();
+        let mut output = Vec::new();
+        let runtime_dir_value = fixture.root().to_str().expect("fixture path is UTF-8");
+        let code = run_restore_cli(
+            ["restore"],
+            &mut host,
+            never_open_read_ec,
+            || Ok(crate::ec::TransportThermalEc::new(&mut fake)),
+            Some(runtime_dir_value),
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::Verification);
+        let text = String::from_utf8(output).expect("valid utf-8");
+        assert!(text.contains("result: ambiguous"));
+        assert!(text.contains("verification: unconfirmed"));
+        assert!(
+            text.contains("No automatic rollback or retry was attempted"),
+            "the CLI must surface the transaction's own no-blind-rollback guidance: {text}"
+        );
+        assert!(text.contains("2 sensor(s) unattempted: 2, 3."));
+        // Exactly one SET was attempted (the rejected one), and sensors 2/3
+        // were never touched at all.
+        assert_eq!(set_count(&fake), 1);
+        assert_eq!(fake.configuration(sensor(1)), Some(config(45, 91)));
+        assert!(
+            fake.journal()
+                .iter()
+                .all(|command| command.command_id() != 0x0052)
+        );
+        assert!(!fixture.lock_file().exists());
+    }
+
+    // -- remaining branch coverage: baseline_label, output failures,
+    //    combined flags, and EC-opener/runtime-dir failure mapping --
+
+    #[test]
+    fn format_apply_baseline_label_covers_both_capture_outcomes() {
+        // A pre-seeded baseline: `AlreadyPresent`, already exercised by
+        // `format_apply_covers_every_outcome_in_human_and_json`'s own
+        // `Applied` case. This test covers the other half: the first
+        // mutating operation this boot, which creates a fresh baseline.
+        let fixture = RuntimeFixture::new();
+        let mut fake = fake_with_apu(55, 85);
+        let mut ec = crate::ec::TransportThermalEc::new(&mut fake);
+        let mut host = FixtureHost::supported();
+        let outcome = apply_profile(
+            &mut ec,
+            &mut host,
+            fixture.root(),
+            &apu_profile(50, 80),
+            &policy(),
+            SampleEpoch::new(1),
+            || 1_700_005_000,
+        );
+        let ApplyOutcome::Completed(ApplyCompletion::Applied { baseline, .. }) = &outcome else {
+            panic!("expected an applied completion, got {outcome:?}");
+        };
+        assert_eq!(baseline_label(baseline), "created-this-boot");
+        assert!(
+            format_apply("responsive", &outcome, OutputFormat::Human)
+                .contains("baseline: created-this-boot")
+        );
+    }
+
+    struct FailingWriter {
+        kind: std::io::ErrorKind,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(self.kind))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn apply_and_restore_cli_broken_pipe_and_other_output_errors_are_handled() {
+        // Broken pipe is graceful (`ExitCode::Success`) and any other output
+        // failure is `ExitCode::Presentation`, mirroring `status.rs`'s own
+        // identical policy, for both commands' successful paths.
+        assert!(
+            FailingWriter {
+                kind: std::io::ErrorKind::Other,
+            }
+            .flush()
+            .is_ok()
+        );
+
+        let fixture = RuntimeFixture::new();
+        let mut fake = fake_with_apu(50, 80);
+        let mut host = FixtureHost::supported();
+        let code = run_apply_cli(
+            ["apply", "responsive", "--config", "cfg.toml", "--dry-run"],
+            |_: &str| Ok(VALID_CONFIG.to_owned()),
+            &policy(),
+            &mut host,
+            || Ok(crate::ec::TransportThermalReadEc::new(&mut fake)),
+            never_open_write_ec,
+            fixture.root().to_str(),
+            never_read_clock,
+            &mut FailingWriter {
+                kind: std::io::ErrorKind::BrokenPipe,
+            },
+        );
+        assert_eq!(code, ExitCode::Success);
+
+        let mut fake = fake_with_apu(50, 80);
+        let code = run_apply_cli(
+            ["apply", "responsive", "--config", "cfg.toml", "--dry-run"],
+            |_: &str| Ok(VALID_CONFIG.to_owned()),
+            &policy(),
+            &mut host,
+            || Ok(crate::ec::TransportThermalReadEc::new(&mut fake)),
+            never_open_write_ec,
+            fixture.root().to_str(),
+            never_read_clock,
+            &mut FailingWriter {
+                kind: std::io::ErrorKind::Other,
+            },
+        );
+        assert_eq!(code, ExitCode::Presentation);
+
+        let restore_fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&restore_fixture, baseline_sensors());
+        let mut restore_fake = fake_with_sensors(baseline_sensors());
+        let code = run_restore_cli(
+            ["restore", "--dry-run"],
+            &mut host,
+            || Ok(crate::ec::TransportThermalReadEc::new(&mut restore_fake)),
+            never_open_write_ec,
+            restore_fixture.root().to_str(),
+            &mut FailingWriter {
+                kind: std::io::ErrorKind::BrokenPipe,
+            },
+        );
+        assert_eq!(code, ExitCode::Success);
+
+        let mut restore_fake = fake_with_sensors(baseline_sensors());
+        let code = run_restore_cli(
+            ["restore", "--dry-run"],
+            &mut host,
+            || Ok(crate::ec::TransportThermalReadEc::new(&mut restore_fake)),
+            never_open_write_ec,
+            restore_fixture.root().to_str(),
+            &mut FailingWriter {
+                kind: std::io::ErrorKind::Other,
+            },
+        );
+        assert_eq!(code, ExitCode::Presentation);
+    }
+
+    #[test]
+    fn apply_and_restore_accept_the_combined_dry_run_and_json_flags() {
+        let mut fake = fake_with_apu(50, 80);
+        let mut host = FixtureHost::supported();
+        let mut output = Vec::new();
+        let code = run_apply_cli(
+            [
+                "apply",
+                "responsive",
+                "--config",
+                "cfg.toml",
+                "--dry-run",
+                "--json",
+            ],
+            |_: &str| Ok(VALID_CONFIG.to_owned()),
+            &policy(),
+            &mut host,
+            || Ok(crate::ec::TransportThermalReadEc::new(&mut fake)),
+            never_open_write_ec,
+            None,
+            never_read_clock,
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::Success);
+        assert!(String::from_utf8_lossy(&output).starts_with("{\"schema_version\":1"));
+
+        let restore_fixture = RuntimeFixture::new();
+        seed_baseline_sensors(&restore_fixture, baseline_sensors());
+        let mut restore_fake = fake_with_sensors(baseline_sensors());
+        let mut restore_output = Vec::new();
+        let code = run_restore_cli(
+            ["restore", "--dry-run", "--json"],
+            &mut host,
+            || Ok(crate::ec::TransportThermalReadEc::new(&mut restore_fake)),
+            never_open_write_ec,
+            restore_fixture.root().to_str(),
+            &mut restore_output,
+        );
+        assert_eq!(code, ExitCode::Success);
+        assert!(String::from_utf8_lossy(&restore_output).starts_with("{\"schema_version\":1"));
+    }
+
+    fn failing_ec_open() -> Result<crate::ec::TransportThermalReadEc<FakeEcTransport>, EcError> {
+        Err(EcError::Syscall(SyscallFailure {
+            operation: SyscallOperation::Open,
+            raw_os_error: Some(13),
+        }))
+    }
+
+    fn failing_write_ec_open()
+    -> Result<crate::ec::TransportThermalEc<'static, FakeEcTransport>, EcError> {
+        Err(EcError::Syscall(SyscallFailure {
+            operation: SyscallOperation::Open,
+            raw_os_error: Some(5),
+        }))
+    }
+
+    #[test]
+    fn run_apply_cli_ec_opener_failures_map_to_the_documented_exit_codes() {
+        let mut host = FixtureHost::supported();
+
+        // Dry-run: the read-only opener fails.
+        {
+            let mut output = Vec::new();
+            let code = run_apply_cli(
+                ["apply", "responsive", "--config", "cfg.toml", "--dry-run"],
+                |_: &str| Ok(VALID_CONFIG.to_owned()),
+                &policy(),
+                &mut host,
+                failing_ec_open,
+                never_open_write_ec,
+                None,
+                never_read_clock,
+                &mut output,
+            );
+            assert_eq!(code, ExitCode::Permission);
+            assert!(String::from_utf8_lossy(&output).contains("cannot open the EC for reading"));
+        }
+        // Mutating: the write-capable opener fails, after a valid runtime
+        // directory resolved.
+        {
+            let fixture = RuntimeFixture::new();
+            let mut output = Vec::new();
+            let code = run_apply_cli(
+                ["apply", "responsive", "--config", "cfg.toml"],
+                |_: &str| Ok(VALID_CONFIG.to_owned()),
+                &policy(),
+                &mut host,
+                never_open_read_ec,
+                failing_write_ec_open,
+                fixture.root().to_str(),
+                never_read_clock,
+                &mut output,
+            );
+            assert_eq!(code, ExitCode::Transport);
+            assert!(String::from_utf8_lossy(&output).contains("cannot open the EC for writing"));
+        }
+    }
+
+    #[test]
+    fn run_restore_cli_runtime_dir_and_ec_opener_failures_map_to_the_documented_exit_codes() {
+        let mut host = FixtureHost::supported();
+
+        // Valid argument shape, but the runtime directory cannot be
+        // resolved: neither EC opener is ever called.
+        {
+            let mut output = Vec::new();
+            let code = run_restore_cli(
+                ["restore"],
+                &mut host,
+                never_open_read_ec,
+                never_open_write_ec,
+                None,
+                &mut output,
+            );
+            assert_eq!(code, ExitCode::Transport);
+        }
+        // Dry-run: the read-only opener fails.
+        {
+            let fixture = RuntimeFixture::new();
+            let mut output = Vec::new();
+            let code = run_restore_cli(
+                ["restore", "--dry-run"],
+                &mut host,
+                failing_ec_open,
+                never_open_write_ec,
+                fixture.root().to_str(),
+                &mut output,
+            );
+            assert_eq!(code, ExitCode::Permission);
+            assert!(String::from_utf8_lossy(&output).contains("cannot open the EC for reading"));
+        }
+        // Mutating: the write-capable opener fails.
+        {
+            let fixture = RuntimeFixture::new();
+            let mut output = Vec::new();
+            let code = run_restore_cli(
+                ["restore"],
+                &mut host,
+                never_open_read_ec,
+                failing_write_ec_open,
+                fixture.root().to_str(),
+                &mut output,
+            );
+            assert_eq!(code, ExitCode::Transport);
+            assert!(String::from_utf8_lossy(&output).contains("cannot open the EC for writing"));
+        }
     }
 }

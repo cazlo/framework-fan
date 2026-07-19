@@ -1265,7 +1265,11 @@ fn io_error_code(error: &io::Error) -> ExitCode {
     }
 }
 
-fn semantic_error_code(errors: &SemanticViolations) -> ExitCode {
+/// `pub(crate)`: shared with [`crate::transaction`]'s Slice 2.8 `apply` CLI,
+/// which loads and validates configuration the identical way `run_cli`
+/// itself does to resolve a named profile, rather than duplicating this
+/// "unsupported schema version takes priority" dispatch a second time.
+pub(crate) fn semantic_error_code(errors: &SemanticViolations) -> ExitCode {
     let has_unsupported_schema = errors.violations().iter().any(|violation| {
         matches!(
             violation,
