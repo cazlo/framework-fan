@@ -476,25 +476,198 @@ Completion evidence (2026-07-18):
 
 Red tests:
 
-- [ ] Emit metadata first, then complete sample/decision/action/error records in
+- [x] Emit metadata first, then complete sample/decision/action/error records in
   deterministic order.
-- [ ] Test flush/write failures, partial records, output already exists policy,
+- [x] Test flush/write failures, partial records, output already exists policy,
   owner permissions, cancellation, and bounded buffering.
-- [ ] Test proposed actions are clearly distinguishable from completed hardware
+- [x] Test proposed actions are clearly distinguishable from completed hardware
   writes.
-- [ ] Test observe-only recording cannot construct or call a write executor.
-- [ ] Test configuration/platform changes during a recording are represented or
+- [x] Test observe-only recording cannot construct or call a write executor.
+- [x] Test configuration/platform changes during a recording are represented or
   cause a clear stop rather than silently changing replay context.
 
 Green/refactor:
 
-- [ ] Implement `framework-fanctl record OUTPUT.jsonl` with explicit ownership of
+- [x] Implement `framework-fanctl record OUTPUT.jsonl` with explicit ownership of
   output and cleanup policy.
-- [ ] Reuse the sampler and trace codec without embedding policy side effects.
-- [ ] Ensure errors remain replay/debug useful without logging unrelated system
+- [x] Reuse the sampler and trace codec without embedding policy side effects.
+- [x] Ensure errors remain replay/debug useful without logging unrelated system
   information.
 
 Checkpoint: `feat: record deterministic observe-only traces`
+
+Completion evidence (2026-07-18):
+
+- **Red:** `src/record.rs` was created with only its `#[cfg(test)] mod tests`
+  populated (22 tests referencing not-yet-existing production symbols) and
+  `pub mod record;` added to `src/lib.rs`. `timeout 60s cargo test --lib
+  record:: -- --nocapture` failed to compile as intended with 51
+  unresolved-symbol errors (E0405/E0425/E0433), including `cannot find trait
+  RecordSource`, `cannot find function run_record`, `run_cli`,
+  `open_record_output`, `StandardIssueMapper`, and `next_epoch`/
+  `next_deadline` (noted as "exists but is inaccessible" in `crate::watch`,
+  confirming the deliberate choice not to widen that module's private
+  scheduler arithmetic -- see below). This established the module's API
+  surface and behavior before any production code existed.
+- **A production bug the red-then-green cycle itself caught:** the first
+  green implementation discarded the result of the trailing
+  `TraceRecord::Error` write on the conversion-failure and context-changed
+  paths (`let _ = emit(...)`), always reporting the *original* failure even
+  when that secondary write itself failed against an already-broken sink.
+  `conversion_failure_when_the_sink_is_already_broken_propagates_the_sink_error`
+  failed with `left: Err(Conversion(TooManyIssues)) right:
+  Err(Sink(Other))`, exposing the bug; it was fixed by consolidating all
+  three "stop and try to explain why" call sites (conversion failure,
+  context-changed, encode failure) through one `stop_with_error_record`
+  helper that always propagates the *secondary* sink failure over the
+  primary one it was trying to explain.
+- **Design/API:** `RecordSource::sample(epoch) -> Result<TraceSample,
+  TraceConversionError>` is the only observation capability `run_record`
+  requires; a source owns both telemetry sampling and its conversion into
+  the on-disk schema (via `TraceSample::from_telemetry` and a caller-chosen
+  `TraceIssueMapper`), so orchestration never touches `crate::sampler`'s
+  internal domain types directly. `run_record` writes `TraceRecord::Metadata`
+  first and exactly once, then loops: check cancellation, sample, compare
+  the sample's own `context` field against the context captured at
+  metadata-write time, encode-and-write a `TraceRecord::Sample`, then
+  schedule the next tick through the identical fixed-deadline, `O(1)`
+  scheduler arithmetic `watch.rs` already proved safe (see below). Every
+  record is fully serialized into one in-memory `String` and delivered with
+  one `write_all` + `flush` before the next tick is even sampled, so nothing
+  accumulates across ticks (bounded buffering) and a write/flush failure
+  never leaves a torn line reported as success (`write_all` is all-or-error
+  at the Rust API boundary; the return value never claims success for a
+  failed call). `open_record_output` refuses to overwrite an existing
+  destination (`create_new`) and creates a fresh file owner-only (`0600`),
+  mirroring `snapshot.rs`'s established convention; unlike this crate's
+  `/proc`/`/sys`/DMI/`/dev/cros_ec` production-only openers, it operates on
+  a caller-supplied path, so it is ordinary, always-compiled, directly
+  testable code exercised with real temporary directories exactly like
+  `snapshot::capture_original_snapshot`'s own tests.
+- **Output ownership and cleanup policy (chosen and tested):** refuse to
+  overwrite (`AlreadyExists` is a `RecordOpenError`, mapped to
+  `ExitCode::PolicyRefusal`); owner-only `0600` permissions, asserted
+  directly on the real file's mode bits; and **leave a partial file in place
+  on both cancellation and error** rather than deleting it -- every record
+  already written is a complete, independently replayable JSON Lines prefix
+  (metadata, zero or more samples, at most one trailing error record), so
+  deleting it would destroy debugging evidence at exactly the moment it is
+  most valuable. `cli_leaves_the_partial_output_in_place_after_a_mid_recording_error`
+  proves this directly: after a context-changed failure, the real output
+  file still exists and decodes to exactly `[Metadata, Sample, Error]`.
+- **Bounded buffering:** `many_samples_stream_in_order_without_reordering_or_batching`
+  drives 200 samples end-to-end through fixed one-record-at-a-time
+  scheduling and asserts every decoded record lands at its exact expected
+  position with the exact expected `monotonic_ns`, demonstrating streaming
+  rather than any growing in-memory collection (the function signature
+  itself has no `Vec<TraceRecord>` parameter or return that would require
+  materializing a whole trace).
+- **Config/platform-change policy (chosen and tested):** the context
+  (platform fingerprint + configuration digest) is captured once, before the
+  loop, from the metadata record. If a later sample's own `context` field
+  differs, `run_record` stops with `RecordError::ContextChanged` and writes
+  one trailing `TraceRecord::Error` that stays tied to the *original*
+  context rather than silently adopting the new one --
+  `context_change_mid_recording_stops_with_a_clear_error_using_the_original_context`
+  asserts the error record's `context` field equals the original, not the
+  changed, context. The production `LiveRecordSource` deliberately captures
+  its context once at construction and returns it unchanged on every tick
+  (a documented simplification, not a coverage gap: the comparison branch
+  itself is fully exercised through a fake source that varies context across
+  calls).
+- **Observe-only structural proof:** `src/record.rs` has no import of
+  `crate::ec`, `crate::transaction`, or any other write-executor capability
+  (verified by source review of every `use` in the file); its only
+  capability trait, `RecordSource`, returns a `TraceSample`/typed conversion
+  error, never anything resembling an EC transport. No function in the
+  module ever constructs a `TraceRecord::ProposedAction`,
+  `TraceRecord::CompletedAction`, or `TraceRecord::Decision` -- confirmed
+  both by review and by
+  `run_record_never_emits_a_proposed_or_completed_action_or_decision_record`,
+  which decodes every record a representative run produces and asserts each
+  one is `Metadata`, `Sample`, or `Error`. Because this module has no EC
+  capability of any kind, it structurally cannot construct or call a write
+  executor, so it can only ever emit proposed/no action, never a completed
+  one -- and today it emits neither, since Phase 4's policy/decision layer
+  does not exist yet (decision/proposed-action records remain
+  `crate::trace`-schema-supported for that future slice, not produced by
+  anything in this one).
+- **Scheduler arithmetic reuse decision:** `next_deadline`/`next_epoch` are
+  duplicated verbatim into `src/record.rs` as private functions (with their
+  own direct `Duration::MAX` regression test,
+  `epoch_and_clock_overflow_at_the_scheduler_boundary_stop_with_a_structured_error`)
+  rather than widening `watch.rs`'s already-complete, mutation-tested public
+  surface for this slice. `ScheduleClock`/`Sleeper`/`Cancellation`/
+  `ScheduleError`/`SleepOutcome` (already `pub`) are reused directly via
+  `use crate::watch::{...}` with zero changes to `watch.rs`.
+- **Green/focused checks:** `timeout 60s cargo fmt --all --check`,
+  `timeout 120s cargo clippy --lib --all-features -- -D warnings`, and
+  `timeout 60s cargo test --lib record:: -- --nocapture` (22 tests) passed.
+  `timeout 240s cargo clippy --all-targets --all-features -- -D warnings`,
+  `timeout 240s cargo test --all-targets --all-features` (448
+  hardware-independent tests; both hardware integration tests remained
+  ignored and were not selected), and `timeout 120s cargo +1.85.0 check
+  --all-targets --all-features` all passed.
+- **CLI wiring:** `framework-fanctl record OUTPUT.jsonl --config FILE` is
+  wired into `src/bin/framework-fanctl.rs` via
+  `framework_fan::record::run_production_cli`, following the exact
+  `watch`/`apply`/`restore` dispatch pattern already in that file. A `make
+  mutation-record` target was added mirroring `mutation-watch` (pinned
+  `cargo-mutants` version guard, `--file src/record.rs`, `--exclude-re`
+  covering only the `cfg(not(test))` production adapters
+  `LiveRecordSource`/`LiveOpenError`/`ProductionTelemetryClock`/
+  `ProductionScheduleClock`/`ProductionSleeper`/`ProcessCancellation`/
+  `run_production_cli`); it was deliberately **not run** -- the parent runs
+  mutation once the slice is stable.
+- **Design amendment:** design.md §16 lists `framework-fanctl record
+  OUTPUT.jsonl` without a `--config` flag, but `TraceContext` (§17) requires
+  a `configuration_digest` on every line, and this program has no default
+  `Configuration` value absent a TOML source (`ConfigurationDigest` can only
+  be built `from_configuration`, and `Configuration` only exists after
+  `config::validate` succeeds against a real document). `record` therefore
+  requires `--config FILE`, mirroring `validate`/`profiles`/`replay`/
+  `explain`'s identical flag. `docs/design.md` §16 has been updated to read
+  `framework-fanctl record OUTPUT.jsonl --config FILE` to keep the design
+  and implementation from silently diverging.
+- **Safety:** no real `/proc`, `/sys`, DMI, hwmon, power-supply path, or
+  `/dev/cros_ec` was opened; no ignored/hardware test, write-capable
+  command, or git write command ran. `open_record_output`'s own tests use
+  real temporary directories (unique per-process/sequence names, matching
+  `snapshot.rs`'s established fixture convention) rather than any host path,
+  and clean up via `Drop` (verified no leftover
+  `framework-fan-record-*` directories remained in `/tmp` after the run).
+  No Cargo dependency or `unsafe` code was added.
+- **Not validated here (parent-owned):** coverage and mutation testing were
+  deliberately not run; `make mutation-record` is defined but unexecuted.
+- **Coverage follow-up (2026-07-18):** the parent orchestrator's workspace
+  coverage gate passed, but a per-file check found `src/record.rs` at
+  73.53% branch coverage, all in deterministic presentation/mapping code the
+  22-test red/green cycle above happened not to exercise directly:
+  `RecordError`'s and `RecordOpenError`'s `Display` arms,
+  `From<RecordEmitError> for RecordError`, `record_open_error_code`,
+  `record_error_code`, `io_error_code`, and `write_text_or_exit`'s
+  broken-pipe/other-write-error arms. Nine focused tests were added to the
+  existing `#[cfg(test)] mod tests` (golden `Display` strings mirroring
+  `lock.rs`'s `lock_errors_have_stable_display_messages` precedent, direct
+  calls into each private mapping function for every arm, and a
+  broken-pipe/other-error writer pair reusing `watch.rs`'s established
+  failing-writer pattern) with no production code changes -- all previously
+  uncovered arms mapped exactly to their documented `ExitCode`/message and
+  no bug was found. `record.rs`'s suite is now 30 tests; the full workspace
+  suite is 456 tests, all passing.
+
+- **Parent broad gate and mutation (2026-07-18):** after independently
+  inspecting the slice and coverage-fix diffs, the orchestrator ran canonical
+  `timeout 400s make check`: formatting, strict all-target Clippy, all 456
+  hardware-independent tests (ignored hardware tests not selected), Rust
+  1.85.0 all-target/all-feature checking, and pinned-nightly coverage all
+  passed at 98.51% workspace lines. `record.rs` reports 97.40% lines and
+  every remaining listed miss is a test-module guard line (never-called
+  seams/`panic!` guards, the accepted pattern the README documents for
+  sibling modules); every production arm is covered. The parent then ran
+  `MUTANTS_JOBS=1 timeout 580s make mutation-record` exactly once: 45
+  mutants tested in 43 seconds, 31 caught, 14 compile-time-unviable
+  `Default::default()` substitutions, 0 missed, 0 timeouts.
 
 ## Slice 3.6: deterministic replay
 

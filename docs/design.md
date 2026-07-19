@@ -524,7 +524,7 @@ framework-fanctl profiles
 framework-fanctl apply PROFILE [--dry-run]
 framework-fanctl restore [--dry-run]
 framework-fanctl watch [--json]
-framework-fanctl record OUTPUT.jsonl
+framework-fanctl record OUTPUT.jsonl --config FILE
 framework-fanctl replay INPUT.jsonl [--config FILE]
 framework-fanctl explain INPUT.jsonl [--config FILE]
 framework-fanctl validate [--config FILE]

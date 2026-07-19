@@ -8,7 +8,7 @@ ARGS ?=
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build fmt fmt-check lint test msrv coverage-lines coverage coverage-html mutation-ec mutation-discovery mutation-status mutation-profile mutation-config mutation-thermal mutation-snapshot mutation-lock mutation-transaction mutation-cpu mutation-sampler mutation-watch mutation-trace hardware-readonly hardware-write check run-fanctl run-fand-observe
+.PHONY: help build fmt fmt-check lint test msrv coverage-lines coverage coverage-html mutation-ec mutation-discovery mutation-status mutation-profile mutation-config mutation-thermal mutation-snapshot mutation-lock mutation-transaction mutation-cpu mutation-sampler mutation-watch mutation-trace mutation-record hardware-readonly hardware-write check run-fanctl run-fand-observe
 
 help:
 	@echo "framework-fan development targets"
@@ -34,6 +34,7 @@ help:
 	@echo "  make mutation-sampler   Mutation-test power and typed telemetry aggregation"
 	@echo "  make mutation-watch     Mutation-test read-only telemetry watch orchestration"
 	@echo "  make mutation-trace     Mutation-test the bounded telemetry trace codec"
+	@echo "  make mutation-record    Mutation-test the observe-only atomic record path"
 	@echo "  make hardware-readonly  Run only the ignored read-only hardware test"
 	@echo "  make hardware-write     Run only the ignored write-capable hardware test"
 	@echo "                          (requires Drew's prior approval; you must supply"
@@ -222,6 +223,16 @@ mutation-trace:
 		--exclude-re 'replace \+= with (-=|\*=) in Cursor.*::string' \
 		--exclude-re 'replace \+= with \*= in Cursor.*::number_token' \
 		--exclude-re 'replace \+= with \*= in valid_json_number'
+
+mutation-record:
+	@installed="$$($(CARGO) mutants --version)"; \
+		test "$$installed" = "cargo-mutants $(MUTANTS_VERSION)" || { \
+			echo "expected cargo-mutants $(MUTANTS_VERSION), found $$installed"; \
+			exit 1; \
+		}
+	$(CARGO) mutants --jobs $(MUTANTS_JOBS) \
+		--file src/record.rs \
+		--exclude-re 'LiveRecordSource|LiveOpenError|ProductionTelemetryClock|ProductionScheduleClock|ProductionSleeper|ProcessCancellation|run_production_cli'
 
 hardware-readonly:
 	$(CARGO) test --test hardware_readonly -- --ignored
