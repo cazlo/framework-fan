@@ -505,11 +505,31 @@ minimum_boost_seconds = 5
 exit_cpu_percent = 10.0
 exit_apu_below_c = 65
 exit_valid_samples = 3
+boost_profile = "boost"
 ```
 
 Configuration parsing and semantic validation are separate. Semantic checks
 include profile ordering, thermal invariants, finite percentages, nonzero
 durations, and supported schema versions.
+
+`stop_behavior` and `[policy]` are each optional at whole-item granularity: a
+configuration omitting either remains valid, and the reducer/runtime simply
+treat it as not configured (Phase 4 Slice 4.1). When `stop_behavior` is
+present, `"baseline"` is the only supported value. When `[policy]` is
+present, every one of its fields above is required -- the numbers shown are
+documented starting hypotheses for observe-mode tuning (§14), never a
+compiled-in fallback. `policy.exit_cpu_percent` must be strictly below
+`policy.enter_cpu_percent`, and `policy.exit_apu_below_c` must be strictly
+below `policy.boost_profile`'s resolved `fan_max_c`.
+
+`policy.boost_profile` (an amendment made during Slice 4.1's implementation,
+recorded in `docs/impl-log/phase-4-policy-daemon.md`'s Slice 4.1 completion
+evidence) names the profile the reducer applies while boosting. Without it,
+"the boost profile" had no config-level referent other than a profile
+happening to be named `boost` by convention. It resolves against `profiles`
+exactly like `baseline_profile` does, and is subject to the same §5
+invariant 9 aggressiveness rule every non-baseline profile already satisfies:
+it must never be less aggressive than the baseline.
 
 The initial implementation supports only the direct APU sensor. Other sensor
 curves require an explicit design amendment and dedicated measurements.

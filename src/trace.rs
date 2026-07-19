@@ -66,14 +66,23 @@ impl From<&crate::platform::PlatformFingerprint> for TracePlatformFingerprint {
 ///
 /// It is FNV-1a over a length-delimited canonical tuple of configuration
 /// version, baseline name, and profiles sorted by name with raw Kelvin
-/// endpoints. It is an accidental-mismatch detector, not a cryptographic
-/// integrity mechanism. Comments, whitespace, table order, and currently
-/// deferred configuration fields do not affect it; any represented profile or
-/// baseline semantic change does.
+/// endpoints, followed by `stop_behavior`/`[policy]`'s fields when either is
+/// present (Phase 4 Slice 4.1). It is an accidental-mismatch detector, not a
+/// cryptographic integrity mechanism. Comments, whitespace, and table order
+/// never affect it. A configuration with neither `stop_behavior` nor
+/// `[policy]` gets the exact digest this type computed before Slice 4.1 --
+/// every checked-in trace fixture's recorded `configuration_digest` stays
+/// valid -- but once either is present, every field of both is folded in, so
+/// replay's alternate-config detection can distinguish differing thresholds.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ConfigurationDigest(String);
 
 impl ConfigurationDigest {
+    /// # Panics
+    ///
+    /// Never panics: when `configuration.policy()` is present,
+    /// [`crate::config::validate`] already proved both of its durations fit
+    /// `u64` nanoseconds before constructing it.
     #[must_use]
     pub fn from_configuration(configuration: &Configuration) -> Self {
         let mut canonical = Vec::new();
@@ -95,6 +104,44 @@ impl ConfigurationDigest {
                 &mut canonical,
                 &profile.fan_max_kelvin().get().to_le_bytes(),
             );
+        }
+        // `stop_behavior`/`[policy]` are optional at whole-item granularity
+        // (Phase 4 Slice 4.1's adjudicated design decision): when both are
+        // absent, no extra field is appended below, so this is
+        // byte-for-byte identical to the digest this function computed
+        // before this slice -- every checked-in trace fixture's recorded
+        // `configuration_digest` stays valid. When present, replay's
+        // alternate-config detection must be able to distinguish differing
+        // thresholds, so each field is folded in, in a fixed order, and
+        // changing any one of them changes the digest.
+        if let Some(stop_behavior) = configuration.stop_behavior() {
+            put_field(&mut canonical, stop_behavior.as_str().as_bytes());
+        }
+        if let Some(policy) = configuration.policy() {
+            let sample_interval_nanos = u64::try_from(policy.sample_interval().as_nanos())
+                .expect("config::validate already proved this fits u64 nanoseconds");
+            let minimum_boost_nanos = u64::try_from(policy.minimum_boost().as_nanos())
+                .expect("config::validate already proved this fits u64 nanoseconds");
+            put_field(&mut canonical, &sample_interval_nanos.to_le_bytes());
+            put_field(
+                &mut canonical,
+                &policy.enter_cpu_percent().get().to_le_bytes(),
+            );
+            put_field(
+                &mut canonical,
+                &policy.enter_apu_rise_c_per_second().to_le_bytes(),
+            );
+            put_field(&mut canonical, &minimum_boost_nanos.to_le_bytes());
+            put_field(
+                &mut canonical,
+                &policy.exit_cpu_percent().get().to_le_bytes(),
+            );
+            put_field(
+                &mut canonical,
+                &policy.exit_apu_below_c().get().to_le_bytes(),
+            );
+            put_field(&mut canonical, &policy.exit_valid_samples().to_le_bytes());
+            put_field(&mut canonical, policy.boost_profile_name().as_bytes());
         }
         Self(format!("fnv1a64:{:016x}", fnv1a64(&canonical)))
     }
@@ -1916,6 +1963,160 @@ mod tests {
         assert_ne!(
             ConfigurationDigest::from_configuration(&first),
             ConfigurationDigest::from_configuration(&changed)
+        );
+    }
+
+    fn digest_test_policy() -> crate::platform::ProfilePolicy {
+        crate::platform::direct_apu_profile_policy()
+    }
+
+    fn configuration_from(source: &str) -> Configuration {
+        crate::config::load(source, &digest_test_policy()).unwrap()
+    }
+
+    /// Neither `stop_behavior` nor `[policy]`: the two profiles from design
+    /// §15's example, matching `tests/fixtures/trace-v1/PROVENANCE.md`'s
+    /// "Configuration used" text in shape (though not the exact six-line
+    /// baseline-only text that fixture uses).
+    fn policy_less_source() -> &'static str {
+        "version = 1\nbaseline_profile = \"responsive\"\n\
+         [profiles.responsive.apu]\nfan_off_c = 55\nfan_max_c = 85\n\
+         [profiles.boost.apu]\nfan_off_c = 50\nfan_max_c = 80\n"
+    }
+
+    fn stop_behavior_only_source() -> &'static str {
+        "version = 1\nbaseline_profile = \"responsive\"\nstop_behavior = \"baseline\"\n\
+         [profiles.responsive.apu]\nfan_off_c = 55\nfan_max_c = 85\n\
+         [profiles.boost.apu]\nfan_off_c = 50\nfan_max_c = 80\n"
+    }
+
+    /// A full, valid `[policy]` table (design §15 plus this slice's
+    /// `boost_profile` amendment) and no `stop_behavior`.
+    fn policy_only_source() -> String {
+        "version = 1\nbaseline_profile = \"responsive\"\n\
+         [profiles.responsive.apu]\nfan_off_c = 55\nfan_max_c = 85\n\
+         [profiles.boost.apu]\nfan_off_c = 50\nfan_max_c = 80\n\
+         [policy]\n\
+         sample_interval_ms = 1000\n\
+         enter_cpu_percent = 20.0\n\
+         enter_apu_rise_c_per_second = 4.0\n\
+         minimum_boost_seconds = 5\n\
+         exit_cpu_percent = 10.0\n\
+         exit_apu_below_c = 65\n\
+         exit_valid_samples = 3\n\
+         boost_profile = \"boost\"\n"
+            .to_owned()
+    }
+
+    #[test]
+    fn provenance_six_line_configuration_digest_matches_the_checked_in_fixture_value() {
+        // Verbatim `tests/fixtures/trace-v1/PROVENANCE.md` "Configuration
+        // used" text; every checked-in v1 trace fixture's
+        // `configuration_digest` embeds this exact value. Slice 4.1's
+        // adjudicated design decision requires this exact digest to survive
+        // folding `[policy]`/`stop_behavior` into the canonical tuple,
+        // since this configuration has neither.
+        let source = "version = 1\n\
+                       baseline_profile = \"responsive\"\n\
+                       \n\
+                       [profiles.responsive.apu]\n\
+                       fan_off_c = 55\n\
+                       fan_max_c = 85\n";
+        let configuration = configuration_from(source);
+        assert_eq!(
+            ConfigurationDigest::from_configuration(&configuration).as_str(),
+            "fnv1a64:4a4f0cc5c17fd81d"
+        );
+    }
+
+    #[test]
+    fn stop_behavior_presence_changes_the_digest() {
+        let without = configuration_from(policy_less_source());
+        let with = configuration_from(stop_behavior_only_source());
+        assert_ne!(
+            ConfigurationDigest::from_configuration(&without),
+            ConfigurationDigest::from_configuration(&with)
+        );
+    }
+
+    #[test]
+    fn policy_presence_changes_the_digest() {
+        let without = configuration_from(policy_less_source());
+        let with = configuration_from(&policy_only_source());
+        assert_ne!(
+            ConfigurationDigest::from_configuration(&without),
+            ConfigurationDigest::from_configuration(&with)
+        );
+    }
+
+    #[test]
+    fn each_policy_field_change_changes_the_digest() {
+        let base = configuration_from(&policy_only_source());
+        let base_digest = ConfigurationDigest::from_configuration(&base);
+
+        let changes = [
+            ("sample_interval_ms = 1000", "sample_interval_ms = 2000"),
+            ("enter_cpu_percent = 20.0", "enter_cpu_percent = 25.0"),
+            (
+                "enter_apu_rise_c_per_second = 4.0",
+                "enter_apu_rise_c_per_second = 5.0",
+            ),
+            ("minimum_boost_seconds = 5", "minimum_boost_seconds = 6"),
+            ("exit_cpu_percent = 10.0", "exit_cpu_percent = 9.0"),
+            ("exit_apu_below_c = 65", "exit_apu_below_c = 64"),
+            ("exit_valid_samples = 3", "exit_valid_samples = 4"),
+            // `boost_profile` must still resolve to a declared profile at
+            // least as aggressive as the baseline; `responsive` (the
+            // baseline itself) qualifies trivially.
+            (
+                "boost_profile = \"boost\"",
+                "boost_profile = \"responsive\"",
+            ),
+        ];
+        for (from, to) in changes {
+            let changed_source = policy_only_source().replace(from, to);
+            assert_ne!(
+                changed_source,
+                policy_only_source(),
+                "{from} not found in source"
+            );
+            let changed_configuration = configuration_from(&changed_source);
+            assert_ne!(
+                ConfigurationDigest::from_configuration(&changed_configuration),
+                base_digest,
+                "field change `{from}` -> `{to}` did not change the digest"
+            );
+        }
+    }
+
+    #[test]
+    fn comment_and_ordering_changes_with_policy_present_do_not_change_the_digest() {
+        let base = configuration_from(&policy_only_source());
+        let reordered_and_commented = "# leading comment\n\
+             baseline_profile = \"responsive\"\n\
+             version = 1\n\
+             \n\
+             [profiles.boost.apu]\n\
+             fan_max_c = 80  # trailing comment\n\
+             fan_off_c = 50\n\
+             \n\
+             [profiles.responsive.apu]\n\
+             fan_max_c = 85\n\
+             fan_off_c = 55\n\
+             \n\
+             [policy]\n\
+             boost_profile = \"boost\"\n\
+             exit_valid_samples = 3\n\
+             exit_apu_below_c = 65\n\
+             exit_cpu_percent = 10.0\n\
+             minimum_boost_seconds = 5\n\
+             enter_apu_rise_c_per_second = 4.0\n\
+             enter_cpu_percent = 20.0\n\
+             sample_interval_ms = 1000\n";
+        let reordered = configuration_from(reordered_and_commented);
+        assert_eq!(
+            ConfigurationDigest::from_configuration(&base),
+            ConfigurationDigest::from_configuration(&reordered)
         );
     }
 

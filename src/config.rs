@@ -43,7 +43,7 @@
 //! dependency decision should be revisited rather than growing this parser
 //! ad hoc.
 //!
-//! # Recognized keys, unknown-key policy, and deferred fields
+//! # Recognized keys, unknown-key policy, and `[policy]`/`stop_behavior`
 //!
 //! Semantic validation recognizes exactly these top-level keys: `version`,
 //! `baseline_profile`, `stop_behavior`, `profiles`, and `policy`. Any other
@@ -54,15 +54,27 @@
 //! `[profiles.NAME.apu]`, only `fan_off_c` and `fan_max_c` are recognized;
 //! any other key is an unknown-key violation.
 //!
-//! `stop_behavior` and the `[policy]` table are design §15 fields this
-//! slice does not yet act on. They are **recognized but deferred**: a
-//! present `stop_behavior` must be a string (but its value is not checked
-//! against any enum of allowed behaviors), and a present `policy` must be a
-//! table (but its contents are accepted structurally without any field-level
-//! validation). This keeps a clean extension path for Phase 4's policy
-//! daemon to add real validation for both without this slice inventing
-//! throwaway rules it cannot yet act on. Both are exercised by tests proving
-//! they are accepted, not silently dropped.
+//! `stop_behavior` and the `[policy]` table (design §15, Phase 4 Slice 4.1)
+//! are **optional at whole-item granularity**: a configuration omitting
+//! either keeps validating exactly as it did before this slice, and
+//! [`Configuration::stop_behavior`]/[`Configuration::policy`] simply return
+//! `None`. When present, both are fully validated: `stop_behavior` must be
+//! the single supported string `"baseline"`
+//! ([`SemanticViolation::UnsupportedStopBehavior`] otherwise), and every one
+//! of `[policy]`'s eight fields (`sample_interval_ms`, `enter_cpu_percent`,
+//! `enter_apu_rise_c_per_second`, `minimum_boost_seconds`,
+//! `exit_cpu_percent`, `exit_apu_below_c`, `exit_valid_samples`, and
+//! `boost_profile`) is required and independently validated -- there is no
+//! compiled-in fallback for design §15's candidate default numbers. Cross-
+//! field checks additionally require `exit_cpu_percent` strictly below
+//! `enter_cpu_percent`, and `exit_apu_below_c` strictly below the resolved
+//! `boost_profile`'s `fan_max_c`. `boost_profile` (a design §15 amendment
+//! this slice adds; see `docs/design.md` §15 and
+//! `docs/impl-log/phase-4-policy-daemon.md`'s Slice 4.1 completion evidence)
+//! names the profile applied while boosting, resolved against `profiles`
+//! exactly like `baseline_profile`, and is subject to the same
+//! [`Profile::is_at_least_as_aggressive_as`] baseline invariant every
+//! non-baseline profile already satisfies.
 //!
 //! # Reuse of the profile domain
 //!
@@ -96,7 +108,9 @@
 use std::error::Error;
 use std::fmt::{self, Write as _};
 use std::io::{self, Write};
+use std::time::Duration;
 
+use crate::cpu::{CpuUtilization, CpuUtilizationError};
 use crate::platform::ProfilePolicy;
 use crate::profile::{AggressivenessOrder, Profile, ProfileError, ProfileRejection};
 use crate::status::ExitCode;
@@ -707,6 +721,89 @@ pub enum SemanticViolation {
         /// The exact aggressiveness comparison against the baseline.
         order: AggressivenessOrder,
     },
+    /// `stop_behavior` was a supported type but not a supported value.
+    ///
+    /// `"baseline"` is the only value this release supports (design §15).
+    UnsupportedStopBehavior {
+        /// The unsupported value found.
+        found: String,
+    },
+    /// `policy.boost_profile` did not name a declared profile.
+    UnknownBoostProfile {
+        /// The unresolved boost-profile name.
+        name: String,
+    },
+    /// A `[policy]` integer field was not strictly positive.
+    PolicyNonPositiveValue {
+        /// The policy field name.
+        field: &'static str,
+        /// The non-positive value found.
+        value: i64,
+    },
+    /// A `[policy]` integer field did not fit the narrower integer range it
+    /// requires (`u32` for `exit_valid_samples`, `i32` for
+    /// `exit_apu_below_c`'s [`Celsius`] representation).
+    PolicyIntegerOverflow {
+        /// The policy field name.
+        field: &'static str,
+        /// The out-of-range value as parsed.
+        value: i64,
+    },
+    /// A `[policy]` duration field (`sample_interval_ms` or
+    /// `minimum_boost_seconds`) is positive and correctly typed but cannot
+    /// be represented in the sampler's `u64` nanosecond arithmetic (see
+    /// [`crate::sampler::elapsed_interval`]'s identical overflow check).
+    PolicyDurationOverflow {
+        /// The policy field name.
+        field: &'static str,
+    },
+    /// `policy.exit_apu_below_c` could not become a valid [`Celsius`].
+    PolicyInvalidCelsius {
+        /// The policy field name.
+        field: &'static str,
+        /// The exact conversion failure.
+        error: TemperatureError,
+    },
+    /// `policy.enter_cpu_percent` or `policy.exit_cpu_percent` was invalid.
+    PolicyInvalidPercent {
+        /// The policy field name.
+        field: &'static str,
+        /// The exact conversion failure.
+        error: CpuUtilizationError,
+    },
+    /// `policy.enter_apu_rise_c_per_second` was not finite.
+    ///
+    /// This module's TOML-subset parser has no `nan`/`inf` literal spelling
+    /// (module doc), but a sufficiently large plain decimal literal is
+    /// syntactically valid and overflows `f64::from_str` to infinity, so
+    /// this check is reachable even though the value's *spelling* was never
+    /// `"inf"`.
+    PolicyRiseThresholdNotFinite {
+        /// The non-finite value found.
+        value: f64,
+    },
+    /// `policy.enter_apu_rise_c_per_second` was finite but not strictly
+    /// positive (zero or negative).
+    PolicyRiseThresholdNotPositive {
+        /// The non-positive value found.
+        value: f64,
+    },
+    /// `policy.exit_cpu_percent` was not strictly below
+    /// `policy.enter_cpu_percent`.
+    PolicyExitCpuPercentNotBelowEnter {
+        /// The configured exit threshold.
+        exit: CpuUtilization,
+        /// The configured enter threshold.
+        enter: CpuUtilization,
+    },
+    /// `policy.exit_apu_below_c` was not strictly below the resolved
+    /// `policy.boost_profile`'s `fan_max_c`.
+    PolicyExitApuBelowNotBelowBoostFanMax {
+        /// The configured exit ceiling.
+        exit_apu_below_c: Celsius,
+        /// The boost profile's `fan_max_c`.
+        boost_fan_max: Celsius,
+    },
 }
 
 fn joined_path(path: &[String], key: &str) -> String {
@@ -718,6 +815,10 @@ fn joined_path(path: &[String], key: &str) -> String {
 }
 
 impl fmt::Display for SemanticViolation {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one focused match arm per violation kind is clearer than splitting the impl"
+    )]
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingKey { path, key } => {
@@ -782,6 +883,53 @@ impl fmt::Display for SemanticViolation {
                 formatter,
                 "profile `{profile}` is not at least as aggressive as the baseline ({order:?})"
             ),
+            Self::UnsupportedStopBehavior { found } => write!(
+                formatter,
+                "unsupported stop_behavior `{found}` (supported: `baseline`)"
+            ),
+            Self::UnknownBoostProfile { name } => write!(
+                formatter,
+                "policy.boost_profile `{name}` does not name a defined profile"
+            ),
+            Self::PolicyNonPositiveValue { field, value } => write!(
+                formatter,
+                "policy field `{field}` value {value} must be strictly positive"
+            ),
+            Self::PolicyIntegerOverflow { field, value } => write!(
+                formatter,
+                "policy field `{field}` value {value} does not fit its required range"
+            ),
+            Self::PolicyDurationOverflow { field } => write!(
+                formatter,
+                "policy field `{field}` cannot be represented in the sampler's nanosecond \
+                 arithmetic"
+            ),
+            Self::PolicyInvalidCelsius { field, error } => {
+                write!(formatter, "policy field `{field}` is invalid: {error}")
+            }
+            Self::PolicyInvalidPercent { field, error } => {
+                write!(formatter, "policy field `{field}` is invalid: {error}")
+            }
+            Self::PolicyRiseThresholdNotFinite { value } => write!(
+                formatter,
+                "policy.enter_apu_rise_c_per_second {value} must be finite"
+            ),
+            Self::PolicyRiseThresholdNotPositive { value } => write!(
+                formatter,
+                "policy.enter_apu_rise_c_per_second {value} must be strictly positive"
+            ),
+            Self::PolicyExitCpuPercentNotBelowEnter { exit, enter } => write!(
+                formatter,
+                "policy.exit_cpu_percent {exit} must be strictly below policy.enter_cpu_percent {enter}"
+            ),
+            Self::PolicyExitApuBelowNotBelowBoostFanMax {
+                exit_apu_below_c,
+                boost_fan_max,
+            } => write!(
+                formatter,
+                "policy.exit_apu_below_c {exit_apu_below_c} must be strictly below the boost \
+                 profile's fan_max {boost_fan_max}"
+            ),
         }
     }
 }
@@ -818,13 +966,119 @@ impl fmt::Display for SemanticViolations {
 
 impl Error for SemanticViolations {}
 
+/// The only value `stop_behavior` currently supports (design §15): propose
+/// or apply the baseline profile when the daemon stops.
+///
+/// A closed enum, rather than accepting any string, keeps the door open for
+/// a later supported value without ever having silently accepted it first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopBehavior {
+    /// Return to `baseline_profile` on stop.
+    Baseline,
+}
+
+impl StopBehavior {
+    /// Returns the exact TOML string value this variant round-trips from.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+        }
+    }
+}
+
+impl fmt::Display for StopBehavior {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// A fully validated `[policy]` table (design §15), consumed by the pure
+/// policy reducer and runtime once implemented (Phase 4 slices 4.2+).
+///
+/// Within a present `[policy]` table every field is required: there is no
+/// compiled-in fallback for any of design §15's candidate default numbers.
+/// Those numbers are documented starting hypotheses for observe-mode
+/// tuning (design §14), not silent defaults this type would ever fill in.
+///
+/// `enter_apu_rise_c_per_second` is kept as the finite, strictly positive
+/// degrees-Celsius-per-second value design §15 documents; deciding how a
+/// future reducer compares it against [`crate::sampler::ApuTemperatureRise`]
+/// (which works in raw millidegrees/nanoseconds, not floating degrees per
+/// second) is left to the slice that implements that comparison.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PolicyConfig {
+    sample_interval: Duration,
+    enter_cpu_percent: CpuUtilization,
+    enter_apu_rise_c_per_second: f64,
+    minimum_boost: Duration,
+    exit_cpu_percent: CpuUtilization,
+    exit_apu_below_c: Celsius,
+    exit_valid_samples: u32,
+    boost_profile: String,
+}
+
+impl PolicyConfig {
+    /// Returns the configured sampling interval.
+    #[must_use]
+    pub const fn sample_interval(&self) -> Duration {
+        self.sample_interval
+    }
+
+    /// Returns the configured CPU-utilization boost-entry threshold.
+    #[must_use]
+    pub const fn enter_cpu_percent(&self) -> CpuUtilization {
+        self.enter_cpu_percent
+    }
+
+    /// Returns the configured APU-rise boost-entry threshold in degrees
+    /// Celsius per second.
+    #[must_use]
+    pub const fn enter_apu_rise_c_per_second(&self) -> f64 {
+        self.enter_apu_rise_c_per_second
+    }
+
+    /// Returns the configured minimum boost duration.
+    #[must_use]
+    pub const fn minimum_boost(&self) -> Duration {
+        self.minimum_boost
+    }
+
+    /// Returns the configured CPU-utilization boost-exit threshold.
+    #[must_use]
+    pub const fn exit_cpu_percent(&self) -> CpuUtilization {
+        self.exit_cpu_percent
+    }
+
+    /// Returns the configured maximum APU temperature to exit boost.
+    #[must_use]
+    pub const fn exit_apu_below_c(&self) -> Celsius {
+        self.exit_apu_below_c
+    }
+
+    /// Returns the configured number of consecutive low-load samples
+    /// required to exit boost.
+    #[must_use]
+    pub const fn exit_valid_samples(&self) -> u32 {
+        self.exit_valid_samples
+    }
+
+    /// Returns the name of the profile applied while boosting.
+    #[must_use]
+    pub fn boost_profile_name(&self) -> &str {
+        &self.boost_profile
+    }
+}
+
 /// A fully validated configuration: every profile is a live
 /// [`crate::profile::Profile`] and the baseline is proven to exist.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Configuration {
     version: u32,
     baseline_profile: String,
     profiles: Vec<(String, Profile)>,
+    stop_behavior: Option<StopBehavior>,
+    policy: Option<PolicyConfig>,
 }
 
 impl Configuration {
@@ -860,6 +1114,20 @@ impl Configuration {
             .map(|(_, profile)| profile)
             .expect("validate() never returns an unresolved baseline")
     }
+
+    /// Returns the configured stop behavior, or `None` if `stop_behavior`
+    /// was absent (Slice 4.1's adjudicated whole-item-optional design).
+    #[must_use]
+    pub const fn stop_behavior(&self) -> Option<StopBehavior> {
+        self.stop_behavior
+    }
+
+    /// Returns the validated `[policy]` table, or `None` if it was absent
+    /// (Slice 4.1's adjudicated whole-item-optional design).
+    #[must_use]
+    pub const fn policy(&self) -> Option<&PolicyConfig> {
+        self.policy.as_ref()
+    }
 }
 
 const TOP_LEVEL_KEYS: [&str; 5] = [
@@ -870,6 +1138,16 @@ const TOP_LEVEL_KEYS: [&str; 5] = [
     "policy",
 ];
 const APU_KEYS: [&str; 2] = ["fan_off_c", "fan_max_c"];
+const POLICY_KEYS: [&str; 8] = [
+    "sample_interval_ms",
+    "enter_cpu_percent",
+    "enter_apu_rise_c_per_second",
+    "minimum_boost_seconds",
+    "exit_cpu_percent",
+    "exit_apu_below_c",
+    "exit_valid_samples",
+    "boost_profile",
+];
 
 /// Sentinel host-warning threshold used to reuse
 /// [`Profile::validate_against_policy`] wholesale during static
@@ -906,10 +1184,15 @@ pub fn validate(
 
     let version = validate_version(root, &mut violations);
     let baseline_name = validate_baseline_profile_key(root, &mut violations);
-    validate_deferred_fields(root, &mut violations);
+    let stop_behavior = validate_stop_behavior(root, &mut violations);
+    validate_policy_top_level_type(root, &mut violations);
     validate_unknown_top_level_keys(root, &mut violations);
     let profiles = validate_profiles_table(root, policy, &mut violations);
     validate_baseline_relationships(baseline_name.as_deref(), &profiles, &mut violations);
+    let policy_config = match root.get("policy") {
+        Some(Node::Table(table)) => validate_policy_fields(table, &profiles, &mut violations),
+        _ => None,
+    };
 
     if violations.is_empty() {
         Ok(Configuration {
@@ -920,6 +1203,8 @@ pub fn validate(
             baseline_profile: baseline_name
                 .expect("no MissingKey violation means baseline is present"),
             profiles,
+            stop_behavior,
+            policy: policy_config,
         })
     } else {
         Err(SemanticViolations { violations })
@@ -981,20 +1266,41 @@ fn validate_baseline_profile_key(
     }
 }
 
-/// Type-checks the recognized-but-deferred `stop_behavior` and `[policy]`
-/// fields without validating their contents; see the module documentation.
-fn validate_deferred_fields(root: &Table, violations: &mut Vec<SemanticViolation>) {
-    if let Some(node) = root.get("stop_behavior") {
-        if !matches!(node, Node::Value(Value::String(_))) {
+/// Validates `stop_behavior`'s type and, if present, its value against the
+/// single value this release supports (design §15).
+fn validate_stop_behavior(
+    root: &Table,
+    violations: &mut Vec<SemanticViolation>,
+) -> Option<StopBehavior> {
+    match root.get("stop_behavior") {
+        None => None,
+        Some(Node::Value(Value::String(text))) => {
+            if text == StopBehavior::Baseline.as_str() {
+                Some(StopBehavior::Baseline)
+            } else {
+                violations.push(SemanticViolation::UnsupportedStopBehavior {
+                    found: text.clone(),
+                });
+                None
+            }
+        }
+        Some(node) => {
             violations.push(SemanticViolation::WrongType {
                 path: vec![],
                 key: "stop_behavior".to_owned(),
                 expected: ValueKind::String,
                 found: node.kind(),
             });
+            None
         }
     }
+}
 
+/// Type-checks `[policy]` itself (must be a table if present); its field
+/// contents are validated separately by [`validate_policy_fields`] once
+/// `profiles`/`baseline_profile` are resolved, since `boost_profile` and the
+/// `exit_apu_below_c`-vs-boost-`fan_max_c` cross-check both need them.
+fn validate_policy_top_level_type(root: &Table, violations: &mut Vec<SemanticViolation>) {
     if let Some(node) = root.get("policy") {
         if !matches!(node, Node::Table(_)) {
             violations.push(SemanticViolation::WrongType {
@@ -1088,6 +1394,304 @@ fn validate_baseline_relationships(
                 profile: profile_name.clone(),
                 order: profile.aggressiveness_order(&baseline),
             });
+        }
+    }
+}
+
+/// Validates every `[policy]` field, its cross-field relationships, and
+/// returns the resulting [`PolicyConfig`] once every field succeeds.
+///
+/// Mirrors [`validate_profile`]'s shape: read every field first (each
+/// pushing its own violation and yielding `None` on failure), scan for
+/// unknown keys, run cross-field checks against whichever fields did
+/// resolve, then use `?` to bail out only once every field is confirmed
+/// present so the caller still sees every other violation collected above.
+fn validate_policy_fields(
+    table: &Table,
+    profiles: &[(String, Profile)],
+    violations: &mut Vec<SemanticViolation>,
+) -> Option<PolicyConfig> {
+    let sample_interval = read_policy_positive_duration(
+        "sample_interval_ms",
+        table,
+        Duration::from_millis,
+        violations,
+    );
+    let enter_cpu_percent = read_policy_percent("enter_cpu_percent", table, violations);
+    let enter_apu_rise_c_per_second =
+        read_policy_rise("enter_apu_rise_c_per_second", table, violations);
+    let minimum_boost = read_policy_positive_duration(
+        "minimum_boost_seconds",
+        table,
+        Duration::from_secs,
+        violations,
+    );
+    let exit_cpu_percent = read_policy_percent("exit_cpu_percent", table, violations);
+    let exit_apu_below_c = read_policy_celsius("exit_apu_below_c", table, violations);
+    let exit_valid_samples = read_policy_positive_count("exit_valid_samples", table, violations);
+    let boost_profile = read_boost_profile(table, profiles, violations);
+
+    for (key, _) in table.entries() {
+        if !POLICY_KEYS.contains(&key.as_str()) {
+            violations.push(SemanticViolation::UnknownKey {
+                path: vec!["policy".to_owned()],
+                key: key.clone(),
+            });
+        }
+    }
+
+    if let (Some(exit), Some(enter)) = (exit_cpu_percent, enter_cpu_percent) {
+        if exit.get() >= enter.get() {
+            violations.push(SemanticViolation::PolicyExitCpuPercentNotBelowEnter { exit, enter });
+        }
+    }
+    if let (Some(exit_below), Some((_, boost))) = (exit_apu_below_c, &boost_profile) {
+        if exit_below >= boost.fan_max() {
+            violations.push(SemanticViolation::PolicyExitApuBelowNotBelowBoostFanMax {
+                exit_apu_below_c: exit_below,
+                boost_fan_max: boost.fan_max(),
+            });
+        }
+    }
+
+    Some(PolicyConfig {
+        sample_interval: sample_interval?,
+        enter_cpu_percent: enter_cpu_percent?,
+        enter_apu_rise_c_per_second: enter_apu_rise_c_per_second?,
+        minimum_boost: minimum_boost?,
+        exit_cpu_percent: exit_cpu_percent?,
+        exit_apu_below_c: exit_apu_below_c?,
+        exit_valid_samples: exit_valid_samples?,
+        boost_profile: boost_profile?.0,
+    })
+}
+
+/// Reads a strictly positive `[policy]` integer field and converts it to a
+/// [`Duration`] via `to_duration`, rejecting a value that cannot be
+/// represented in the sampler's `u64` nanosecond arithmetic (mirroring
+/// [`crate::sampler::elapsed_interval`]'s identical overflow check).
+fn read_policy_positive_duration(
+    field: &'static str,
+    table: &Table,
+    to_duration: impl Fn(u64) -> Duration,
+    violations: &mut Vec<SemanticViolation>,
+) -> Option<Duration> {
+    match table.get(field) {
+        None => {
+            violations.push(SemanticViolation::MissingKey {
+                path: vec!["policy".to_owned()],
+                key: field.to_owned(),
+            });
+            None
+        }
+        Some(Node::Value(Value::Integer(raw))) => {
+            if *raw <= 0 {
+                violations.push(SemanticViolation::PolicyNonPositiveValue { field, value: *raw });
+                return None;
+            }
+            let value = u64::try_from(*raw).expect("value already checked strictly positive");
+            let duration = to_duration(value);
+            if u64::try_from(duration.as_nanos()).is_err() {
+                violations.push(SemanticViolation::PolicyDurationOverflow { field });
+                return None;
+            }
+            Some(duration)
+        }
+        Some(node) => {
+            violations.push(SemanticViolation::WrongType {
+                path: vec!["policy".to_owned()],
+                key: field.to_owned(),
+                expected: ValueKind::Integer,
+                found: node.kind(),
+            });
+            None
+        }
+    }
+}
+
+/// Reads a strictly positive `[policy]` integer field as a `u32` count.
+fn read_policy_positive_count(
+    field: &'static str,
+    table: &Table,
+    violations: &mut Vec<SemanticViolation>,
+) -> Option<u32> {
+    match table.get(field) {
+        None => {
+            violations.push(SemanticViolation::MissingKey {
+                path: vec!["policy".to_owned()],
+                key: field.to_owned(),
+            });
+            None
+        }
+        Some(Node::Value(Value::Integer(raw))) => {
+            if *raw <= 0 {
+                violations.push(SemanticViolation::PolicyNonPositiveValue { field, value: *raw });
+                return None;
+            }
+            let Ok(value) = u32::try_from(*raw) else {
+                violations.push(SemanticViolation::PolicyIntegerOverflow { field, value: *raw });
+                return None;
+            };
+            Some(value)
+        }
+        Some(node) => {
+            violations.push(SemanticViolation::WrongType {
+                path: vec!["policy".to_owned()],
+                key: field.to_owned(),
+                expected: ValueKind::Integer,
+                found: node.kind(),
+            });
+            None
+        }
+    }
+}
+
+/// Reads a `[policy]` percentage field, reusing [`CpuUtilization`]'s
+/// finite/`0..=100` validity check verbatim rather than duplicating it.
+fn read_policy_percent(
+    field: &'static str,
+    table: &Table,
+    violations: &mut Vec<SemanticViolation>,
+) -> Option<CpuUtilization> {
+    match table.get(field) {
+        None => {
+            violations.push(SemanticViolation::MissingKey {
+                path: vec!["policy".to_owned()],
+                key: field.to_owned(),
+            });
+            None
+        }
+        Some(Node::Value(Value::Float(raw))) => match CpuUtilization::new(*raw) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                violations.push(SemanticViolation::PolicyInvalidPercent { field, error });
+                None
+            }
+        },
+        Some(node) => {
+            violations.push(SemanticViolation::WrongType {
+                path: vec!["policy".to_owned()],
+                key: field.to_owned(),
+                expected: ValueKind::Float,
+                found: node.kind(),
+            });
+            None
+        }
+    }
+}
+
+/// Reads `policy.enter_apu_rise_c_per_second`: a finite, strictly positive
+/// degrees-Celsius-per-second threshold.
+fn read_policy_rise(
+    field: &'static str,
+    table: &Table,
+    violations: &mut Vec<SemanticViolation>,
+) -> Option<f64> {
+    match table.get(field) {
+        None => {
+            violations.push(SemanticViolation::MissingKey {
+                path: vec!["policy".to_owned()],
+                key: field.to_owned(),
+            });
+            None
+        }
+        Some(Node::Value(Value::Float(raw))) => {
+            if !raw.is_finite() {
+                violations.push(SemanticViolation::PolicyRiseThresholdNotFinite { value: *raw });
+                None
+            } else if *raw <= 0.0 {
+                violations.push(SemanticViolation::PolicyRiseThresholdNotPositive { value: *raw });
+                None
+            } else {
+                Some(*raw)
+            }
+        }
+        Some(node) => {
+            violations.push(SemanticViolation::WrongType {
+                path: vec!["policy".to_owned()],
+                key: field.to_owned(),
+                expected: ValueKind::Float,
+                found: node.kind(),
+            });
+            None
+        }
+    }
+}
+
+/// Reads `policy.exit_apu_below_c`, reusing [`Celsius::new`] verbatim like
+/// [`read_endpoint`] does for profile endpoints.
+fn read_policy_celsius(
+    field: &'static str,
+    table: &Table,
+    violations: &mut Vec<SemanticViolation>,
+) -> Option<Celsius> {
+    match table.get(field) {
+        None => {
+            violations.push(SemanticViolation::MissingKey {
+                path: vec!["policy".to_owned()],
+                key: field.to_owned(),
+            });
+            None
+        }
+        Some(Node::Value(Value::Integer(raw))) => {
+            let Ok(value) = i32::try_from(*raw) else {
+                violations.push(SemanticViolation::PolicyIntegerOverflow { field, value: *raw });
+                return None;
+            };
+            match Celsius::new(value) {
+                Ok(celsius) => Some(celsius),
+                Err(error) => {
+                    violations.push(SemanticViolation::PolicyInvalidCelsius { field, error });
+                    None
+                }
+            }
+        }
+        Some(node) => {
+            violations.push(SemanticViolation::WrongType {
+                path: vec!["policy".to_owned()],
+                key: field.to_owned(),
+                expected: ValueKind::Integer,
+                found: node.kind(),
+            });
+            None
+        }
+    }
+}
+
+/// Reads `policy.boost_profile`, resolving it against already-validated
+/// `profiles` the same way [`validate_baseline_relationships`] resolves
+/// `baseline_profile`.
+fn read_boost_profile(
+    table: &Table,
+    profiles: &[(String, Profile)],
+    violations: &mut Vec<SemanticViolation>,
+) -> Option<(String, Profile)> {
+    match table.get("boost_profile") {
+        None => {
+            violations.push(SemanticViolation::MissingKey {
+                path: vec!["policy".to_owned()],
+                key: "boost_profile".to_owned(),
+            });
+            None
+        }
+        Some(Node::Value(Value::String(name))) => {
+            let Some((profile_name, profile)) = profiles
+                .iter()
+                .find(|(profile_name, _)| profile_name == name)
+            else {
+                violations.push(SemanticViolation::UnknownBoostProfile { name: name.clone() });
+                return None;
+            };
+            Some((profile_name.clone(), *profile))
+        }
+        Some(node) => {
+            violations.push(SemanticViolation::WrongType {
+                path: vec!["policy".to_owned()],
+                key: "boost_profile".to_owned(),
+                expected: ValueKind::String,
+                found: node.kind(),
+            });
+            None
         }
     }
 }
@@ -1776,7 +2380,8 @@ enter_cpu_percent = 20.0
          minimum_boost_seconds = 5\n\
          exit_cpu_percent = 10.0\n\
          exit_apu_below_c = 65\n\
-         exit_valid_samples = 3\n"
+         exit_valid_samples = 3\n\
+         boost_profile = \"boost\"\n"
     }
 
     #[test]
@@ -1795,25 +2400,84 @@ enter_cpu_percent = 20.0
         );
         let (_, boost) = &configuration.profiles()[1];
         assert!(boost.is_at_least_as_aggressive_as(configuration.baseline_profile()));
+
+        assert_eq!(configuration.stop_behavior(), Some(StopBehavior::Baseline));
+        let policy_config = configuration.policy().expect("policy table is present");
+        assert_eq!(policy_config.sample_interval(), Duration::from_secs(1));
+        assert_eq!(
+            policy_config.enter_cpu_percent().get().to_bits(),
+            20.0_f64.to_bits()
+        );
+        assert_eq!(
+            policy_config.enter_apu_rise_c_per_second().to_bits(),
+            4.0_f64.to_bits()
+        );
+        assert_eq!(policy_config.minimum_boost(), Duration::from_secs(5));
+        assert_eq!(
+            policy_config.exit_cpu_percent().get().to_bits(),
+            10.0_f64.to_bits()
+        );
+        assert_eq!(policy_config.exit_apu_below_c(), celsius(65));
+        assert_eq!(policy_config.exit_valid_samples(), 3);
+        assert_eq!(policy_config.boost_profile_name(), "boost");
     }
 
     #[test]
-    fn stop_behavior_and_policy_are_recognized_but_not_deeply_validated() {
-        // An unrecognized stop_behavior value and arbitrary policy contents
-        // are both accepted; only their top-level presence and coarse type
-        // are checked in this slice.
-        let source = "version = 1\n\
-                       baseline_profile = \"responsive\"\n\
-                       stop_behavior = \"not_a_real_enum_value\"\n\
-                       \n\
-                       [profiles.responsive.apu]\n\
-                       fan_off_c = 55\n\
-                       fan_max_c = 85\n\
-                       \n\
-                       [policy]\n\
-                       whatever_field_phase_4_might_add = 1\n";
-        let document = parse(source).unwrap();
-        assert!(validate(&document, &policy()).is_ok());
+    fn stop_behavior_display_matches_its_toml_spelling() {
+        // Golden string, not just `as_str` equality: a mutation run showed
+        // an empty `Display` output would otherwise survive.
+        assert_eq!(StopBehavior::Baseline.to_string(), "baseline");
+        assert_eq!(StopBehavior::Baseline.as_str(), "baseline");
+    }
+
+    #[test]
+    fn policy_absent_configuration_has_no_policy_or_stop_behavior() {
+        // Slice 4.1's adjudicated design decision: `[policy]`/`stop_behavior`
+        // are optional at whole-item granularity, and their absence never
+        // synthesizes design §15's candidate-default numbers -- those are
+        // documented hypotheses for observe-mode tuning, not hidden compiled
+        // fallback values.
+        let document = parse(minimal_source()).unwrap();
+        let configuration = validate(&document, &policy()).unwrap();
+        assert_eq!(configuration.stop_behavior(), None);
+        assert!(configuration.policy().is_none());
+    }
+
+    #[test]
+    fn stop_behavior_now_rejects_unsupported_values_and_policy_now_rejects_unknown_fields() {
+        // Before this slice, `stop_behavior` and `[policy]` were recognized
+        // but deferred: any string/table content was accepted. This slice
+        // implements the real semantics design §15 always specified, so a
+        // previously-accepted arbitrary value/extra field is now reported.
+        let mut source = "version = 1\nbaseline_profile = \"responsive\"\n\
+                           stop_behavior = \"not_a_real_enum_value\"\n\
+                           [profiles.responsive.apu]\nfan_off_c = 55\nfan_max_c = 85\n\
+                           [profiles.boost.apu]\nfan_off_c = 50\nfan_max_c = 80\n\
+                           [policy]\n"
+            .to_owned();
+        for (_, line) in policy_field_lines() {
+            source.push_str(line);
+            source.push('\n');
+        }
+        source.push_str("whatever_field_phase_4_might_add = 1\n");
+
+        let document = parse(&source).unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert!(
+            violations
+                .violations()
+                .contains(&SemanticViolation::UnsupportedStopBehavior {
+                    found: "not_a_real_enum_value".to_owned(),
+                })
+        );
+        assert!(
+            violations
+                .violations()
+                .contains(&SemanticViolation::UnknownKey {
+                    path: vec!["policy".to_owned()],
+                    key: "whatever_field_phase_4_might_add".to_owned(),
+                })
+        );
     }
 
     #[test]
@@ -2314,6 +2978,488 @@ enter_cpu_percent = 20.0
         assert!(validate(&document, &policy()).is_ok());
     }
 
+    // ---- Policy tests ----------------------------------------------------
+
+    /// The eight `[policy]` fields (design §15, plus this slice's
+    /// `boost_profile` amendment) as literal `key = value` lines, in the
+    /// documented order, so per-field missing/wrong-type/boundary cases can
+    /// swap one line at a time instead of restating the whole table.
+    fn policy_field_lines() -> [(&'static str, &'static str); 8] {
+        [
+            ("sample_interval_ms", "sample_interval_ms = 1000"),
+            ("enter_cpu_percent", "enter_cpu_percent = 20.0"),
+            (
+                "enter_apu_rise_c_per_second",
+                "enter_apu_rise_c_per_second = 4.0",
+            ),
+            ("minimum_boost_seconds", "minimum_boost_seconds = 5"),
+            ("exit_cpu_percent", "exit_cpu_percent = 10.0"),
+            ("exit_apu_below_c", "exit_apu_below_c = 65"),
+            ("exit_valid_samples", "exit_valid_samples = 3"),
+            ("boost_profile", "boost_profile = \"boost\""),
+        ]
+    }
+
+    /// `version`/`baseline_profile`/two profiles (`responsive` baseline,
+    /// `boost` at least as aggressive) with no trailing newline, ready for a
+    /// caller to append a `[policy]` table.
+    fn two_profile_preamble() -> String {
+        "version = 1\nbaseline_profile = \"responsive\"\n\
+         [profiles.responsive.apu]\nfan_off_c = 55\nfan_max_c = 85\n\
+         [profiles.boost.apu]\nfan_off_c = 50\nfan_max_c = 80\n"
+            .to_owned()
+    }
+
+    fn source_with_policy_lines(lines: &[&str]) -> String {
+        let mut source = two_profile_preamble();
+        source.push_str("[policy]\n");
+        for line in lines {
+            source.push_str(line);
+            source.push('\n');
+        }
+        source
+    }
+
+    /// Builds a `[policy]` table from every documented field, with
+    /// `replacements` substituted in for the fields they name (matched on
+    /// the text before `=`), validates it, and returns the resulting
+    /// violations for the caller to inspect.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the resulting document is not valid syntax, or if it
+    /// validates successfully (every caller uses this to reach exactly one
+    /// or more expected violations).
+    fn policy_violations_with_field_lines(replacements: &[&str]) -> Vec<SemanticViolation> {
+        let replaced_fields: Vec<&str> = replacements
+            .iter()
+            .map(|line| line.split('=').next().unwrap().trim())
+            .collect();
+        let mut lines: Vec<&str> = policy_field_lines()
+            .iter()
+            .filter(|(name, _)| !replaced_fields.contains(name))
+            .map(|(_, line)| *line)
+            .collect();
+        lines.extend_from_slice(replacements);
+        let source = source_with_policy_lines(&lines);
+        let document = parse(&source).unwrap();
+        validate(&document, &policy())
+            .expect_err("test replacement is expected to violate policy semantics")
+            .violations()
+            .to_vec()
+    }
+
+    fn policy_violations_with_field_line(replacement: &str) -> Vec<SemanticViolation> {
+        policy_violations_with_field_lines(&[replacement])
+    }
+
+    #[test]
+    fn full_policy_table_with_every_field_present_validates() {
+        let lines: Vec<&str> = policy_field_lines().iter().map(|(_, line)| *line).collect();
+        let source = source_with_policy_lines(&lines);
+        let document = parse(&source).unwrap();
+        assert!(validate(&document, &policy()).is_ok());
+    }
+
+    #[test]
+    fn each_missing_policy_field_is_reported_individually() {
+        let all = policy_field_lines();
+        for (skip_index, (field, _)) in all.iter().enumerate() {
+            let lines: Vec<&str> = all
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != skip_index)
+                .map(|(_, (_, line))| *line)
+                .collect();
+            let source = source_with_policy_lines(&lines);
+            let document = parse(&source).unwrap();
+            let violations = validate(&document, &policy()).unwrap_err();
+            assert!(
+                violations
+                    .violations()
+                    .contains(&SemanticViolation::MissingKey {
+                        path: vec!["policy".to_owned()],
+                        key: (*field).to_owned(),
+                    }),
+                "field {field} unexpectedly not reported missing; source:\n{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_policy_key_is_reported() {
+        let mut lines: Vec<&str> = policy_field_lines().iter().map(|(_, line)| *line).collect();
+        lines.push("mystery_field = 1");
+        let source = source_with_policy_lines(&lines);
+        let document = parse(&source).unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert_eq!(
+            violations.violations(),
+            [SemanticViolation::UnknownKey {
+                path: vec!["policy".to_owned()],
+                key: "mystery_field".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn duplicate_policy_key_is_a_syntax_error() {
+        let source = "[policy]\nsample_interval_ms = 1000\nsample_interval_ms = 2000\n";
+        let error = parse(source).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SyntaxErrorKind::DuplicateKey("sample_interval_ms".to_owned())
+        );
+    }
+
+    #[test]
+    fn wrong_type_is_reported_for_every_policy_field() {
+        let cases: [(&str, &str, ValueKind); 8] = [
+            (
+                "sample_interval_ms",
+                "sample_interval_ms = \"soon\"",
+                ValueKind::Integer,
+            ),
+            (
+                "enter_cpu_percent",
+                "enter_cpu_percent = 20",
+                ValueKind::Float,
+            ),
+            (
+                "enter_apu_rise_c_per_second",
+                "enter_apu_rise_c_per_second = 4",
+                ValueKind::Float,
+            ),
+            (
+                "minimum_boost_seconds",
+                "minimum_boost_seconds = 5.0",
+                ValueKind::Integer,
+            ),
+            (
+                "exit_cpu_percent",
+                "exit_cpu_percent = 10",
+                ValueKind::Float,
+            ),
+            (
+                "exit_apu_below_c",
+                "exit_apu_below_c = 65.0",
+                ValueKind::Integer,
+            ),
+            (
+                "exit_valid_samples",
+                "exit_valid_samples = \"three\"",
+                ValueKind::Integer,
+            ),
+            ("boost_profile", "boost_profile = 1", ValueKind::String),
+        ];
+        for (field, bad_line, expected_kind) in cases {
+            let violations = policy_violations_with_field_line(bad_line);
+            assert!(
+                violations.iter().any(|violation| matches!(
+                    violation,
+                    SemanticViolation::WrongType { path, key, expected, .. }
+                        if path == &vec!["policy".to_owned()] && key == field && *expected == expected_kind
+                )),
+                "field {field}: {violations:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sample_interval_ms_zero_is_rejected() {
+        let violations = policy_violations_with_field_line("sample_interval_ms = 0");
+        assert!(
+            violations.contains(&SemanticViolation::PolicyNonPositiveValue {
+                field: "sample_interval_ms",
+                value: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn sample_interval_ms_negative_is_rejected() {
+        let violations = policy_violations_with_field_line("sample_interval_ms = -1");
+        assert!(
+            violations.contains(&SemanticViolation::PolicyNonPositiveValue {
+                field: "sample_interval_ms",
+                value: -1,
+            })
+        );
+    }
+
+    #[test]
+    fn sample_interval_ms_overflowing_nanosecond_representation_is_rejected() {
+        let violations =
+            policy_violations_with_field_line("sample_interval_ms = 9223372036854775807");
+        assert!(
+            violations.contains(&SemanticViolation::PolicyDurationOverflow {
+                field: "sample_interval_ms",
+            })
+        );
+    }
+
+    #[test]
+    fn minimum_boost_seconds_zero_is_rejected() {
+        let violations = policy_violations_with_field_line("minimum_boost_seconds = 0");
+        assert!(
+            violations.contains(&SemanticViolation::PolicyNonPositiveValue {
+                field: "minimum_boost_seconds",
+                value: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn minimum_boost_seconds_negative_is_rejected() {
+        let violations = policy_violations_with_field_line("minimum_boost_seconds = -5");
+        assert!(
+            violations.contains(&SemanticViolation::PolicyNonPositiveValue {
+                field: "minimum_boost_seconds",
+                value: -5,
+            })
+        );
+    }
+
+    #[test]
+    fn minimum_boost_seconds_overflowing_nanosecond_representation_is_rejected() {
+        let violations =
+            policy_violations_with_field_line("minimum_boost_seconds = 9223372036854775807");
+        assert!(
+            violations.contains(&SemanticViolation::PolicyDurationOverflow {
+                field: "minimum_boost_seconds",
+            })
+        );
+    }
+
+    #[test]
+    fn exit_valid_samples_zero_is_rejected() {
+        let violations = policy_violations_with_field_line("exit_valid_samples = 0");
+        assert!(
+            violations.contains(&SemanticViolation::PolicyNonPositiveValue {
+                field: "exit_valid_samples",
+                value: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn exit_valid_samples_negative_is_rejected() {
+        let violations = policy_violations_with_field_line("exit_valid_samples = -3");
+        assert!(
+            violations.contains(&SemanticViolation::PolicyNonPositiveValue {
+                field: "exit_valid_samples",
+                value: -3,
+            })
+        );
+    }
+
+    #[test]
+    fn exit_valid_samples_overflowing_u32_is_rejected() {
+        let violations = policy_violations_with_field_line("exit_valid_samples = 4294967296");
+        assert!(
+            violations.contains(&SemanticViolation::PolicyIntegerOverflow {
+                field: "exit_valid_samples",
+                value: 4_294_967_296,
+            })
+        );
+    }
+
+    #[test]
+    fn enter_and_exit_cpu_percent_reject_out_of_range_values() {
+        for (field, line) in [
+            ("enter_cpu_percent", "enter_cpu_percent = -1.0"),
+            ("enter_cpu_percent", "enter_cpu_percent = 101.0"),
+            ("exit_cpu_percent", "exit_cpu_percent = -1.0"),
+            ("exit_cpu_percent", "exit_cpu_percent = 101.0"),
+        ] {
+            let violations = policy_violations_with_field_line(line);
+            assert!(
+                violations.contains(&SemanticViolation::PolicyInvalidPercent {
+                    field,
+                    error: CpuUtilizationError::OutOfRange,
+                }),
+                "{line}: {violations:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enter_and_exit_cpu_percent_reject_a_non_finite_value_reachable_through_an_overflowing_literal()
+     {
+        // The parser's own grammar has no `nan`/`inf` spelling (module doc),
+        // but a huge plain decimal literal is syntactically valid and
+        // overflows `f64::from_str` to infinity, so semantic validation
+        // still must not trust "syntactically a float" as "finite".
+        let huge = format!("enter_cpu_percent = {}.0", "9".repeat(400));
+        let violations = policy_violations_with_field_line(&huge);
+        assert!(
+            violations.contains(&SemanticViolation::PolicyInvalidPercent {
+                field: "enter_cpu_percent",
+                error: CpuUtilizationError::NonFinite,
+            })
+        );
+    }
+
+    #[test]
+    fn parser_accepts_an_overflowing_decimal_literal_as_an_infinite_float() {
+        let source = format!("x = {}.0\n", "9".repeat(400));
+        let document = parse(&source).unwrap();
+        assert_eq!(
+            document.root().get("x"),
+            Some(&Node::Value(Value::Float(f64::INFINITY)))
+        );
+    }
+
+    #[test]
+    fn enter_apu_rise_zero_is_rejected() {
+        let violations = policy_violations_with_field_line("enter_apu_rise_c_per_second = 0.0");
+        assert!(
+            violations.contains(&SemanticViolation::PolicyRiseThresholdNotPositive { value: 0.0 })
+        );
+    }
+
+    #[test]
+    fn enter_apu_rise_negative_is_rejected() {
+        let violations = policy_violations_with_field_line("enter_apu_rise_c_per_second = -1.0");
+        assert!(
+            violations.contains(&SemanticViolation::PolicyRiseThresholdNotPositive { value: -1.0 })
+        );
+    }
+
+    #[test]
+    fn enter_apu_rise_non_finite_is_rejected() {
+        let huge = format!("enter_apu_rise_c_per_second = {}.0", "9".repeat(400));
+        let violations = policy_violations_with_field_line(&huge);
+        assert!(
+            violations.contains(&SemanticViolation::PolicyRiseThresholdNotFinite {
+                value: f64::INFINITY,
+            })
+        );
+    }
+
+    #[test]
+    fn exit_apu_below_c_below_absolute_zero_is_rejected() {
+        let violations = policy_violations_with_field_line("exit_apu_below_c = -1000");
+        assert!(
+            violations.contains(&SemanticViolation::PolicyInvalidCelsius {
+                field: "exit_apu_below_c",
+                error: TemperatureError::BelowAbsoluteZero,
+            })
+        );
+    }
+
+    #[test]
+    fn exit_apu_below_c_integer_overflow_is_rejected() {
+        let violations = policy_violations_with_field_line("exit_apu_below_c = 99999999999");
+        assert!(
+            violations.contains(&SemanticViolation::PolicyIntegerOverflow {
+                field: "exit_apu_below_c",
+                value: 99_999_999_999,
+            })
+        );
+    }
+
+    #[test]
+    fn boost_profile_unknown_name_is_rejected() {
+        let violations = policy_violations_with_field_line("boost_profile = \"nonexistent\"");
+        assert!(
+            violations.contains(&SemanticViolation::UnknownBoostProfile {
+                name: "nonexistent".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn boost_profile_referencing_a_less_aggressive_profile_surfaces_the_aggressiveness_violation() {
+        let source = "version = 1\nbaseline_profile = \"responsive\"\n\
+                       [profiles.responsive.apu]\nfan_off_c = 55\nfan_max_c = 85\n\
+                       [profiles.gentle.apu]\nfan_off_c = 60\nfan_max_c = 90\n\
+                       [policy]\n\
+                       sample_interval_ms = 1000\n\
+                       enter_cpu_percent = 20.0\n\
+                       enter_apu_rise_c_per_second = 4.0\n\
+                       minimum_boost_seconds = 5\n\
+                       exit_cpu_percent = 10.0\n\
+                       exit_apu_below_c = 65\n\
+                       exit_valid_samples = 3\n\
+                       boost_profile = \"gentle\"\n";
+        let document = parse(source).unwrap();
+        let violations = validate(&document, &policy()).unwrap_err();
+        assert!(
+            violations
+                .violations()
+                .contains(&SemanticViolation::LessAggressiveThanBaseline {
+                    profile: "gentle".to_owned(),
+                    order: AggressivenessOrder::LessAggressive,
+                })
+        );
+    }
+
+    #[test]
+    fn boost_profile_may_name_the_baseline_profile_itself() {
+        let source = "version = 1\nbaseline_profile = \"responsive\"\n\
+                       [profiles.responsive.apu]\nfan_off_c = 55\nfan_max_c = 85\n\
+                       [policy]\n\
+                       sample_interval_ms = 1000\n\
+                       enter_cpu_percent = 20.0\n\
+                       enter_apu_rise_c_per_second = 4.0\n\
+                       minimum_boost_seconds = 5\n\
+                       exit_cpu_percent = 10.0\n\
+                       exit_apu_below_c = 65\n\
+                       exit_valid_samples = 3\n\
+                       boost_profile = \"responsive\"\n";
+        let document = parse(source).unwrap();
+        assert!(validate(&document, &policy()).is_ok());
+    }
+
+    #[test]
+    fn exit_cpu_percent_must_be_strictly_below_enter_cpu_percent() {
+        for (exit_line, enter_line) in [
+            ("exit_cpu_percent = 20.0", "enter_cpu_percent = 20.0"),
+            ("exit_cpu_percent = 25.0", "enter_cpu_percent = 20.0"),
+        ] {
+            let violations = policy_violations_with_field_lines(&[exit_line, enter_line]);
+            assert!(
+                violations.iter().any(|violation| matches!(
+                    violation,
+                    SemanticViolation::PolicyExitCpuPercentNotBelowEnter { .. }
+                )),
+                "{exit_line} / {enter_line}: {violations:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exit_apu_below_c_must_be_strictly_below_the_boost_profiles_fan_max() {
+        for value in [80, 85] {
+            let line = format!("exit_apu_below_c = {value}");
+            let violations = policy_violations_with_field_line(&line);
+            assert!(
+                violations.iter().any(|violation| matches!(
+                    violation,
+                    SemanticViolation::PolicyExitApuBelowNotBelowBoostFanMax { .. }
+                )),
+                "{value}: {violations:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_reports_a_policy_semantic_violation_as_invalid_config_semantics() {
+        let policy = policy();
+        let mut output = Vec::new();
+        let source = responsive_boost_example_source()
+            .replace("sample_interval_ms = 1000", "sample_interval_ms = 0");
+        let read = move |_: &str| Ok(source.clone());
+        let result = run_cli(["validate", "--config", "FILE"], read, &policy, &mut output);
+        assert_eq!(result, ExitCode::InvalidConfigSemantics);
+        assert!(
+            String::from_utf8(output)
+                .unwrap()
+                .contains("sample_interval_ms")
+        );
+    }
+
     #[test]
     #[expect(
         clippy::too_many_lines,
@@ -2419,6 +3565,79 @@ enter_cpu_percent = 20.0
                     order: AggressivenessOrder::LessAggressive,
                 },
                 "profile `x` is not at least as aggressive as the baseline (LessAggressive)",
+            ),
+            (
+                SemanticViolation::UnsupportedStopBehavior {
+                    found: "shutdown".to_owned(),
+                },
+                "unsupported stop_behavior `shutdown` (supported: `baseline`)",
+            ),
+            (
+                SemanticViolation::UnknownBoostProfile {
+                    name: "x".to_owned(),
+                },
+                "policy.boost_profile `x` does not name a defined profile",
+            ),
+            (
+                SemanticViolation::PolicyNonPositiveValue {
+                    field: "sample_interval_ms",
+                    value: 0,
+                },
+                "policy field `sample_interval_ms` value 0 must be strictly positive",
+            ),
+            (
+                SemanticViolation::PolicyIntegerOverflow {
+                    field: "exit_valid_samples",
+                    value: 99_999_999_999,
+                },
+                "policy field `exit_valid_samples` value 99999999999 does not fit its required range",
+            ),
+            (
+                SemanticViolation::PolicyDurationOverflow {
+                    field: "sample_interval_ms",
+                },
+                "policy field `sample_interval_ms` cannot be represented in the sampler's \
+                 nanosecond arithmetic",
+            ),
+            (
+                SemanticViolation::PolicyInvalidCelsius {
+                    field: "exit_apu_below_c",
+                    error: TemperatureError::BelowAbsoluteZero,
+                },
+                "policy field `exit_apu_below_c` is invalid: temperature is below absolute zero",
+            ),
+            (
+                SemanticViolation::PolicyInvalidPercent {
+                    field: "enter_cpu_percent",
+                    error: CpuUtilizationError::OutOfRange,
+                },
+                "policy field `enter_cpu_percent` is invalid: CPU utilization must be \
+                 between 0% and 100%",
+            ),
+            (
+                SemanticViolation::PolicyRiseThresholdNotFinite {
+                    value: f64::INFINITY,
+                },
+                "policy.enter_apu_rise_c_per_second inf must be finite",
+            ),
+            (
+                SemanticViolation::PolicyRiseThresholdNotPositive { value: 0.0 },
+                "policy.enter_apu_rise_c_per_second 0 must be strictly positive",
+            ),
+            (
+                SemanticViolation::PolicyExitCpuPercentNotBelowEnter {
+                    exit: CpuUtilization::new(20.0).unwrap(),
+                    enter: CpuUtilization::new(20.0).unwrap(),
+                },
+                "policy.exit_cpu_percent 20% must be strictly below policy.enter_cpu_percent 20%",
+            ),
+            (
+                SemanticViolation::PolicyExitApuBelowNotBelowBoostFanMax {
+                    exit_apu_below_c: celsius(80),
+                    boost_fan_max: celsius(80),
+                },
+                "policy.exit_apu_below_c 80 °C must be strictly below the boost profile's \
+                 fan_max 80 °C",
             ),
         ];
         for (violation, expected) in cases {
